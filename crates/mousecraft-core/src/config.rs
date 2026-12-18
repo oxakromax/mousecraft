@@ -273,6 +273,7 @@ impl Default for Config {
 impl Config {
     /// Parse and validate a TOML string.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        let _ = text;
         todo!(
             "parse with toml::from_str, map errors to ConfigError::Parse with path \"<string>\", then validate()"
         )
@@ -285,12 +286,14 @@ impl Config {
     /// Read, parse and validate. A missing file is an `Io` error with
     /// `ErrorKind::NotFound`; callers decide whether to fall back to `Config::default()`.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let _ = path;
         todo!()
     }
 
     /// Validate, then write atomically (temp file in the same directory + rename),
     /// creating parent directories.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        let _ = path;
         todo!()
     }
 
@@ -312,12 +315,14 @@ impl Config {
     /// Index into `profiles` of the profile for `app`: the first enabled profile
     /// (index >= 1) with a matching entry, else 0.
     pub fn profile_for(&self, app: &AppInfo) -> usize {
+        let _ = app;
         todo!()
     }
 }
 
 impl AppMatch {
     pub fn matches(&self, app: &AppInfo) -> bool {
+        let _ = app;
         todo!(
             "see type docs: all Some fields must match, case-insensitive; all None matches nothing"
         )
