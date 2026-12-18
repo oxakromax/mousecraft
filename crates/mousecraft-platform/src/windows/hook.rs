@@ -4,7 +4,6 @@
 //! the hook, and Windows then lets input through and may remove the hook.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -19,8 +18,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, WH_MOUSE_LL,
 };
 
-use super::buttons::{Buttons, Route};
-use super::inject::Message;
+use super::buttons::{Core, Router};
+use super::health::Focus;
+use super::output::Message;
 use super::{Shared, app, map};
 use crate::{Hooks, PlatformError};
 
@@ -31,10 +31,24 @@ const TITLE_DEBOUNCE: Duration = Duration::from_millis(100);
 
 type Guard<'a> = MutexGuard<'a, dyn Hooks + 'static>;
 
-/// Waiting to be given to `Hooks`, in order.
-enum Pending {
-    Input(InputEvent),
-    App(AppInfo),
+/// `Hooks` while its lock is held. Output is queued before the lock is released,
+/// so it cannot be overtaken by output of a later configuration change.
+pub(super) struct Locked<'a> {
+    pub hooks: Guard<'a>,
+    state: &'a State,
+}
+
+impl Core for Locked<'_> {
+    fn input(&mut self, event: InputEvent) -> Disposition {
+        let (disposition, output) = self.hooks.on_input(event, self.state.now());
+        self.state.shared.push(output);
+        disposition
+    }
+
+    fn app(&mut self, info: AppInfo) {
+        let output = self.hooks.on_active_app(info, self.state.now());
+        self.state.shared.push(output);
+    }
 }
 
 /// What the callbacks need; lives on the hook thread.
@@ -42,11 +56,13 @@ pub(super) struct State {
     hooks: Arc<Mutex<dyn Hooks>>,
     pub shared: Arc<Shared>,
     epoch: Instant,
-    buttons: RefCell<Buttons>,
-    pending: RefCell<VecDeque<Pending>>,
-    /// The hook thread stopped answering for a while.
-    pub stalled: Cell<bool>,
+    /// Only borrowed around code that pumps no messages.
+    pub router: RefCell<Router>,
+    /// Calls the mouse hook has received.
+    pub callbacks: Cell<u64>,
     window: Cell<HWND>,
+    /// The process of the foreground window, whose titles are watched.
+    pub title_pid: Cell<u32>,
     reported: RefCell<Option<AppInfo>>,
     /// When to read the foreground window's title again.
     pub title_due: Cell<Option<Instant>>,
@@ -58,10 +74,10 @@ impl State {
             hooks,
             shared,
             epoch: Instant::now(),
-            buttons: RefCell::default(),
-            pending: RefCell::default(),
-            stalled: Cell::new(false),
+            router: RefCell::default(),
+            callbacks: Cell::new(0),
             window: Cell::new(null_mut()),
+            title_pid: Cell::new(0),
             reported: RefCell::default(),
             title_due: Cell::new(None),
         }
@@ -71,19 +87,20 @@ impl State {
         Timestamp::from_micros(self.epoch.elapsed().as_micros() as u64)
     }
 
-    pub fn try_hooks(&self) -> Option<Guard<'_>> {
-        match self.hooks.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
+    pub fn try_hooks(&self) -> Option<Locked<'_>> {
+        let hooks = match self.hooks.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(Locked { hooks, state: self })
     }
 
-    fn hooks_within(&self, limit: Duration) -> Option<Guard<'_>> {
+    fn hooks_within(&self, limit: Duration) -> Option<Locked<'_>> {
         let start = Instant::now();
         loop {
-            if let Some(guard) = self.try_hooks() {
-                return Some(guard);
+            if let Some(locked) = self.try_hooks() {
+                return Some(locked);
             }
             if start.elapsed() >= limit {
                 return None;
@@ -92,69 +109,22 @@ impl State {
         }
     }
 
-    /// Feed one event. The output is queued before the caller releases the lock,
-    /// so it cannot be overtaken by output of a later configuration change.
-    fn feed(&self, hooks: &mut Guard<'_>, event: InputEvent) -> Disposition {
-        let (disposition, output) = hooks.on_input(event, self.now());
-        self.shared.push(output);
-        self.buttons.borrow_mut().record(event, disposition);
-        disposition
-    }
-
-    /// Give `Hooks` everything that was waiting for the lock.
-    pub fn drain(&self, hooks: &mut Guard<'_>) {
-        loop {
-            // Not `while let`: the borrow must end before `Hooks` runs.
-            let next = self.pending.borrow_mut().pop_front();
-            match next {
-                Some(Pending::Input(event)) => {
-                    self.feed(hooks, event);
-                }
-                Some(Pending::App(info)) => {
-                    let output = hooks.on_active_app(info, self.now());
-                    self.shared.push(output);
-                }
-                None => return,
-            }
-        }
-    }
-
-    fn queue(&self, pending: Pending) {
-        self.pending.borrow_mut().push_back(pending);
-        self.shared.signal();
-    }
-
     /// A physical event from the mouse hook.
     fn on_input(&self, event: InputEvent) -> Disposition {
-        let mut hooks = self.hooks_within(LOCK_WAIT);
-        let route = self.buttons.borrow_mut().route(event, hooks.is_none());
-        let disposition = match route {
-            Route::Feed => match hooks.as_mut() {
-                Some(hooks) => {
-                    self.drain(hooks);
-                    let missed = self.buttons.borrow_mut().missed_release(event);
-                    if let Some(release) = missed {
-                        self.feed(hooks, release);
-                    }
-                    self.feed(hooks, event)
-                }
-                None => Disposition::Pass,
-            },
-            Route::Defer => {
-                self.queue(Pending::Input(event));
-                Disposition::Consume
+        // Read before `Hooks` runs: during the callback the system has not applied
+        // this event yet (documented for the keyboard hook: "the callback function
+        // is called before the asynchronous state of the key is updated"), so "down"
+        // means it saw the press. A button our own output holds says nothing.
+        let os_down = match event {
+            InputEvent::ButtonUp(button) => {
+                !self.shared.output_holds(button) && map::button_is_down(button)
             }
-            Route::Swallow => Disposition::Consume,
-            Route::Pass => {
-                // A press that passes unfed still shows that a release was lost.
-                let missed = self.buttons.borrow_mut().missed_release(event);
-                if let Some(release) = missed {
-                    self.queue(Pending::Input(release));
-                }
-                Disposition::Pass
-            }
+            _ => false,
         };
-        drop(hooks);
+        let mut locked = self.hooks_within(LOCK_WAIT);
+        let core = locked.as_mut().map(|locked| locked as &mut dyn Core);
+        let disposition = self.router.borrow_mut().handle(event, core, os_down);
+        drop(locked);
         // Wake even without output: the deadline may have changed.
         self.shared.signal();
         disposition
@@ -162,21 +132,34 @@ impl State {
 
     /// Release every consumed button: the physical releases may not reach us.
     pub fn release_consumed(&self) {
-        let releases = self.buttons.borrow_mut().release_all();
-        for release in releases {
-            self.queue(Pending::Input(release));
-        }
+        self.router.borrow_mut().release_all();
+        self.shared.signal();
+    }
+
+    /// Input may have been taken away: release, and send again what got lost.
+    pub fn on_desktop_switch(&self) {
+        self.release_consumed();
+        self.retry();
+    }
+
+    pub fn retry(&self) {
+        self.shared.send(Message::Retry);
     }
 
     /// The foreground window changed.
     pub fn on_focus(&self, window: HWND) {
-        self.window.set(window);
-        self.title_due.set(None);
-        if app::is_higher_integrity(window) {
+        self.retry();
+        let focus = app::focus(window);
+        if focus == Focus::Gone {
+            return;
+        }
+        if focus == Focus::Higher {
             self.release_consumed();
         }
+        self.window.set(window);
+        self.title_pid.set(app::process_of(window));
+        self.title_due.set(None);
         self.report(app::app_info(window), true);
-        self.shared.send(Message::Retry);
     }
 
     /// The title of some window changed.
@@ -199,7 +182,8 @@ impl State {
     fn report(&self, info: AppInfo, even_if_same: bool) {
         if even_if_same || self.reported.borrow().as_ref() != Some(&info) {
             *self.reported.borrow_mut() = Some(info.clone());
-            self.queue(Pending::App(info));
+            self.router.borrow_mut().queue_app(info);
+            self.shared.signal();
         }
     }
 }
@@ -242,11 +226,14 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, `lparam` points to an MSLLHOOKSTRUCT.
         let data = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+        // A panic must not cross the FFI boundary; on panic the event passes.
+        let count =
+            || current_state().inspect(|state| state.callbacks.set(state.callbacks.get() + 1));
+        let _ = std::panic::catch_unwind(count);
         // Our own output, sent by the injector thread, must not be remapped again.
         if !map::is_own_event(data.flags, data.dwExtraInfo)
             && let Some(event) = map::mouse_event(wparam as u32, data.mouseData)
         {
-            // A panic must not cross the FFI boundary; on panic the event passes.
             let disposition = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 current_state().map(|state| state.on_input(event))
             }));

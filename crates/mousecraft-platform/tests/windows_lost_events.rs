@@ -72,7 +72,7 @@ fn no_events_are_lost() {
         thread::spawn(move || run(hooks, Box::new(move |control| ready.send(control).unwrap())));
     let control = control.recv().unwrap();
     thread::sleep(Duration::from_secs(1));
-    let mut lost = Vec::new();
+    let mut received = Vec::new();
     for echo in [false, true] {
         {
             let mut fake = fake.lock().unwrap();
@@ -90,9 +90,9 @@ fn no_events_are_lost() {
         thread::sleep(Duration::from_millis(500));
         let got = fake.lock().unwrap().buttons;
         println!("backend injecting: {echo}; received {got} of 1000");
-        lost.push(1000 - got);
+        received.push(got);
     }
     control.shutdown();
     backend.join().unwrap().unwrap();
-    assert_eq!(lost, [0, 0]);
+    assert_eq!(received, [1000, 1000]);
 }

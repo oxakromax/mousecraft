@@ -228,8 +228,10 @@ pub(super) fn resolve_key(key: Key, layout: HKL) -> (VIRTUAL_KEY, u16) {
     }
 }
 
-/// The virtual key `GetAsyncKeyState` knows a button by.
-pub(super) fn button_vk(button: Button) -> Option<VIRTUAL_KEY> {
+/// The virtual key `GetAsyncKeyState` knows a button by. It reports physical
+/// buttons, which is also what the hook and `SendInput` deal in, so swapped
+/// buttons need no translation.
+fn button_vk(button: Button) -> Option<VIRTUAL_KEY> {
     match button {
         Button::Left => Some(VK_LBUTTON),
         Button::Right => Some(VK_RBUTTON),
@@ -238,6 +240,17 @@ pub(super) fn button_vk(button: Button) -> Option<VIRTUAL_KEY> {
         Button::Forward => Some(VK_XBUTTON2),
         _ => None,
     }
+}
+
+/// Whether the system holds the key down. 0, "up", also when we may not ask.
+pub(super) fn is_down(vk: VIRTUAL_KEY) -> bool {
+    // SAFETY: no pointers. The high bit, the sign, says the key is down.
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
+/// Whether the system holds the button of this message down.
+pub(super) fn button_is_down(button: Button) -> bool {
+    button_vk(button).is_some_and(is_down)
 }
 
 fn key_input(vk: VIRTUAL_KEY, scan: u16, extended: bool, pressed: bool) -> INPUT {
@@ -459,118 +472,9 @@ mod tests {
 
     #[test]
     fn every_key_resolves() {
-        use Key::*;
-        let keys = [
-            Ctrl,
-            Shift,
-            Alt,
-            Super,
-            A,
-            B,
-            C,
-            D,
-            E,
-            F,
-            G,
-            H,
-            I,
-            J,
-            K,
-            L,
-            M,
-            N,
-            O,
-            P,
-            Q,
-            R,
-            S,
-            T,
-            U,
-            V,
-            W,
-            X,
-            Y,
-            Z,
-            Digit0,
-            Digit1,
-            Digit2,
-            Digit3,
-            Digit4,
-            Digit5,
-            Digit6,
-            Digit7,
-            Digit8,
-            Digit9,
-            F1,
-            F2,
-            F3,
-            F4,
-            F5,
-            F6,
-            F7,
-            F8,
-            F9,
-            F10,
-            F11,
-            F12,
-            F13,
-            F14,
-            F15,
-            F16,
-            F17,
-            F18,
-            F19,
-            F20,
-            F21,
-            F22,
-            F23,
-            F24,
-            Escape,
-            Tab,
-            CapsLock,
-            Space,
-            Enter,
-            Backspace,
-            Delete,
-            Insert,
-            Home,
-            End,
-            PageUp,
-            PageDown,
-            Up,
-            Down,
-            Left,
-            Right,
-            PrintScreen,
-            ScrollLock,
-            Pause,
-            Menu,
-            Minus,
-            Equal,
-            LeftBracket,
-            RightBracket,
-            Backslash,
-            Semicolon,
-            Apostrophe,
-            Grave,
-            Comma,
-            Period,
-            Slash,
-            VolumeUp,
-            VolumeDown,
-            VolumeMute,
-            MediaPlayPause,
-            MediaNext,
-            MediaPrevious,
-            MediaStop,
-            BrowserBack,
-            BrowserForward,
-            BrowserRefresh,
-            BrowserHome,
-        ];
         let layout = foreground_layout();
         let mut seen = std::collections::HashSet::new();
-        for key in keys {
+        for key in Key::ALL {
             let (vk, _) = resolve_key(key, layout);
             assert_ne!(vk, 0, "{key:?}");
             assert!(
@@ -578,7 +482,7 @@ mod tests {
                 "{key:?} shares a virtual key"
             );
         }
-        assert_eq!(seen.len(), 106);
+        assert_eq!(seen.len(), Key::COUNT);
     }
 
     #[test]
@@ -591,6 +495,24 @@ mod tests {
         // Punctuation keeps the US position's scan code; CI runs a US layout.
         assert_eq!(resolve_key(Key::Semicolon, layout), (VK_OEM_1, 0x27));
         assert_eq!(resolve_key(Key::Slash, layout), (VK_OEM_2, 0x35));
+    }
+
+    /// The layout is the foreground window's, not ours: a German one puts other
+    /// virtual keys at the punctuation positions.
+    #[test]
+    fn punctuation_follows_the_layout_given() {
+        let load = |id: &str| {
+            let id: Vec<u16> = id.encode_utf16().chain([0]).collect();
+            // SAFETY: `id` is NUL-terminated; the layout is not activated.
+            let layout = unsafe { LoadKeyboardLayoutW(id.as_ptr(), 0) };
+            assert!(!layout.is_null());
+            layout
+        };
+        let (us, german) = (load("00000409"), load("00000407"));
+        let minus = |layout| resolve_key(Key::Minus, layout);
+        assert_eq!(minus(us), (VK_OEM_MINUS, 0x0C));
+        assert_ne!(minus(german).0, VK_OEM_MINUS);
+        assert_eq!(minus(german).1, 0x0C);
     }
 
     #[test]

@@ -11,11 +11,12 @@
 //! the hook while input is being injected.
 //!
 //! The hook thread never blocks on the `Hooks` lock. The mouse hook waits for it
-//! briefly; if it stays busy, only the release of a consumed button is held back
-//! and fed later, and everything else passes. When physical releases may never
+//! briefly; if it stays busy, events pass, except releases of consumed buttons, and
+//! releases are fed later. When physical releases may never
 //! arrive (lock screen, secure desktop, session switch, an elevated window taking
 //! the focus, or the hook thread stalling) the consumed buttons are released on
-//! the engine's behalf.
+//! the engine's behalf. An Up the system waits for is never swallowed. A hook that
+//! seems to have been removed is reinstalled.
 //!
 //! Limits:
 //! - Without admin rights the hook does not see input aimed at elevated windows, and
@@ -23,17 +24,22 @@
 //!   focus is back on a window we can reach.
 //! - The hook sees every mouse, so `Hooks::wants_device` is never called and
 //!   [`Control::list_devices`] is empty.
+//! - A release that is sent again can lift a key the user is holding physically.
+//! - A burst of scroll is capped: see `output::MAX_WHEEL_PER_BATCH`.
 //! - Extra1..Extra3 have no Windows equivalent and are ignored on output.
 //! - `Spawn` runs `argv` without a shell, except that Windows runs a `.bat` or
 //!   `.cmd` `argv[0]` through `cmd.exe`, which interprets the arguments.
 
 mod app;
 mod buttons;
+mod health;
 mod hook;
 mod inject;
 mod map;
+mod output;
 mod session;
 
+use std::collections::BTreeSet;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -42,28 +48,26 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use mousecraft_core::{OutputEvent, Timestamp};
+use mousecraft_core::{Button, OutputEvent, Timestamp};
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_FAILED};
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateEventW,
     CreateWaitableTimerExW, INFINITE, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
+    DispatchMessageW, GetCursorPos, GetForegroundWindow, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
 };
 
+use self::health::{Fault, Health, Recovery, STALL, Sample};
 use self::hook::{MouseHook, State, StateGuard};
-use self::inject::Message;
+use self::output::Message;
 use self::session::{EventHook, Priority, SessionWindow};
 use crate::{BackendStatus, Control, DeviceDescriptor, Hooks, PlatformError};
 
 /// `dwExtraInfo` of every event this backend injects ("mcra" in ASCII).
 pub const MOUSECRAFT_SIGNATURE: usize = 0x6D63_7261;
-
-/// A pause this long on the hook thread means Windows may have dropped the hook
-/// (its timeout is at most one second, 300 ms by default).
-const STALL: Duration = Duration::from_millis(200);
 
 /// State shared with other threads through [`Control`].
 struct Shared {
@@ -73,13 +77,36 @@ struct Shared {
     wake: OwnedHandle,
     stop: AtomicBool,
     status: Mutex<BackendStatus>,
+    /// Buttons the queued output leaves pressed.
+    held: Mutex<BTreeSet<Button>>,
 }
 
 impl Shared {
     fn push(&self, events: Vec<OutputEvent>) {
-        if !events.is_empty() {
-            self.send(Message::Events(Instant::now(), events));
+        if events.is_empty() {
+            return;
         }
+        let mut held = lock(&self.held);
+        for event in &events {
+            match *event {
+                OutputEvent::Button {
+                    button,
+                    pressed: true,
+                } => {
+                    held.insert(button);
+                }
+                OutputEvent::Button { button, .. } => {
+                    held.remove(&button);
+                }
+                _ => {}
+            }
+        }
+        drop(held);
+        self.send(Message::Events(events));
+    }
+
+    fn output_holds(&self, button: Button) -> bool {
+        lock(&self.held).contains(&button)
     }
 
     fn send(&self, message: Message) {
@@ -146,11 +173,17 @@ fn due_time(deadline: Timestamp, now: Timestamp) -> i64 {
     -i64::try_from(micros.saturating_mul(10)).unwrap_or(i64::MAX)
 }
 
+/// Messages handled before due ticks get their turn.
+const MESSAGES_PER_PUMP: usize = 64;
+
 fn pump_messages() {
     let mut message = MSG::default();
-    // SAFETY: `message` is a valid MSG. Hook callbacks run inside `PeekMessageW`.
-    unsafe {
-        while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+    for _ in 0..MESSAGES_PER_PUMP {
+        // SAFETY: `message` is a valid MSG. Hook callbacks run inside `PeekMessageW`.
+        unsafe {
+            if PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                return;
+            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -158,61 +191,121 @@ fn pump_messages() {
 }
 
 /// Note a stall if the hook thread was busy since `mark` for too long.
-fn lap(state: &State, mark: &mut Instant) {
+fn lap(health: &mut Health, mark: &mut Instant) {
     if mark.elapsed() > STALL {
-        state.stalled.set(true);
+        health.stall();
     }
     *mark = Instant::now();
+}
+
+fn sample(state: &State) -> Option<Sample> {
+    let mut input = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    let mut cursor = Default::default();
+    // SAFETY: valid out pointers, with `cbSize` set.
+    let ok = unsafe { GetLastInputInfo(&mut input) != 0 && GetCursorPos(&mut cursor) != 0 };
+    ok.then(|| Sample {
+        input_tick: input.dwTime,
+        cursor: (cursor.x, cursor.y),
+        callbacks: state.callbacks.get(),
+    })
+}
+
+struct Recover<'a> {
+    state: &'a State,
+    mouse_hook: &'a mut MouseHook,
+    session: &'a mut SessionWindow,
+}
+
+impl Recovery for Recover<'_> {
+    fn install_hook(&mut self) -> bool {
+        match MouseHook::install() {
+            Ok(hook) => {
+                log::debug!("mouse hook reinstalled");
+                *self.mouse_hook = hook;
+                true
+            }
+            Err(error) => {
+                log::warn!("cannot reinstall the mouse hook: {error}");
+                false
+            }
+        }
+    }
+
+    fn release_buttons(&mut self) {
+        self.state.release_consumed();
+    }
+
+    fn register_session(&mut self) -> bool {
+        self.session.register()
+    }
+
+    fn warn(&mut self, fault: Fault, active: bool) {
+        let text = match fault {
+            Fault::Hook => "the mouse hook is missing; retrying",
+            Fault::Session => "cannot watch for the lock screen; a button held then may stay held",
+        };
+        let mut status = lock(&self.state.shared.status);
+        status.warnings.retain(|warning| warning != text);
+        if active {
+            status.warnings.push(text.into());
+        }
+    }
 }
 
 fn event_loop(
     state: &State,
     timer: &OwnedHandle,
-    mouse_hook: &mut MouseHook,
+    recover: &mut Recover<'_>,
 ) -> Result<(), PlatformError> {
     let handles: [HANDLE; 2] = [state.shared.wake.as_raw_handle(), timer.as_raw_handle()];
+    let mut health = Health::new(Instant::now());
+    // The watched process and its hook.
+    let mut titles: (u32, Option<EventHook>) = (0, None);
     let mut mark = Instant::now();
     loop {
-        lap(state, &mut mark);
+        lap(&mut health, &mut mark);
         pump_messages();
         if state.shared.stop.load(Ordering::SeqCst) {
             return Ok(());
         }
-        lap(state, &mut mark);
+        lap(&mut health, &mut mark);
 
-        if state.stalled.replace(false) {
-            log::warn!("the hook thread stalled; reinstalling the mouse hook");
-            match MouseHook::install() {
-                Ok(hook) => *mouse_hook = hook,
-                Err(error) => log::warn!("cannot reinstall the mouse hook: {error}"),
-            }
-            state.release_consumed();
-        }
-        if state
-            .title_due
-            .get()
-            .is_some_and(|due| due <= Instant::now())
+        let now = Instant::now();
+        health.run(now, recover);
+        if health.sample_due(now)
+            && let Some(sample) = sample(state)
         {
+            health.observe(now, sample, recover);
+        }
+        let pid = state.title_pid.get();
+        if pid != titles.0 {
+            titles = (
+                pid,
+                (pid != 0).then(|| EventHook::name_change(pid)).flatten(),
+            );
+        }
+        if state.title_due.get().is_some_and(|due| due <= now) {
             state.refresh_title();
         }
 
-        let mut timeout = INFINITE;
-        let mut deadline = None;
+        let mut wait = health.idle(now);
         match state.try_hooks() {
             // Another thread has the lock: look again shortly, still pumping.
-            None => timeout = 1,
-            Some(mut hooks) => {
-                state.drain(&mut hooks);
+            None => wait = Duration::from_millis(1),
+            Some(mut locked) => {
+                state.router.borrow_mut().drain(&mut locked);
                 let now = state.now();
-                match hooks.next_deadline() {
+                match locked.hooks.next_deadline() {
                     Some(due) if due <= now => {
-                        let output = hooks.on_tick(now);
+                        let output = locked.hooks.on_tick(now);
                         state.shared.push(output);
-                        state.shared.send(Message::Retry);
+                        state.retry();
                         continue;
                     }
                     Some(due) => {
-                        deadline = Some(due);
                         let due = due_time(due, now);
                         // SAFETY: valid timer handle and due time; no completion
                         // routine.
@@ -228,11 +321,11 @@ fn event_loop(
             }
         }
         if let Some(due) = state.title_due.get() {
-            let millis = due.saturating_duration_since(Instant::now()).as_millis();
-            timeout = timeout.min(millis as u32 + 1);
+            wait = wait.min(due.saturating_duration_since(Instant::now()));
         }
+        let timeout = u32::try_from(wait.as_millis() + 1).unwrap_or(INFINITE);
 
-        lap(state, &mut mark);
+        lap(&mut health, &mut mark);
         // SAFETY: `handles` holds two valid handles.
         let result = unsafe {
             MsgWaitForMultipleObjectsEx(
@@ -246,13 +339,11 @@ fn event_loop(
         if result == WAIT_FAILED {
             return Err(std::io::Error::last_os_error().into());
         }
-        // Idle time is no stall, but waking long after a deadline is.
-        mark = Instant::now();
-        if deadline
-            .is_some_and(|due: Timestamp| due.plus_micros(STALL.as_micros() as u64) < state.now())
-        {
-            state.stalled.set(true);
+        // Idle time is no stall, but waking long after we asked to is.
+        if mark.elapsed() > Duration::from_millis(timeout.into()) + STALL {
+            health.stall();
         }
+        mark = Instant::now();
     }
 }
 
@@ -282,15 +373,15 @@ pub fn run(
         wake,
         stop: AtomicBool::new(false),
         status: Mutex::new(status),
+        held: Mutex::default(),
     });
     let state = Rc::new(State::new(hooks, shared.clone()));
 
     let _state = StateGuard::set(state.clone())?;
     let _priority = Priority::raise();
     let focus_hook = EventHook::foreground();
-    let _name_hook = EventHook::name_change();
     let desktop_hook = EventHook::desktop_switch();
-    let session = SessionWindow::create();
+    let mut session = SessionWindow::create();
     {
         let mut status = lock(&shared.status);
         status.app_detection = focus_hook.is_some();
@@ -299,10 +390,10 @@ pub fn run(
                 "cannot watch the foreground window; only the Default profile applies".into(),
             );
         }
-        if desktop_hook.is_none() || session.is_none() {
-            status
-                .warnings
-                .push("cannot watch for the lock screen; a button held then may stay held".into());
+        if desktop_hook.is_none() {
+            status.warnings.push(
+                "cannot watch for the secure desktop; a button held then may stay held".into(),
+            );
         }
     }
 
@@ -318,7 +409,12 @@ pub fn run(
         }
     }
 
-    event_loop(&state, &timer, &mut mouse_hook)
+    let mut recover = Recover {
+        state: &state,
+        mouse_hook: &mut mouse_hook,
+        session: &mut session,
+    };
+    event_loop(&state, &timer, &mut recover)
 }
 
 #[cfg(test)]

@@ -1,66 +1,101 @@
-//! Which physical buttons the applications did not see go down.
+//! What happens to a physical event: whether the applications see it, and what
+//! `Hooks` is told. Pure, so that `tests/windows_logic.rs` runs it everywhere.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
-use mousecraft_core::{Button, Disposition, InputEvent};
+use mousecraft_core::{AppInfo, Button, Disposition, InputEvent};
 
-/// What to do with a physical event before asking `Hooks`.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Route {
-    /// Ask `Hooks`.
-    Feed,
-    /// Let it through without telling `Hooks`.
-    Pass,
-    /// Consume it without telling `Hooks`.
-    Swallow,
-    /// `Hooks` is busy: consume it and feed it later.
-    Defer,
+/// `Hooks`, once its lock is held.
+pub(super) trait Core {
+    fn input(&mut self, event: InputEvent) -> Disposition;
+    fn app(&mut self, info: AppInfo);
+}
+
+/// Waiting for the `Hooks` lock, in order.
+enum Pending {
+    Input(InputEvent),
+    App(AppInfo),
 }
 
 #[derive(Default)]
-pub(super) struct Buttons {
+pub(super) struct Router {
     /// Down was consumed and Up has not been seen.
     consumed: BTreeSet<Button>,
     /// Down passed without `Hooks` knowing.
     unfed: BTreeSet<Button>,
     /// Released on the engine's behalf; the physical Up is still to come.
     released: BTreeSet<Button>,
+    pending: VecDeque<Pending>,
 }
 
-impl Buttons {
-    /// Route a physical event. `busy` means the `Hooks` lock could not be taken.
-    pub fn route(&mut self, event: InputEvent, busy: bool) -> Route {
+impl Router {
+    /// Decide what happens to a physical event. `core` is `None` when the lock
+    /// could not be taken. `os_down` says that, for an Up, the system still holds
+    /// the button down: it saw the press, so it must see the release.
+    pub fn handle(
+        &mut self,
+        event: InputEvent,
+        mut core: Option<&mut dyn Core>,
+        os_down: bool,
+    ) -> Disposition {
+        if let Some(core) = core.as_deref_mut() {
+            self.drain(core);
+        }
         match event {
             InputEvent::ButtonDown(button) => {
                 self.released.remove(&button);
                 self.unfed.remove(&button);
-                if busy {
-                    self.unfed.insert(button);
-                    Route::Pass
-                } else {
-                    Route::Feed
+                // Still consumed means the previous release got lost.
+                let missed = self.consumed.remove(&button);
+                let release = InputEvent::ButtonUp(button);
+                match core {
+                    Some(core) => {
+                        if missed {
+                            self.feed(core, release);
+                        }
+                        self.feed(core, event)
+                    }
+                    None => {
+                        if missed {
+                            self.pending.push_back(Pending::Input(release));
+                        }
+                        self.unfed.insert(button);
+                        Disposition::Pass
+                    }
                 }
             }
             InputEvent::ButtonUp(button) => {
-                if self.unfed.remove(&button) {
-                    Route::Pass
+                let disposition = if self.unfed.remove(&button) {
+                    Disposition::Pass
                 } else if self.released.remove(&button) {
-                    Route::Swallow
-                } else if !busy {
-                    Route::Feed
-                } else if self.consumed.remove(&button) {
-                    Route::Defer
+                    Disposition::Consume
+                } else if let Some(core) = core {
+                    self.feed(core, event)
                 } else {
-                    Route::Pass
+                    // `Hooks` saw the press, so it gets the release later, whether
+                    // or not the applications see it now.
+                    self.pending.push_back(Pending::Input(event));
+                    if self.consumed.remove(&button) {
+                        Disposition::Consume
+                    } else {
+                        Disposition::Pass
+                    }
+                };
+                if os_down {
+                    Disposition::Pass
+                } else {
+                    disposition
                 }
             }
-            InputEvent::Wheel { .. } if busy => Route::Pass,
-            InputEvent::Wheel { .. } => Route::Feed,
+            InputEvent::Wheel { .. } => match core {
+                Some(core) => self.feed(core, event),
+                None => Disposition::Pass,
+            },
         }
     }
 
-    /// Record what `Hooks` decided about an event it was fed.
-    pub fn record(&mut self, event: InputEvent, disposition: Disposition) {
+    fn feed(&mut self, core: &mut dyn Core, event: InputEvent) -> Disposition {
+        let disposition = core.input(event);
         match event {
             InputEvent::ButtonDown(button) if disposition == Disposition::Consume => {
                 self.consumed.insert(button);
@@ -70,66 +105,31 @@ impl Buttons {
             }
             InputEvent::Wheel { .. } => {}
         }
+        disposition
     }
 
-    /// The Up to feed before `event`, if it presses a button that is still held:
-    /// the real Up got lost.
-    pub fn missed_release(&mut self, event: InputEvent) -> Option<InputEvent> {
-        match event {
-            InputEvent::ButtonDown(button) => self
-                .consumed
-                .remove(&button)
-                .then_some(InputEvent::ButtonUp(button)),
-            _ => None,
+    /// Give `Hooks` everything that was waiting for the lock.
+    pub fn drain(&mut self, core: &mut dyn Core) {
+        while let Some(pending) = self.pending.pop_front() {
+            match pending {
+                Pending::Input(event) => {
+                    self.feed(core, event);
+                }
+                Pending::App(info) => core.app(info),
+            }
         }
     }
 
-    /// The Ups to feed when the physical ones may never reach us.
-    pub fn release_all(&mut self) -> Vec<InputEvent> {
-        let buttons = std::mem::take(&mut self.consumed);
-        self.released.extend(&buttons);
-        buttons.into_iter().map(InputEvent::ButtonUp).collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use InputEvent::{ButtonDown, ButtonUp};
-
-    use super::*;
-
-    const BACK: Button = Button::Back;
-
-    #[test]
-    fn busy_hooks_defer_only_consumed_releases() {
-        let mut buttons = Buttons::default();
-        buttons.record(ButtonDown(BACK), Disposition::Consume);
-        assert_eq!(buttons.route(ButtonUp(BACK), true), Route::Defer);
-        assert_eq!(buttons.route(ButtonUp(Button::Left), true), Route::Pass);
-        // A press that passed unseen keeps its release unseen.
-        assert_eq!(buttons.route(ButtonDown(BACK), true), Route::Pass);
-        assert_eq!(buttons.route(ButtonUp(BACK), false), Route::Pass);
+    pub fn queue_app(&mut self, info: AppInfo) {
+        self.pending.push_back(Pending::App(info));
     }
 
-    #[test]
-    fn forced_release_swallows_the_late_up() {
-        let mut buttons = Buttons::default();
-        buttons.record(ButtonDown(BACK), Disposition::Consume);
-        assert_eq!(buttons.release_all(), [ButtonUp(BACK)]);
-        assert_eq!(buttons.release_all(), []);
-        assert_eq!(buttons.route(ButtonUp(BACK), false), Route::Swallow);
-        assert_eq!(buttons.route(ButtonUp(BACK), false), Route::Feed);
-    }
-
-    #[test]
-    fn second_press_releases_the_first() {
-        let mut buttons = Buttons::default();
-        assert_eq!(buttons.missed_release(ButtonDown(BACK)), None);
-        buttons.record(ButtonDown(BACK), Disposition::Consume);
-        assert_eq!(
-            buttons.missed_release(ButtonDown(BACK)),
-            Some(ButtonUp(BACK))
-        );
-        assert_eq!(buttons.missed_release(ButtonDown(BACK)), None);
+    /// Release every consumed button: the physical releases may never reach us.
+    pub fn release_all(&mut self) {
+        for button in std::mem::take(&mut self.consumed) {
+            self.released.insert(button);
+            self.pending
+                .push_back(Pending::Input(InputEvent::ButtonUp(button)));
+        }
     }
 }

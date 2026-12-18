@@ -1,0 +1,419 @@
+//! The pure logic of the Windows backend, with the system faked. It builds and runs
+//! on every platform.
+
+#[allow(dead_code)]
+#[path = "../src/windows/buttons.rs"]
+mod buttons;
+#[allow(dead_code)]
+#[path = "../src/windows/health.rs"]
+mod health;
+#[allow(dead_code)]
+#[path = "../src/windows/output.rs"]
+mod output;
+
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use buttons::{Core, Router};
+use health::{Fault, Focus, Health, Recovery, Sample};
+use mousecraft_core::{AppInfo, Button, Disposition, InputEvent, Key, OutputEvent, WheelAxis};
+use output::{Injector, Message, Os, coalesce, serve};
+
+use Disposition::{Consume, Pass};
+use InputEvent::{ButtonDown, ButtonUp};
+
+const BACK: Button = Button::Back;
+
+/// Consumes every button but Left.
+#[derive(Default)]
+struct Engine(Vec<InputEvent>);
+
+impl Core for Engine {
+    fn input(&mut self, event: InputEvent) -> Disposition {
+        self.0.push(event);
+        match event {
+            ButtonDown(Button::Left) | ButtonUp(Button::Left) => Pass,
+            _ => Consume,
+        }
+    }
+
+    fn app(&mut self, _: AppInfo) {}
+}
+
+impl Engine {
+    fn take(&mut self) -> Vec<InputEvent> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+fn free(router: &mut Router, engine: &mut Engine, event: InputEvent) -> Disposition {
+    router.handle(event, Some(engine), false)
+}
+
+fn busy(router: &mut Router, event: InputEvent) -> Disposition {
+    router.handle(event, None, false)
+}
+
+#[test]
+fn a_release_while_busy_reaches_the_engine_later() {
+    let (mut router, mut engine) = Default::default();
+    free(&mut router, &mut engine, ButtonDown(BACK));
+    free(&mut router, &mut engine, ButtonDown(Button::Left));
+    assert_eq!(busy(&mut router, ButtonUp(BACK)), Consume);
+    // Passed to the applications, and still paired for the engine.
+    assert_eq!(busy(&mut router, ButtonUp(Button::Left)), Pass);
+    engine.take();
+    router.drain(&mut engine);
+    assert_eq!(engine.take(), [ButtonUp(BACK), ButtonUp(Button::Left)]);
+}
+
+#[test]
+fn a_press_that_passed_unfed_keeps_its_release_unfed() {
+    let (mut router, mut engine) = Default::default();
+    assert_eq!(busy(&mut router, ButtonDown(BACK)), Pass);
+    assert_eq!(free(&mut router, &mut engine, ButtonUp(BACK)), Pass);
+    assert_eq!(engine.take(), []);
+}
+
+#[test]
+fn a_second_press_releases_the_first() {
+    let (mut router, mut engine) = Default::default();
+    free(&mut router, &mut engine, ButtonDown(BACK));
+    free(&mut router, &mut engine, ButtonDown(BACK));
+    assert_eq!(
+        engine.take(),
+        [ButtonDown(BACK), ButtonUp(BACK), ButtonDown(BACK)]
+    );
+    // Also when the second one passes because the engine is busy.
+    assert_eq!(busy(&mut router, ButtonDown(BACK)), Pass);
+    router.drain(&mut engine);
+    assert_eq!(engine.take(), [ButtonUp(BACK)]);
+}
+
+#[test]
+fn a_forced_release_swallows_the_late_up() {
+    let (mut router, mut engine) = Default::default();
+    free(&mut router, &mut engine, ButtonDown(BACK));
+    router.release_all();
+    router.release_all();
+    assert_eq!(free(&mut router, &mut engine, ButtonUp(BACK)), Consume);
+    assert_eq!(engine.take(), [ButtonDown(BACK), ButtonUp(BACK)]);
+}
+
+#[test]
+fn an_up_the_system_waits_for_is_never_swallowed() {
+    let (mut router, mut engine) = Default::default();
+    // After a forced release.
+    free(&mut router, &mut engine, ButtonDown(BACK));
+    router.release_all();
+    assert_eq!(router.handle(ButtonUp(BACK), Some(&mut engine), true), Pass);
+    // Consumed by the engine, after a press the system saw anyway.
+    free(&mut router, &mut engine, ButtonDown(BACK));
+    engine.take();
+    assert_eq!(router.handle(ButtonUp(BACK), Some(&mut engine), true), Pass);
+    assert_eq!(engine.take(), [ButtonUp(BACK)]);
+    // And while busy.
+    free(&mut router, &mut engine, ButtonDown(BACK));
+    assert_eq!(router.handle(ButtonUp(BACK), None, true), Pass);
+}
+
+#[test]
+fn the_real_engine_stays_paired_when_busy() {
+    use mousecraft_core::{Action, AppMatch, Config, Layer, Timestamp};
+    struct Real(mousecraft_core::Engine);
+    impl Core for Real {
+        fn input(&mut self, event: InputEvent) -> Disposition {
+            self.0.handle(event, Timestamp(0)).disposition
+        }
+        fn app(&mut self, info: AppInfo) {
+            self.0.set_active_app(&info, Timestamp(0));
+        }
+    }
+    // Left is unbound, except in the profile of "bound".
+    let mut config = Config::default();
+    let mut bound = config.profiles[0].clone();
+    bound.name = "bound".into();
+    bound.matches = vec![AppMatch {
+        process: Some("bound".into()),
+        ..AppMatch::default()
+    }];
+    let mut layer = Layer::default();
+    layer.bindings.insert(Button::Left, Action::Disabled);
+    bound.layers = vec![layer];
+    config.profiles.push(bound);
+
+    let mut engine = Real(mousecraft_core::Engine::new(config));
+    let mut router = Router::default();
+    let left = Button::Left;
+    router.handle(ButtonDown(left), Some(&mut engine), false);
+    assert_eq!(router.handle(ButtonUp(left), None, false), Pass);
+    router.queue_app(AppInfo {
+        process_name: "bound".into(),
+        window_class: None,
+        title: None,
+    });
+    // An engine still holding Left would pass this press unresolved.
+    assert_eq!(
+        router.handle(ButtonDown(left), Some(&mut engine), false),
+        Consume
+    );
+}
+
+#[derive(Default)]
+struct System {
+    sent: Vec<OutputEvent>,
+    /// How many events `send` lets out; all when `None`.
+    room: Option<usize>,
+    down: Vec<OutputEvent>,
+    blocked: bool,
+    report: Option<mpsc::Sender<OutputEvent>>,
+}
+
+impl Os for System {
+    fn send(&mut self, events: &[OutputEvent]) -> usize {
+        let sent = self.room.unwrap_or(events.len()).min(events.len());
+        self.sent.extend_from_slice(&events[..sent]);
+        if let Some(report) = &self.report {
+            events[..sent]
+                .iter()
+                .for_each(|e| drop(report.send(e.clone())));
+        }
+        sent
+    }
+    fn is_down(&mut self, release: &OutputEvent) -> bool {
+        self.down.contains(release)
+    }
+    fn blocked(&mut self) -> bool {
+        self.blocked
+    }
+    fn spawn(&mut self, _: Vec<String>) {}
+}
+
+fn ctrl(pressed: bool) -> OutputEvent {
+    OutputEvent::Key {
+        key: Key::Ctrl,
+        pressed,
+    }
+}
+
+fn wheel(delta: i32) -> OutputEvent {
+    OutputEvent::Wheel {
+        axis: WheelAxis::Vertical,
+        delta,
+    }
+}
+
+fn sent(injector: &mut Injector<System>) -> Vec<OutputEvent> {
+    std::mem::take(&mut injector.os.sent)
+}
+
+#[test]
+fn an_unsent_release_is_kept_and_sent_again() {
+    let mut injector = Injector::new(System::default());
+    injector.inject([ctrl(true)]);
+    injector.os.room = Some(0);
+    injector.inject([ctrl(false)]);
+    assert!(injector.has_pending());
+    sent(&mut injector);
+    injector.os.room = None;
+    // Not reading as down: the desktop may just not be ours.
+    injector.retry();
+    assert_eq!(sent(&mut injector), [ctrl(false)]);
+    assert!(!injector.has_pending());
+}
+
+#[test]
+fn a_discarded_release_waits_for_a_reachable_window() {
+    let mut injector = Injector::new(System::default());
+    injector.os.blocked = true;
+    injector.inject([ctrl(true), ctrl(false)]);
+    sent(&mut injector);
+    injector.retry();
+    assert_eq!(sent(&mut injector), []);
+    injector.os.blocked = false;
+    injector.os.down = vec![ctrl(false)];
+    injector.retry();
+    assert_eq!(sent(&mut injector), [ctrl(false)]);
+    // Still down, so still owed; once it reads up, forgotten.
+    injector.os.down.clear();
+    injector.retry();
+    assert_eq!(sent(&mut injector), []);
+    assert!(!injector.has_pending());
+}
+
+#[test]
+fn a_new_press_cancels_the_owed_release() {
+    let mut injector = Injector::new(System::default());
+    injector.os.blocked = true;
+    injector.inject([ctrl(true), ctrl(false)]);
+    injector.inject([ctrl(true)]);
+    assert!(!injector.has_pending());
+}
+
+#[test]
+fn what_is_held_is_released_on_drop() {
+    let (report, sent) = mpsc::channel();
+    let system = System {
+        report: Some(report),
+        ..System::default()
+    };
+    let mut injector = Injector::new(system);
+    injector.inject([ctrl(true)]);
+    drop(injector);
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [ctrl(true), ctrl(false)]
+    );
+}
+
+#[test]
+fn owed_releases_are_retried_without_being_asked() {
+    let (report, sent) = mpsc::channel();
+    let (messages, inbox) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        let system = System {
+            report: Some(report),
+            ..System::default()
+        };
+        let mut injector = Injector::new(system);
+        injector.os.room = Some(0);
+        injector.inject([ctrl(false)]);
+        injector.os.room = None;
+        serve(&inbox, &mut injector);
+    });
+    let retried = sent.recv_timeout(Duration::from_secs(10));
+    messages.send(Message::Stop).unwrap();
+    thread.join().unwrap();
+    assert_eq!(retried, Ok(ctrl(false)));
+}
+
+#[test]
+fn scroll_is_merged_capped_and_fits_the_message() {
+    let other = ctrl(true);
+    assert_eq!(
+        coalesce(vec![wheel(1), wheel(2), other.clone(), wheel(3)]),
+        [wheel(3), other.clone(), wheel(3)]
+    );
+    assert_eq!(coalesce(vec![wheel(5), wheel(-5)]), []);
+    // A backlog is capped; one large event is not.
+    assert_eq!(coalesce(vec![wheel(600); 60]), [wheel(1_200)]);
+    assert_eq!(coalesce(vec![wheel(-600); 60]), [wheel(-1_200)]);
+    assert_eq!(
+        coalesce(vec![wheel(1_200), other.clone(), wheel(120)]),
+        [wheel(1_200), other]
+    );
+    assert_eq!(coalesce(vec![wheel(12_000)]), [wheel(12_000)]);
+    assert_eq!(coalesce(vec![wheel(40_000)]), [wheel(32_760), wheel(7_240)]);
+}
+
+#[derive(Default)]
+struct Recorder {
+    installs: u32,
+    releases: u32,
+    registrations: u32,
+    fail: bool,
+    warnings: Vec<(Fault, bool)>,
+}
+
+impl Recovery for Recorder {
+    fn install_hook(&mut self) -> bool {
+        self.installs += 1;
+        !self.fail
+    }
+    fn release_buttons(&mut self) {
+        self.releases += 1;
+    }
+    fn register_session(&mut self) -> bool {
+        self.registrations += 1;
+        !self.fail
+    }
+    fn warn(&mut self, fault: Fault, active: bool) {
+        self.warnings.push((fault, active));
+    }
+}
+
+fn seconds(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+#[test]
+fn a_stall_reinstalls_and_releases() {
+    let start = Instant::now();
+    let (mut health, mut os) = (Health::new(start), Recorder::default());
+    health.run(start, &mut os);
+    assert_eq!((os.installs, os.releases), (0, 0));
+    health.stall();
+    health.run(start, &mut os);
+    health.run(start, &mut os);
+    assert_eq!((os.installs, os.releases), (1, 1));
+}
+
+#[test]
+fn failures_are_retried_and_reported() {
+    let start = Instant::now();
+    let mut health = Health::new(start);
+    let mut os = Recorder {
+        fail: true,
+        ..Recorder::default()
+    };
+    health.stall();
+    health.run(start, &mut os);
+    assert_eq!(os.warnings, [(Fault::Hook, true), (Fault::Session, true)]);
+    assert!(health.idle(start) <= seconds(1));
+    os.fail = false;
+    os.warnings.clear();
+    health.run(start + seconds(1), &mut os);
+    health.run(start + seconds(2), &mut os);
+    assert_eq!((os.installs, os.registrations, os.releases), (2, 2, 1));
+    assert_eq!(os.warnings, [(Fault::Hook, false), (Fault::Session, false)]);
+}
+
+#[test]
+fn a_hook_that_misses_the_cursor_is_reinstalled() {
+    let start = Instant::now();
+    let (mut health, mut os) = (Health::new(start), Recorder::default());
+    let sample = |n: u32, callbacks| Sample {
+        input_tick: n,
+        cursor: (n as i32, 0),
+        callbacks,
+    };
+    health.observe(start, sample(1, 1), &mut os);
+    health.observe(start + seconds(1), sample(2, 2), &mut os);
+    assert_eq!(os.installs, 0, "the hook was called");
+    // Moved without input (`SetCursorPos`), then input without movement.
+    let moved = Sample {
+        cursor: (9, 9),
+        ..sample(2, 2)
+    };
+    health.observe(start + seconds(2), moved, &mut os);
+    health.observe(
+        start + seconds(3),
+        Sample {
+            input_tick: 3,
+            ..moved
+        },
+        &mut os,
+    );
+    assert_eq!(os.installs, 0);
+    for second in 4..10 {
+        health.observe(start + seconds(second), sample(second as u32, 2), &mut os);
+    }
+    assert_eq!(os.installs, 2, "at most once per five seconds");
+    assert_eq!(os.releases, 0);
+}
+
+#[test]
+fn only_higher_or_unreadable_processes_are_out_of_reach() {
+    assert_eq!(health::focus(0, None, Some(0x2000)), Focus::Gone);
+    assert_eq!(health::focus(4, None, Some(0x2000)), Focus::Higher);
+    assert_eq!(health::focus(4, Some(0x3000), Some(0x2000)), Focus::Higher);
+    assert_eq!(
+        health::focus(4, Some(0x2000), Some(0x2000)),
+        Focus::Reachable
+    );
+    assert_eq!(
+        health::focus(4, Some(0x2000), Some(0x3000)),
+        Focus::Reachable
+    );
+}

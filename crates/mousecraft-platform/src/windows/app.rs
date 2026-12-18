@@ -16,6 +16,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetWindowTextW, GetWindowThreadProcessId,
 };
 
+use super::health::{self, Focus};
+
 pub(super) fn app_info(window: HWND) -> AppInfo {
     let mut class = [0u16; 257];
     // SAFETY: the length passed is the buffer's.
@@ -34,29 +36,31 @@ pub(super) fn app_info(window: HWND) -> AppInfo {
     compose(image_path(pid), class, title)
 }
 
-/// Whether `window` belongs to a process of higher integrity than ours: we then
-/// neither see its input nor can inject into it (UIPI). Unknown counts as higher.
-pub(super) fn is_higher_integrity(window: HWND) -> bool {
+/// The process that owns `window`; 0 when the window is gone.
+pub(super) fn process_of(window: HWND) -> u32 {
     let mut pid = 0;
     // SAFETY: `pid` is a valid out pointer; a bad window leaves it 0.
     unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    pid
+}
+
+/// Whether we can see the input of `window` and inject into it.
+pub(super) fn focus(window: HWND) -> Focus {
+    let pid = process_of(window);
     // SAFETY: the handle is checked and closed.
     let target = unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
-            return true;
+            None
+        } else {
+            let level = integrity_level(process);
+            CloseHandle(process);
+            level
         }
-        let level = integrity_level(process);
-        CloseHandle(process);
-        level
     };
     // SAFETY: the pseudo handle of this process needs no closing.
     let own = integrity_level(unsafe { GetCurrentProcess() });
-    match (target, own) {
-        (Some(target), Some(own)) => target > own,
-        (None, _) => true,
-        (_, None) => false,
-    }
+    health::focus(pid, target, own)
 }
 
 /// The mandatory integrity RID of `process`.
@@ -129,6 +133,10 @@ fn compose(path: Option<String>, class: Option<String>, title: Option<String>) -
 
 #[cfg(test)]
 mod tests {
+    use std::ptr::null;
+
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+
     use super::*;
 
     #[test]
@@ -145,11 +153,29 @@ mod tests {
     }
 
     #[test]
-    fn unknown_windows_count_as_higher_integrity() {
-        assert!(is_higher_integrity(std::ptr::null_mut()));
-        // SAFETY: the pseudo handle of this process.
-        let own = integrity_level(unsafe { GetCurrentProcess() });
-        assert!(own.is_some_and(|level| level >= 0x1000), "{own:?}");
+    fn a_window_of_our_own_is_reachable() {
+        assert_eq!(focus(null_mut()), Focus::Gone);
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: a system class; the window is destroyed below.
+        unsafe {
+            let window = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!window.is_null());
+            assert_eq!(focus(window), Focus::Reachable);
+            DestroyWindow(window);
+        }
     }
 
     #[test]

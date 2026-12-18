@@ -17,7 +17,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, HWND_MESSAGE, OBJID_WINDOW,
     RegisterClassExW, WINEVENT_OUTOFCONTEXT, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
-    WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
+    WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use super::hook::current_state;
@@ -37,7 +38,7 @@ unsafe extern "system" fn event_proc(
         };
         match event {
             EVENT_SYSTEM_FOREGROUND if !window.is_null() => state.on_focus(window),
-            EVENT_SYSTEM_DESKTOPSWITCH => state.release_consumed(),
+            EVENT_SYSTEM_DESKTOPSWITCH => state.on_desktop_switch(),
             EVENT_OBJECT_NAMECHANGE if object == OBJID_WINDOW && child == 0 => {
                 state.on_name_change(window);
             }
@@ -51,18 +52,20 @@ pub(super) struct EventHook(HWINEVENTHOOK);
 
 impl EventHook {
     pub fn foreground() -> Option<Self> {
-        Self::install(EVENT_SYSTEM_FOREGROUND)
+        Self::install(EVENT_SYSTEM_FOREGROUND, 0)
     }
 
     pub fn desktop_switch() -> Option<Self> {
-        Self::install(EVENT_SYSTEM_DESKTOPSWITCH)
+        Self::install(EVENT_SYSTEM_DESKTOPSWITCH, 0)
     }
 
-    pub fn name_change() -> Option<Self> {
-        Self::install(EVENT_OBJECT_NAMECHANGE)
+    /// Only for one process: the event also fires for cursors, list items and
+    /// status bars, too much to receive from every process.
+    pub fn name_change(process: u32) -> Option<Self> {
+        Self::install(EVENT_OBJECT_NAMECHANGE, process)
     }
 
-    fn install(event: u32) -> Option<Self> {
+    fn install(event: u32, process: u32) -> Option<Self> {
         // SAFETY: `event_proc` matches WINEVENTPROC; out-of-context needs no module.
         let hook = unsafe {
             SetWinEventHook(
@@ -70,7 +73,7 @@ impl EventHook {
                 event,
                 null_mut(),
                 Some(event_proc),
-                0,
+                process,
                 0,
                 WINEVENT_OUTOFCONTEXT,
             )
@@ -92,12 +95,17 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_WTSSESSION_CHANGE
-        && matches!(wparam as u32, WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT)
-    {
+    if message == WM_WTSSESSION_CHANGE {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(state) = current_state() {
-                state.release_consumed();
+            let Some(state) = current_state() else {
+                return;
+            };
+            match wparam as u32 {
+                WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => {
+                    state.release_consumed();
+                }
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => state.retry(),
+                _ => {}
             }
         }));
         return 0;
@@ -106,15 +114,18 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-/// A message-only window registered for session change notifications.
-pub(super) struct SessionWindow(HWND);
+/// A message-only window for session change notifications.
+pub(super) struct SessionWindow {
+    window: HWND,
+    registered: bool,
+}
 
 impl SessionWindow {
-    pub fn create() -> Option<Self> {
+    pub fn create() -> Self {
         let class: Vec<u16> = "mousecraft-session\0".encode_utf16().collect();
         // SAFETY: `class` is NUL-terminated and outlives both calls; `window_proc`
         // matches WNDPROC.
-        unsafe {
+        let window = unsafe {
             let module = GetModuleHandleW(null());
             let description = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -125,7 +136,7 @@ impl SessionWindow {
             };
             // Fails if an earlier run registered it, which is fine.
             RegisterClassExW(&description);
-            let window = CreateWindowExW(
+            CreateWindowExW(
                 0,
                 class.as_ptr(),
                 null(),
@@ -138,25 +149,36 @@ impl SessionWindow {
                 null_mut(),
                 module,
                 null(),
-            );
-            if window.is_null() {
-                return None;
-            }
-            if WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) == 0 {
-                DestroyWindow(window);
-                return None;
-            }
-            Some(Self(window))
+            )
+        };
+        Self {
+            window,
+            registered: false,
         }
+    }
+
+    /// Fails early in a session, before Remote Desktop Services is up.
+    pub fn register(&mut self) -> bool {
+        if !self.registered && !self.window.is_null() {
+            // SAFETY: the window was created on this thread.
+            self.registered = unsafe {
+                WTSRegisterSessionNotification(self.window, NOTIFY_FOR_THIS_SESSION) != 0
+            };
+        }
+        self.registered
     }
 }
 
 impl Drop for SessionWindow {
     fn drop(&mut self) {
-        // SAFETY: registered and created by `create` on this thread.
+        // SAFETY: created and registered by this value on this thread.
         unsafe {
-            WTSUnRegisterSessionNotification(self.0);
-            DestroyWindow(self.0);
+            if self.registered {
+                WTSUnRegisterSessionNotification(self.window);
+            }
+            if !self.window.is_null() {
+                DestroyWindow(self.window);
+            }
         }
     }
 }
