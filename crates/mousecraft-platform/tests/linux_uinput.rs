@@ -176,39 +176,51 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
     let control = wait_for(Duration::from_secs(3), || slot.lock().unwrap().clone())
         .expect("backend did not become ready");
 
-    let grabbed = wait_for(Duration::from_secs(3), || {
-        let status = control.status();
-        if let Some(warning) = status
-            .warnings
-            .iter()
-            .find(|warning| warning.contains("permission denied"))
-        {
-            panic!(
-                "backend could not access the fake device (udev uaccess rule not installed?): {warning:?}; all warnings: {:?}",
-                status.warnings
-            );
-        }
-        status
+    // A "permission denied" warning may show up briefly: udev publishes the device before it
+    // applies the uaccess ACL, and the backend retries when the ACL arrives.
+    let grabbed = wait_for(Duration::from_secs(5), || {
+        control
+            .status()
             .grabbed_devices
             .iter()
             .any(|name| name == FAKE_NAME)
             .then_some(())
     });
-    assert!(grabbed.is_some(), "backend did not grab the fake mouse");
+    assert!(
+        grabbed.is_some(),
+        "backend did not grab the fake mouse (udev uaccess rule not installed?); warnings: {:?}",
+        control.status().warnings
+    );
+    assert!(
+        wait_for(Duration::from_secs(1), || {
+            let warnings = control.status().warnings;
+            let denied = warnings.iter().any(|w| w.contains("permission denied"));
+            (!denied).then_some(())
+        })
+        .is_some(),
+        "the permission warning outlived the grab: {:?}",
+        control.status().warnings
+    );
 
     let clone_path = wait_for(Duration::from_secs(3), || {
         find_event_node(&format!("mousecraft: {FAKE_NAME}"))
     })
     .expect("backend did not create the mousecraft clone device");
 
-    let mut clone_dev = match Device::open(&clone_path) {
-        Ok(device) => device,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => panic!(
-            "cannot open clone {}: {e}; install packaging/linux/70-mousecraft.rules and reload udev",
+    // udev adds the uaccess ACL a moment after the node appears.
+    let mut clone_dev = wait_for(Duration::from_secs(3), || {
+        match Device::open(&clone_path) {
+            Ok(device) => Some(device),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => None,
+            Err(e) => panic!("cannot open clone {}: {e}", clone_path.display()),
+        }
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "permission denied opening clone {}; install packaging/linux/70-mousecraft.rules and reload udev",
             clone_path.display()
-        ),
-        Err(e) => panic!("cannot open clone {}: {e}", clone_path.display()),
-    };
+        )
+    });
     assert!(
         clone_dev.properties().contains(PropType::POINTING_STICK),
         "clone lost the source's input properties"

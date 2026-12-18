@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=mousecraft
+GenericName=Mouse settings
+GenericName[es]=Ajustes del ratón
+Comment=Remap mouse buttons, smooth scrolling and macros for every app
+Comment[es]=Reasigna botones del ratón, desplazamiento suave y macros para cada app
+Exec=mousecraft
+Icon=io.github.oxakromax.mousecraft
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=mouse;button;macro;scroll;remap;ratón;botón;
+StartupWMClass=io.github.oxakromax.mousecraft

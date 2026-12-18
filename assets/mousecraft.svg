@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2a2f45"/>
+      <stop offset="1" stop-color="#12141f"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#22a6f2"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <g transform="translate(256 256) scale(1.12) translate(-223 -256)">
+  <!-- body -->
+  <rect x="176" y="84" width="208" height="344" rx="104" fill="#f4f6fb"/>
+  <path d="M280 84v132M176 216h208" stroke="#12141f" stroke-width="14" fill="none"/>
+  <!-- wheel -->
+  <rect x="262" y="124" width="36" height="72" rx="18" fill="#12141f"/>
+  <!-- the two side buttons are up and down arrows -->
+  <path d="M112 152l48 58a8 8 0 0 1-6 13H70a8 8 0 0 1-6-13z" fill="url(#accent)"/>
+  <path d="M112 360l48-58a8 8 0 0 0-6-13H70a8 8 0 0 0-6 13z" fill="url(#accent)"/>
+  </g>
+</svg>
