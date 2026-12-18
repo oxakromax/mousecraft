@@ -63,9 +63,17 @@ impl Os for Windows {
         // The event each record came from.
         let mut origin = Vec::with_capacity(events.len());
         let mut layout = None;
+        let swapped = map::buttons_swapped();
         for (index, event) in events.iter().enumerate() {
             let keys = &mut self.keys;
-            let input = map::input_for(event, |key, pressed| {
+            let physical = match *event {
+                OutputEvent::Button { button, pressed } => Some(OutputEvent::Button {
+                    button: map::physical(button, swapped),
+                    pressed,
+                }),
+                _ => None,
+            };
+            let input = map::input_for(physical.as_ref().unwrap_or(event), |key, pressed| {
                 if !pressed && let Some(&codes) = keys.get(&key) {
                     return codes;
                 }

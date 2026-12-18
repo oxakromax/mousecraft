@@ -5,9 +5,9 @@ use std::ptr::null_mut;
 use mousecraft_core::{Button, InputEvent, Key, OutputEvent, WheelAxis};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, LLMHF_INJECTED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, LLMHF_INJECTED, SM_SWAPBUTTON,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 
 use super::MOUSECRAFT_SIGNATURE;
@@ -228,9 +228,24 @@ pub(super) fn resolve_key(key: Key, layout: HKL) -> (VIRTUAL_KEY, u16) {
     }
 }
 
-/// The virtual key `GetAsyncKeyState` knows a button by. It reports physical
-/// buttons, which is also what the hook and `SendInput` deal in, so swapped
-/// buttons need no translation.
+/// The hook reports buttons as the applications get them, after the user's swap of
+/// left and right; `SendInput` and `GetAsyncKeyState` deal in physical buttons.
+/// The translation is the same both ways.
+pub(super) fn physical(button: Button, swapped: bool) -> Button {
+    match button {
+        Button::Left if swapped => Button::Right,
+        Button::Right if swapped => Button::Left,
+        _ => button,
+    }
+}
+
+/// Whether the user has swapped the left and right buttons.
+pub(super) fn buttons_swapped() -> bool {
+    // SAFETY: no pointers.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+
+/// The virtual key `GetAsyncKeyState` knows a physical button by.
 fn button_vk(button: Button) -> Option<VIRTUAL_KEY> {
     match button {
         Button::Left => Some(VK_LBUTTON),
@@ -250,7 +265,7 @@ pub(super) fn is_down(vk: VIRTUAL_KEY) -> bool {
 
 /// Whether the system holds the button of this message down.
 pub(super) fn button_is_down(button: Button) -> bool {
-    button_vk(button).is_some_and(is_down)
+    button_vk(physical(button, buttons_swapped())).is_some_and(is_down)
 }
 
 fn key_input(vk: VIRTUAL_KEY, scan: u16, extended: bool, pressed: bool) -> INPUT {
@@ -513,6 +528,14 @@ mod tests {
         assert_eq!(minus(us), (VK_OEM_MINUS, 0x0C));
         assert_ne!(minus(german).0, VK_OEM_MINUS);
         assert_eq!(minus(german).1, 0x0C);
+    }
+
+    #[test]
+    fn swapped_buttons_trade_places() {
+        assert_eq!(physical(Button::Left, false), Button::Left);
+        assert_eq!(physical(Button::Left, true), Button::Right);
+        assert_eq!(physical(Button::Right, true), Button::Left);
+        assert_eq!(physical(Button::Back, true), Button::Back);
     }
 
     #[test]

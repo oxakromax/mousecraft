@@ -253,8 +253,24 @@ fn consumed_buttons(fake: &Mutex<Fake>) {
     assert_eq!(passed(), expected);
 }
 
-/// What the hook and `GetAsyncKeyState` report with swapped buttons. The backend
-/// relies on both meaning the physical button.
+/// Swaps left and right while it lives.
+struct Swapped;
+
+impl Swapped {
+    fn new() -> Self {
+        unsafe { SwapMouseButton(1) };
+        Self
+    }
+}
+
+impl Drop for Swapped {
+    fn drop(&mut self) {
+        unsafe { SwapMouseButton(0) };
+    }
+}
+
+/// What the hook and `GetAsyncKeyState` report with swapped buttons, which the
+/// backend relies on: the hook the swapped button, the state the physical one.
 fn swapped_buttons() {
     let observe = |down, up, message| {
         PASSED.lock().unwrap().clear();
@@ -267,12 +283,11 @@ fn swapped_buttons() {
         println!("swapped, injected {message}: {observed:?}");
         observed
     };
-    unsafe { SwapMouseButton(1) };
+    let _swapped = Swapped::new();
     let left = observe(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, WM_LBUTTONDOWN);
     let right = observe(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, WM_RBUTTONDOWN);
-    unsafe { SwapMouseButton(0) };
-    assert_eq!(left, (vec![(WM_LBUTTONDOWN, 0)], true, false));
-    assert_eq!(right, (vec![(WM_RBUTTONDOWN, 0)], false, true));
+    assert_eq!(left, (vec![(WM_RBUTTONDOWN, 0)], true, false));
+    assert_eq!(right, (vec![(WM_LBUTTONDOWN, 0)], false, true));
 }
 
 /// Title changes of the foreground window reach `Hooks`. Skipped when the session
@@ -446,6 +461,19 @@ fn hook_inject_timer_and_shutdown() {
     );
     wait_for("spawn", || marker.is_dir());
     std::fs::remove_dir(&marker).unwrap();
+
+    // With swapped buttons, an injected Left is still the applications' left.
+    SEEN.lock().unwrap().clear();
+    {
+        let _swapped = Swapped::new();
+        let left = |pressed| OutputEvent::Button {
+            button: Button::Left,
+            pressed,
+        };
+        control.inject(vec![left(true), left(false)]);
+        wait_for("swapped output", || own().len() >= 2);
+    }
+    assert_eq!(own(), [(WM_LBUTTONDOWN, 0), (WM_LBUTTONUP, 0)]);
 
     fake.lock().unwrap().inputs.clear();
     consumed_buttons(&fake);
