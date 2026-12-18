@@ -1,0 +1,12 @@
+[Unit]
+Description=mousecraft mouse remapping daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/mousecraftd
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

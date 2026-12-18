@@ -12,7 +12,9 @@ thiserror.workspace = true
 log.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# added by the Linux backend task (evdev, zbus, ...)
+evdev = "0.13"
+rustix = { version = "1.1", features = ["event", "fs", "process", "time"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(windows)'.dependencies]
 # added by the Windows backend task (windows crate)
