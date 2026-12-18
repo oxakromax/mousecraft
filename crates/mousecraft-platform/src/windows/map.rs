@@ -578,7 +578,7 @@ mod tests {
                 "{key:?} shares a virtual key"
             );
         }
-        assert_eq!(seen.len(), 105);
+        assert_eq!(seen.len(), 106);
     }
 
     #[test]
