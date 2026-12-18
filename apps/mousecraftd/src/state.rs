@@ -1,0 +1,539 @@
+//! Shared daemon state: the engine, capture slot, recent apps, backend handle and
+//! the `Hooks` implementation used by the platform backend.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use mousecraft_core::{
+    AppInfo, Button, Disposition, Engine, InputEvent, OutputEvent, Timestamp, WheelAxis,
+};
+use mousecraft_ipc::{Event, EventBus, Status};
+use mousecraft_platform::{Control, DeviceDescriptor, Hooks};
+
+pub const MAX_RECENT_APPS: usize = 30;
+
+/// One in-flight `CaptureButton` request.
+#[derive(Debug, Default)]
+struct CaptureState {
+    active: bool,
+    completed: bool,
+    button: Option<Button>,
+}
+
+/// Coordinates a `CaptureButton` IPC request with the input thread.
+#[derive(Debug, Default)]
+pub struct Capture {
+    state: Mutex<CaptureState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureError {
+    Busy,
+}
+
+impl Capture {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Called from the input thread for a physical button press. Returns whether
+    /// the press was consumed by a pending capture.
+    pub fn try_capture(&self, button: Button) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.active && !state.completed {
+            state.button = Some(button);
+            state.completed = true;
+            self.changed.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_active(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+    }
+
+    /// Wait for the next press, or `None` after `timeout_ms`.
+    pub fn wait(&self, timeout_ms: u32) -> Result<Option<Button>, CaptureError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.active {
+            return Err(CaptureError::Busy);
+        }
+        state.active = true;
+        state.completed = false;
+        state.button = None;
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        loop {
+            if state.completed {
+                let button = state.button.take();
+                state.active = false;
+                state.completed = false;
+                return Ok(button);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                state.active = false;
+                return Ok(None);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, _) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+}
+
+/// Everything shared between the input hooks, the IPC handler and the main thread.
+pub struct Shared {
+    pub engine: Mutex<Engine>,
+    pub active_app: Mutex<Option<AppInfo>>,
+    recent_apps: Mutex<Vec<AppInfo>>,
+    pub capture: Capture,
+    pub config_path: PathBuf,
+    config_warning: Mutex<Option<String>>,
+    events: Mutex<Option<EventBus>>,
+    control: Mutex<Option<Arc<dyn Control>>>,
+    started: Instant,
+    pub shutdown_started: AtomicBool,
+}
+
+impl Shared {
+    pub fn new(engine: Engine, config_path: PathBuf, config_warning: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            engine: Mutex::new(engine),
+            active_app: Mutex::new(None),
+            recent_apps: Mutex::new(Vec::new()),
+            capture: Capture::new(),
+            config_path,
+            config_warning: Mutex::new(config_warning),
+            events: Mutex::new(None),
+            control: Mutex::new(None),
+            started: Instant::now(),
+            shutdown_started: AtomicBool::new(false),
+        })
+    }
+
+    pub fn now(&self) -> Timestamp {
+        Timestamp::from_micros(self.started.elapsed().as_micros() as u64)
+    }
+
+    pub fn set_event_bus(&self, bus: EventBus) {
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *events = Some(bus);
+    }
+
+    pub fn publish(&self, event: Event) {
+        let bus = self
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(bus) = bus {
+            bus.publish(event);
+        }
+    }
+
+    pub fn set_control(&self, control: Arc<dyn Control>) {
+        let mut slot = self
+            .control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(control);
+    }
+
+    pub fn control(&self) -> Option<Arc<dyn Control>> {
+        self.control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn clear_config_warning(&self) {
+        let mut warning = self
+            .config_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *warning = None;
+    }
+
+    pub fn status(&self) -> Status {
+        let (paused, active_profile, active_layer) = {
+            let engine = self
+                .engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                engine.is_paused(),
+                engine.active_profile().to_string(),
+                engine.active_layer(),
+            )
+        };
+        let active_app = self
+            .active_app
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let backend = self
+            .control()
+            .map(|control| control.status())
+            .unwrap_or_default();
+        let config_warning = self
+            .config_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut warnings = Vec::new();
+        if let Some(warning) = config_warning {
+            warnings.push(warning);
+        }
+        warnings.extend(backend.warnings);
+
+        Status {
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            paused,
+            active_profile,
+            active_layer,
+            active_app,
+            grabbed_devices: backend.grabbed_devices,
+            app_detection: backend.app_detection,
+            warnings,
+        }
+    }
+
+    pub fn record_recent(&self, app: AppInfo) {
+        let mut recent = self
+            .recent_apps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = app_key(&app);
+        recent.retain(|existing| app_key(existing) != key);
+        recent.insert(0, app);
+        recent.truncate(MAX_RECENT_APPS);
+    }
+
+    pub fn recent_apps(&self) -> Vec<AppInfo> {
+        self.recent_apps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+fn app_key(app: &AppInfo) -> (String, Option<String>) {
+    (
+        app.process_name.to_lowercase(),
+        app.window_class.as_ref().map(|class| class.to_lowercase()),
+    )
+}
+
+/// Ask the backend to shut down, at most once.
+pub fn request_shutdown(shared: &Shared) {
+    if shared.shutdown_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(control) = shared.control() {
+        control.shutdown();
+    }
+}
+
+/// `Hooks` implementation wrapping the engine plus capture and app tracking.
+pub struct DaemonHooks {
+    shared: Arc<Shared>,
+}
+
+impl DaemonHooks {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        DaemonHooks { shared }
+    }
+}
+
+fn wheel_button(axis: WheelAxis, delta: i32) -> Button {
+    match (axis, delta > 0) {
+        (WheelAxis::Vertical, true) => Button::WheelUp,
+        (WheelAxis::Vertical, false) => Button::WheelDown,
+        (WheelAxis::Horizontal, true) => Button::WheelRight,
+        (WheelAxis::Horizontal, false) => Button::WheelLeft,
+    }
+}
+
+impl Hooks for DaemonHooks {
+    fn on_input(&mut self, event: InputEvent, now: Timestamp) -> (Disposition, Vec<OutputEvent>) {
+        let captured = match event {
+            InputEvent::ButtonDown(button) => self.shared.capture.try_capture(button),
+            InputEvent::Wheel { axis, delta } if delta != 0 => {
+                self.shared.capture.try_capture(wheel_button(axis, delta))
+            }
+            _ => false,
+        };
+        if captured {
+            return (Disposition::Consume, Vec::new());
+        }
+        let mut engine = self
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let output = engine.handle(event, now);
+        (output.disposition, output.events)
+    }
+
+    fn on_tick(&mut self, now: Timestamp) -> Vec<OutputEvent> {
+        let mut engine = self
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.tick(now)
+    }
+
+    fn next_deadline(&self) -> Option<Timestamp> {
+        let engine = self
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.next_deadline()
+    }
+
+    fn on_active_app(&mut self, app: AppInfo, now: Timestamp) -> Vec<OutputEvent> {
+        {
+            let mut engine = self
+                .shared
+                .engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            engine.set_active_app(&app, now);
+        }
+        {
+            let mut active = self
+                .shared
+                .active_app
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *active = Some(app.clone());
+        }
+        self.shared.record_recent(app.clone());
+        self.shared.publish(Event::ActiveApp { app });
+        Vec::new()
+    }
+
+    fn wants_device(&self, device: &DeviceDescriptor) -> bool {
+        if !device.is_pointer || device.name.starts_with("mousecraft:") {
+            return false;
+        }
+        let engine = self
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let filter = &engine.config().devices;
+        let name = device.name.to_lowercase();
+        if filter
+            .exclude
+            .iter()
+            .any(|excluded| name.contains(&excluded.to_lowercase()))
+        {
+            return false;
+        }
+        if !filter.include.is_empty() {
+            return filter
+                .include
+                .iter()
+                .any(|included| name.contains(&included.to_lowercase()));
+        }
+        !engine.bound_buttons().is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mousecraft_core::{Action, Config};
+    use mousecraft_platform::BackendStatus;
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Default)]
+    struct FakeState {
+        refresh_count: usize,
+        injected: Vec<Vec<OutputEvent>>,
+        wake_count: usize,
+        shutdown_count: usize,
+        status: BackendStatus,
+        devices: Vec<DeviceDescriptor>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeControl {
+        state: Arc<StdMutex<FakeState>>,
+    }
+
+    impl FakeControl {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn snapshot(&self) -> std::sync::MutexGuard<'_, FakeState> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
+    impl Control for FakeControl {
+        fn refresh_devices(&self) {
+            self.snapshot().refresh_count += 1;
+        }
+
+        fn inject(&self, events: Vec<OutputEvent>) {
+            self.snapshot().injected.push(events);
+        }
+
+        fn wake(&self) {
+            self.snapshot().wake_count += 1;
+        }
+
+        fn status(&self) -> BackendStatus {
+            self.snapshot().status.clone()
+        }
+
+        fn list_devices(&self) -> Vec<DeviceDescriptor> {
+            self.snapshot().devices.clone()
+        }
+
+        fn shutdown(&self) {
+            self.snapshot().shutdown_count += 1;
+        }
+    }
+
+    fn config_with_back_button() -> Config {
+        let mut config = Config::default();
+        config.profiles[0].layers[0].bindings.insert(
+            Button::Back,
+            Action::Button {
+                button: Button::Right,
+            },
+        );
+        config.validate().unwrap();
+        config
+    }
+
+    fn pointer(name: &str) -> DeviceDescriptor {
+        DeviceDescriptor {
+            name: name.to_string(),
+            path: "/dev/input/event0".to_string(),
+            vendor_id: 1,
+            product_id: 2,
+            is_pointer: true,
+        }
+    }
+
+    fn shared_with(config: Config) -> (Arc<Shared>, FakeControl) {
+        let shared = Shared::new(Engine::new(config), PathBuf::from("/tmp/config.toml"), None);
+        let control = FakeControl::new();
+        shared.set_control(Arc::new(control.clone()));
+        (shared, control)
+    }
+
+    #[test]
+    fn wants_device_filters_by_pointer_name_and_config() {
+        let (shared, _) = shared_with(Config::default());
+        let hooks = DaemonHooks::new(shared.clone());
+        // No bindings anywhere: empty include grabs nothing.
+        assert!(!hooks.wants_device(&pointer("Logitech G502")));
+
+        let (shared, _) = shared_with(config_with_back_button());
+        let hooks = DaemonHooks::new(shared);
+        assert!(hooks.wants_device(&pointer("Logitech G502")));
+        assert!(!hooks.wants_device(&pointer("mousecraft: Logitech G502")));
+        let mut keyboard = pointer("Logitech Keyboard");
+        keyboard.is_pointer = false;
+        assert!(!hooks.wants_device(&keyboard));
+    }
+
+    #[test]
+    fn wants_device_honors_include_and_exclude_case_insensitively() {
+        let mut config = config_with_back_button();
+        config.devices.exclude = vec!["g502".into()];
+        let (shared, _) = shared_with(config);
+        let mut hooks = DaemonHooks::new(shared);
+        assert!(!hooks.wants_device(&pointer("Logitech G502")));
+        assert!(hooks.wants_device(&pointer("Razer Basilisk")));
+
+        let mut config = Config::default();
+        config.profiles[0].layers[0]
+            .bindings
+            .insert(Button::Back, Action::Disabled);
+        config.devices.include = vec!["RAZER".into()];
+        let (shared, _) = shared_with(config);
+        hooks = DaemonHooks::new(shared);
+        assert!(hooks.wants_device(&pointer("Razer Basilisk")));
+        assert!(!hooks.wants_device(&pointer("Logitech G502")));
+    }
+
+    #[test]
+    fn recent_apps_are_unique_most_recent_first_and_capped_at_30() {
+        let (shared, _) = shared_with(Config::default());
+        let mut hooks = DaemonHooks::new(shared.clone());
+        for i in 0..35 {
+            hooks.on_active_app(
+                AppInfo {
+                    process_name: format!("app{i}"),
+                    window_class: None,
+                    title: None,
+                },
+                Timestamp::from_micros(i as u64),
+            );
+        }
+        let recent = shared.recent_apps();
+        assert_eq!(recent.len(), 30);
+        assert_eq!(recent[0].process_name, "app34");
+        assert_eq!(recent[29].process_name, "app5");
+
+        // Focusing an existing app moves it to the front and updates its title.
+        hooks.on_active_app(
+            AppInfo {
+                process_name: "app20".into(),
+                window_class: None,
+                title: Some("new title".into()),
+            },
+            Timestamp::from_micros(100),
+        );
+        let recent = shared.recent_apps();
+        assert_eq!(recent.len(), 30);
+        assert_eq!(recent[0].process_name, "app20");
+        assert_eq!(recent[0].title.as_deref(), Some("new title"));
+        assert_eq!(
+            recent
+                .iter()
+                .filter(|app| app.process_name == "app20")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn shutdown_is_requested_at_most_once() {
+        let (shared, control) = shared_with(Config::default());
+        request_shutdown(&shared);
+        request_shutdown(&shared);
+        assert_eq!(control.snapshot().shutdown_count, 1);
+    }
+}

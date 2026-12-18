@@ -11,4 +11,4 @@ mousecraft-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
-# interprocess = "2"  # added by the IPC task
+interprocess = "2"

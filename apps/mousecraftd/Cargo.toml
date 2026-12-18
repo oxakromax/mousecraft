@@ -13,3 +13,4 @@ mousecraft-platform.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
+ctrlc = { version = "3", features = ["termination"] }
