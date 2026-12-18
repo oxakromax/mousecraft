@@ -123,7 +123,8 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     while !done() {
         assert!(
             start.elapsed() < Duration::from_secs(5),
-            "timed out: {what}"
+            "timed out: {what}; observer saw {:?}",
+            SEEN.lock().unwrap()
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -139,7 +140,15 @@ fn hook_inject_timer_and_shutdown() {
         thread::spawn(move || run(hooks, Box::new(move |control| ready.send(control).unwrap())));
     let control = control.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(control.status().app_detection);
-    thread::sleep(Duration::from_millis(300));
+    // The hook is installed after `on_ready`, and Windows may skip it while the
+    // process is still cold: probe until it answers, then start from a clean slate.
+    wait_for("the hook to answer", || {
+        send(MOUSEEVENTF_WHEEL, 1);
+        thread::sleep(Duration::from_millis(50));
+        !fake.lock().unwrap().inputs.is_empty()
+    });
+    thread::sleep(Duration::from_millis(200));
+    fake.lock().unwrap().inputs.clear();
     // Installed last, so it runs first and sees what the backend consumes.
     start_observer();
 
@@ -147,7 +156,11 @@ fn hook_inject_timer_and_shutdown() {
     send(MOUSEEVENTF_XUP, i32::from(XBUTTON1));
     send(MOUSEEVENTF_WHEEL, -40);
     send(MOUSEEVENTF_HWHEEL, 30);
-    wait_for("external input", || fake.lock().unwrap().inputs.len() >= 4);
+    // No assertion here: the comparison below shows what did arrive.
+    let start = Instant::now();
+    while fake.lock().unwrap().inputs.len() < 4 && start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(5));
+    }
 
     control.inject(vec![OutputEvent::Wheel {
         axis: WheelAxis::Horizontal,
