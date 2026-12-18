@@ -529,7 +529,7 @@ fn token_user_sid_string(process: windows_sys::Win32::Foundation::HANDLE) -> io:
 fn pipe_security_descriptor()
 -> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
     let sid = current_user_sid_string()?;
-    let sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
+    let sddl = format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)");
     let wide = widestring::U16CString::from_str(&sddl).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
