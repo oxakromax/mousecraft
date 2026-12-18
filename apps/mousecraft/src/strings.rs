@@ -6,6 +6,7 @@
 use mousecraft_core::config::{KeyMode, ScrollDirection, ScrollMode};
 use mousecraft_core::{Button, Key};
 
+use crate::backend::BackendError;
 use crate::model::{ActionKind, Problem, StepKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +68,6 @@ strings! {
     remove: "Remove", "Quitar";
     add_layer: "Add layer", "Añadir capa";
     remove_layer: "Remove layer", "Quitar capa";
-    layer_name: "Layer name", "Nombre de la capa";
     button_column: "Button", "Botón";
     action_column: "Action", "Acción";
     identify: "Identify button", "Identificar botón";
@@ -110,6 +110,18 @@ strings! {
     add_step: "Add step", "Añadir paso";
     move_up: "Up", "Subir";
     delay_ms: "Delay (ms)", "Espera (ms)";
+    not_responding: "Daemon not responding", "El daemon no responde";
+    pausing: "Pausing…", "Pausando…";
+    resuming: "Resuming…", "Reanudando…";
+    record_hint: "Keys are sent as US-layout positions. For symbols of other layouts use Add key.",
+        "Las teclas se envían como posiciones del teclado US. Para símbolos de otras distribuciones usa Añadir tecla.";
+    unrecordable: "This key can't be recorded here, use Add key.",
+        "Esta tecla no se puede grabar aquí, usa Añadir tecla.";
+    invalid_number: "Not a valid number; the last valid value is kept.",
+        "No es un número válido; se conserva el último valor válido.";
+    inherited_shift: "App profiles inherit Default's layers by number, so removing this one changes what they get.",
+        "Los perfiles de app heredan las capas de Default por número, así que quitar esta cambia lo que reciben.";
+    confirm_remove: "Remove anyway", "Quitar de todos modos";
 }
 
 impl Lang {
@@ -274,6 +286,40 @@ impl Lang {
             default
         } else {
             format!("{n}. {name}")
+        }
+    }
+
+    pub fn backend_error(self, error: &BackendError) -> String {
+        let es = self == Lang::Es;
+        match error {
+            BackendError::NotRunning if es => "mousecraftd no se está ejecutando".into(),
+            BackendError::NotRunning => "mousecraftd is not running".into(),
+            BackendError::Unexpected(response) if es => {
+                format!("respuesta inesperada de mousecraftd: {response}")
+            }
+            BackendError::Unexpected(response) => {
+                format!("unexpected response from mousecraftd: {response}")
+            }
+            BackendError::Spawn(e) if es => format!("No se pudo iniciar mousecraftd: {e}"),
+            BackendError::Spawn(e) => format!("Could not start mousecraftd: {e}"),
+            BackendError::Panicked(e) if es => format!("Error interno: {e}"),
+            BackendError::Panicked(e) => format!("Internal error: {e}"),
+            BackendError::Message(message) => message.clone(),
+        }
+    }
+
+    /// Notice after removing a layer that others pointed at.
+    pub fn now_disabled(self, bindings: &[(usize, Button)]) -> String {
+        let list: Vec<String> = bindings
+            .iter()
+            .map(|&(layer, button)| {
+                format!("{} · {}", self.layer_number(layer, ""), self.button(button))
+            })
+            .collect();
+        let list = list.join(", ");
+        match self {
+            Lang::En => format!("Now disabled, they pointed at the removed layer: {list}"),
+            Lang::Es => format!("Ahora desactivados, apuntaban a la capa quitada: {list}"),
         }
     }
 

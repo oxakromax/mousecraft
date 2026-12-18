@@ -123,16 +123,17 @@ pub enum ScrollField {
 }
 
 impl ScrollField {
-    /// (min, max, step) offered by the sliders, inside what validation accepts.
+    /// (min, max, step) of the sliders; the number fields accept the same range.
     pub fn range(self) -> (f32, f32, f32) {
         match self {
-            Self::Speed => (1.0, 100.0, 1.0),
-            Self::MaxSpeed => (1.0, 300.0, 1.0),
-            Self::Acceleration => (0.0, 300.0, 5.0),
-            Self::Inertia => (0.0, 1000.0, 10.0),
+            Self::Speed => (1.0, 1000.0, 1.0),
+            Self::MaxSpeed => (1.0, 1000.0, 1.0),
+            Self::Acceleration => (0.0, 10_000.0, 10.0),
+            Self::Inertia => (0.0, 5000.0, 10.0),
             Self::Rate => (30.0, 1000.0, 10.0),
-            Self::Steps => (1.0, 20.0, 1.0),
-            Self::Repeat => (0.0, 500.0, 10.0),
+            Self::Steps => (1.0, 100.0, 1.0),
+            // Validation has no upper limit for this one.
+            Self::Repeat => (0.0, 1000.0, 10.0),
         }
     }
 
@@ -161,8 +162,55 @@ impl ScrollField {
         })
     }
 
-    /// Set the value, keeping `max_speed >= speed`.
+    /// What a typed number means for this field; `None` if it is not valid.
+    pub fn parse(self, text: &str) -> Option<f64> {
+        let value: f64 = text.trim().parse().ok()?;
+        let (min, max, _) = self.range();
+        let (min, max) = (f64::from(min), f64::from(max));
+        let valid = match self {
+            // Anything above zero is a speed.
+            Self::Speed | Self::MaxSpeed => value > 0.0 && value <= max,
+            Self::Acceleration => (min..=max).contains(&value),
+            Self::Inertia | Self::Rate | Self::Steps => {
+                value.fract() == 0.0 && (min..=max).contains(&value)
+            }
+            Self::Repeat => {
+                value.fract() == 0.0
+                    && (value == 0.0 || (10.0..=f64::from(u32::MAX)).contains(&value))
+            }
+        };
+        valid.then_some(value)
+    }
+
+    /// Set the value from a slider, dragging the other speed along so that
+    /// `max_speed >= speed` holds.
     pub fn set(self, action: &mut Action, value: f64) {
+        self.set_raw(action, value);
+        let Action::Scroll {
+            speed, max_speed, ..
+        } = action
+        else {
+            return;
+        };
+        match self {
+            Self::Speed => *max_speed = max_speed.max(value),
+            Self::MaxSpeed => *speed = speed.min(value),
+            _ => {}
+        }
+    }
+
+    /// Set the value from a number field. The digits typed on the way to a
+    /// value are smaller than it, so `speed` may safely raise `max_speed`, but a
+    /// partial `max_speed` must not overwrite `speed`.
+    pub fn set_typed(self, action: &mut Action, value: f64) {
+        match self {
+            Self::Speed => self.set(action, value),
+            _ => self.set_raw(action, value),
+        }
+    }
+
+    /// Set only this field.
+    fn set_raw(self, action: &mut Action, value: f64) {
         let Action::Scroll {
             speed,
             max_speed,
@@ -177,14 +225,8 @@ impl ScrollField {
             return;
         };
         match self {
-            Self::Speed => {
-                *speed = value;
-                *max_speed = max_speed.max(value);
-            }
-            Self::MaxSpeed => {
-                *max_speed = value;
-                *speed = speed.min(value);
-            }
+            Self::Speed => *speed = value,
+            Self::MaxSpeed => *max_speed = value,
             Self::Acceleration => *acceleration = value,
             Self::Inertia => *inertia_ms = value.round() as u32,
             Self::Rate => *rate_hz = value.round() as u32,
@@ -237,6 +279,13 @@ impl StepKind {
 
 pub const MAX_STEPS: usize = 64;
 pub const MAX_TOTAL_DELAY_MS: u64 = 10_000;
+
+/// A typed delay; `None` unless it is a whole number of milliseconds.
+pub fn parse_delay(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| text.parse().ok()).flatten()
+}
 
 /// Something that would make the daemon reject the config.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,45 +431,52 @@ impl Editor {
         if !self.can_add_layer() {
             return;
         }
-        let number = self.profile().layers.len() + 1;
-        self.profile_mut().layers.push(Layer {
-            name: format!("Layer {number}"),
-            bindings: BTreeMap::new(),
-        });
-        self.layer = number - 1;
+        self.profile_mut().layers.push(empty_layer());
+        self.layer = self.profile().layers.len() - 1;
     }
 
     pub fn can_remove_layer(&self) -> bool {
         self.layer > 0
     }
 
+    /// Whether removing the selected layer moves what app profiles inherit,
+    /// which goes by layer number.
+    pub fn removal_shifts_inherited(&self) -> bool {
+        self.profile == 0
+            && self
+                .draft
+                .profiles
+                .iter()
+                .skip(1)
+                .any(|p| p.inherit_default)
+    }
+
     /// Remove the selected layer (never layer 1). Bindings that pointed at it
-    /// are removed and the ones pointing past it are renumbered.
-    pub fn remove_layer(&mut self) {
+    /// become `Disabled` and the ones pointing past it are renumbered. Returns
+    /// the disabled ones as (layer number after removal, button).
+    pub fn remove_layer(&mut self) -> Vec<(usize, Button)> {
+        let mut disabled = Vec::new();
         if !self.can_remove_layer() {
-            return;
+            return disabled;
         }
         let removed = self.layer + 1;
         let profile = self.profile_mut();
         profile.layers.remove(removed - 1);
         for (index, layer) in profile.layers.iter_mut().enumerate() {
-            layer.bindings.retain(|_, action| match action {
-                Action::LayerHold { layer } | Action::LayerToggle { layer } => {
-                    if *layer == removed {
-                        return false;
-                    }
-                    if *layer > removed {
-                        *layer -= 1;
-                    }
-                    true
+            for (&button, action) in &mut layer.bindings {
+                let (Action::LayerHold { layer } | Action::LayerToggle { layer }) = action else {
+                    continue;
+                };
+                if *layer > removed {
+                    *layer -= 1;
+                } else if *layer == removed {
+                    *action = Action::Disabled;
+                    disabled.push((index + 1, button));
                 }
-                _ => true,
-            });
-            if layer.name == format!("Layer {}", index + 2) {
-                layer.name = format!("Layer {}", index + 1);
             }
         }
         self.layer = removed - 2;
+        disabled
     }
 
     /// `name`, or `name 2`, `name 3`... so it does not clash (case-insensitive).
@@ -464,23 +520,19 @@ impl Editor {
             enabled: true,
             matches: vec![entry],
             inherit_default: true,
-            layers: vec![Layer {
-                name: "Layer 1".into(),
-                bindings: BTreeMap::new(),
-            }],
+            layers: vec![empty_layer()],
         });
         self.select_profile(self.draft.profiles.len() - 1);
         true
     }
 
-    /// Copy the selected profile under `copy_name` and select the copy. A copy
-    /// of Default has no app yet, so it gets an empty match entry to fill in.
+    /// Copy the selected profile under `copy_name` and select the copy. The
+    /// first match wins, so a copy with the same matches would never apply: it
+    /// gets an empty match entry to fill in instead.
     pub fn duplicate_profile(&mut self, copy_name: &str) {
         let mut copy = self.profile().clone();
         copy.name = self.unique_name(copy_name);
-        if copy.matches.is_empty() {
-            copy.matches.push(AppMatch::default());
-        }
+        copy.matches = vec![AppMatch::default()];
         let at = self.profile + 1;
         self.draft.profiles.insert(at, copy);
         self.select_profile(at);
@@ -591,17 +643,29 @@ impl Editor {
     }
 }
 
-/// The UI indexes `profiles[0]` and `layers[0]`, so make sure they exist.
+fn empty_layer() -> Layer {
+    // An empty name is shown as the translated "Layer N".
+    Layer {
+        name: String::new(),
+        bindings: BTreeMap::new(),
+    }
+}
+
+/// The UI indexes `profiles[0]` and `layers[0]`, so make sure they exist. Also
+/// drop layer names that only repeat the position, so they are translated and
+/// follow the layer when an earlier one is removed.
 fn normalize(config: &mut Config) {
     if config.profiles.is_empty() {
         config.profiles = Config::default().profiles;
     }
     for profile in &mut config.profiles {
         if profile.layers.is_empty() {
-            profile.layers.push(Layer {
-                name: "Layer 1".into(),
-                bindings: BTreeMap::new(),
-            });
+            profile.layers.push(empty_layer());
+        }
+        for (index, layer) in profile.layers.iter_mut().enumerate() {
+            if layer.name == format!("Layer {}", index + 1) {
+                layer.name.clear();
+            }
         }
     }
 }
@@ -705,6 +769,87 @@ pub fn key_from_name(name: &str) -> Option<Key> {
         "forward" => BrowserForward,
         _ => return None,
     })
+}
+
+/// What a recorded keystroke means: the key, and whether Shift goes with it.
+///
+/// GPUI reports the character the layout produced, not the physical key, and
+/// for symbols it also drops the Shift flag, so `shift` must be the real state
+/// of the modifier. Symbols are read as US positions; on a Spanish layout they
+/// are read with that layout's positions instead. `None` means the key cannot be
+/// recorded.
+pub fn recorded_key(
+    name: &str,
+    key_char: Option<&str>,
+    shift: bool,
+    ctrl_or_super: bool,
+    spanish: bool,
+) -> Option<(Key, bool)> {
+    use Key::*;
+    let mut chars = name.chars();
+    let symbol = match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_ascii_alphanumeric() => c,
+        _ => return key_from_name(name).map(|key| (key, shift)),
+    };
+    match key_char {
+        // The platform guessed a US key for a character such as "ñ".
+        Some(typed) if !typed.is_ascii() => return None,
+        // A dead key types nothing. Ctrl also suppresses the character.
+        None if !ctrl_or_super => return None,
+        _ => {}
+    }
+    let key = if spanish {
+        match (symbol, shift) {
+            ('\'', false) => Minus,
+            ('-', false) => Slash,
+            (',', false) => Comma,
+            ('.', false) => Period,
+            ('!', true) => Digit1,
+            ('"', true) => Digit2,
+            ('#', true) => Digit3,
+            ('$', true) => Digit4,
+            ('%', true) => Digit5,
+            ('&', true) => Digit6,
+            ('/', true) => Digit7,
+            ('(', true) => Digit8,
+            (')', true) => Digit9,
+            ('=', true) => Digit0,
+            ('?', true) => Minus,
+            ('_', true) => Slash,
+            (';', true) => Comma,
+            (':', true) => Period,
+            _ => return None,
+        }
+    } else if shift {
+        match symbol {
+            '!' => Digit1,
+            '@' => Digit2,
+            '#' => Digit3,
+            '$' => Digit4,
+            '%' => Digit5,
+            '^' => Digit6,
+            '&' => Digit7,
+            '*' => Digit8,
+            '(' => Digit9,
+            ')' => Digit0,
+            '_' => Minus,
+            '+' => Equal,
+            '{' => LeftBracket,
+            '}' => RightBracket,
+            '|' => Backslash,
+            ':' => Semicolon,
+            '"' => Apostrophe,
+            '<' => Comma,
+            '>' => Period,
+            '?' => Slash,
+            '~' => Grave,
+            _ => return None,
+        }
+    } else {
+        // A shifted-US symbol typed without Shift is another layout's key.
+        key_from_name(name)?
+    };
+    Some((key, shift))
 }
 
 /// Every key, for the "add key" dropdown (covers media keys the recorder
@@ -933,12 +1078,113 @@ mod tests {
         ed.remove_layer();
         assert_eq!(ed.layer_index(), 0);
         assert_eq!(ed.profile().layers.len(), 2);
-        assert_eq!(ed.action(Button::Extra1), None);
+        assert_eq!(ed.action(Button::Extra1), Some(&Action::Disabled));
         assert_eq!(
             ed.action(Button::Extra2),
             Some(&Action::LayerToggle { layer: 2 })
         );
-        assert_eq!(ed.profile().layers[1].name, "Layer 2");
+        assert_eq!(ed.profile().layers[1].name, "");
+    }
+
+    #[test]
+    fn removing_a_layer_reports_disabled_bindings_and_keeps_custom_names() {
+        let mut ed = editor();
+        ed.add_layer();
+        ed.add_layer();
+        // A custom name that looks like a default one for another position.
+        ed.draft.profiles[0].layers[0].name = "Layer 3".into();
+        ed.select_layer(0);
+        ed.set_action_kind(Button::Extra1, ActionKind::LayerHold);
+        ed.select_layer(1);
+        assert_eq!(ed.remove_layer(), vec![(1, Button::Extra1)]);
+        assert_eq!(ed.profile().layers[0].name, "Layer 3");
+    }
+
+    #[test]
+    fn only_default_layers_shift_inherited_ones() {
+        let mut ed = editor();
+        assert!(!ed.removal_shifts_inherited());
+        ed.add_profile("Firefox", firefox());
+        assert!(!ed.removal_shifts_inherited());
+        ed.select_profile(0);
+        assert!(ed.removal_shifts_inherited());
+    }
+
+    #[test]
+    fn positional_layer_names_are_stored_empty() {
+        let mut ed = editor();
+        assert_eq!(ed.draft.profiles[0].layers[0].name, "");
+        assert!(!ed.is_dirty());
+        ed.add_layer();
+        assert_eq!(ed.profile().layers[1].name, "");
+    }
+
+    #[test]
+    fn typed_numbers() {
+        assert_eq!(parse_delay(" 120 "), Some(120));
+        for bad in ["", "abc", "-5", "1.5", "2 s", "5000000000", "+1"] {
+            assert_eq!(parse_delay(bad), None, "{bad:?}");
+        }
+        assert_eq!(ScrollField::Speed.parse("1000"), Some(1000.0));
+        assert_eq!(ScrollField::Speed.parse("0.5"), Some(0.5));
+        assert_eq!(ScrollField::Speed.parse("0"), None);
+        assert_eq!(ScrollField::Speed.parse("1001"), None);
+        assert_eq!(ScrollField::Acceleration.parse("10000"), Some(10_000.0));
+        assert_eq!(ScrollField::Inertia.parse("5001"), None);
+        assert_eq!(ScrollField::Steps.parse("100"), Some(100.0));
+        assert_eq!(ScrollField::Steps.parse("2.5"), None);
+        assert_eq!(ScrollField::Repeat.parse("0"), Some(0.0));
+        assert_eq!(ScrollField::Repeat.parse("5"), None);
+        assert_eq!(ScrollField::Repeat.parse("nan"), None);
+    }
+
+    #[test]
+    fn typing_a_maximum_does_not_lower_the_speed() {
+        let mut action = default_scroll(ScrollDirection::Down);
+        ScrollField::MaxSpeed.set_typed(&mut action, 1.0);
+        assert_eq!(ScrollField::Speed.get(&action), Some(30.0));
+        ScrollField::Speed.set_typed(&mut action, 750.0);
+        assert_eq!(ScrollField::MaxSpeed.get(&action), Some(750.0));
+    }
+
+    #[test]
+    fn us_symbols_record_as_base_key_plus_shift() {
+        let us = |c: &str, shift| recorded_key(c, Some(c), shift, false, false);
+        let shifted = "!@#$%^&*()_+{}|:\"<>?~";
+        let base = "1234567890-=[]\\;',./`";
+        for (symbol, base) in shifted.chars().zip(base.chars()) {
+            let key = key_from_name(&base.to_string()).expect("base key");
+            assert_eq!(us(&symbol.to_string(), true), Some((key, true)), "{symbol}");
+            assert_eq!(us(&base.to_string(), false), Some((key, false)), "{base}");
+        }
+        assert_eq!(us("a", true), Some((Key::A, true)));
+        assert_eq!(us("tab", true), Some((Key::Tab, true)));
+        // Ctrl suppresses the character.
+        assert_eq!(
+            recorded_key("[", None, false, true, false),
+            Some((Key::LeftBracket, false))
+        );
+    }
+
+    #[test]
+    fn spanish_layout_characters() {
+        let es =
+            |name: &str, typed: Option<&str>, shift| recorded_key(name, typed, shift, false, true);
+        assert_eq!(es("a", Some("a"), false), Some((Key::A, false)));
+        assert_eq!(es("7", Some("7"), false), Some((Key::Digit7, false)));
+        for (symbol, digit) in [("\"", Key::Digit2), ("/", Key::Digit7), ("=", Key::Digit0)] {
+            assert_eq!(es(symbol, Some(symbol), true), Some((digit, true)));
+        }
+        // What GPUI reports for +, ñ, ´ (dead), ç, ¡ and ¿.
+        assert_eq!(es("+", Some("+"), false), None);
+        assert_eq!(es(";", Some("ñ"), false), None);
+        assert_eq!(es("'", None, false), None);
+        assert_eq!(es("\\", Some("ç"), false), None);
+        assert_eq!(es("exclamdown", Some("¡"), false), None);
+        assert_eq!(es("questiondown", Some("¿"), true), None);
+        // The same guesses are refused without knowing the layout.
+        assert_eq!(recorded_key("+", Some("+"), false, false, false), None);
+        assert_eq!(recorded_key(";", Some("ñ"), false, false, false), None);
     }
 
     #[test]
@@ -961,8 +1207,8 @@ mod tests {
         assert_eq!(ed.profile_index(), 2);
         assert_eq!(ed.profile().name, "Firefox 2");
         assert_eq!(ed.action(Button::Middle), Some(&Action::Disabled));
-        assert_eq!(ed.profile().matches, vec![firefox()]);
-        assert!(ed.problems().is_empty());
+        assert_eq!(ed.profile().matches, vec![AppMatch::default()]);
+        assert_eq!(ed.problems(), vec![Problem::NoMatch("Firefox 2".into())]);
     }
 
     #[test]

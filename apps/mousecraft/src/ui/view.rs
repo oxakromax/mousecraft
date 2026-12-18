@@ -2,8 +2,8 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::button::{Button as Btn, ButtonVariants};
 use gpui_component::input::{Escape, Input};
@@ -20,7 +20,8 @@ use super::widgets::WidgetId;
 use super::{KeyTarget, SettingsView};
 use crate::backend::BackendKind;
 use crate::model::{
-    ALL_KEYS, ActionKind, MAX_STEPS, ScrollField, StepKind, join_command, split_command,
+    ALL_KEYS, ActionKind, MAX_STEPS, ScrollField, StepKind, join_command, parse_delay,
+    split_command,
 };
 
 const DIRECTIONS: [ScrollDirection; 4] = [
@@ -58,6 +59,7 @@ impl SettingsView {
         let lang = self.lang;
         let theme = cx.theme();
         let (dot, state) = match self.kind {
+            _ if self.overdue > 0 => (theme.warning, lang.not_responding()),
             None => (theme.muted_foreground, lang.loading()),
             Some(BackendKind::Ipc) => (theme.success, lang.connected()),
             Some(BackendKind::File) => (theme.danger, lang.not_running()),
@@ -109,8 +111,13 @@ impl SettingsView {
                     })
                     .children(self.status.as_ref().map(|status| {
                         Switch::new("pause")
-                            .label(lang.pause())
+                            .label(match self.pause_pending {
+                                Some(true) => lang.pausing(),
+                                Some(false) => lang.resuming(),
+                                None => lang.pause(),
+                            })
                             .checked(status.paused)
+                            .disabled(self.pause_pending.is_some())
                             .on_click(cx.listener(|this, paused: &bool, window, cx| {
                                 this.set_paused(*paused, window, cx)
                             }))
@@ -285,6 +292,7 @@ impl SettingsView {
                     window,
                     cx,
                     move |this, value, cx| {
+                        let value = value.trim();
                         let value = (!value.is_empty()).then(|| value.to_string());
                         this.edit(cx, |editor| {
                             if let Some(entry) = editor.profile_mut().matches.get_mut(index) {
@@ -369,7 +377,7 @@ impl SettingsView {
         let name_input = self.input(
             WidgetId::LayerName,
             &name,
-            lang.layer_name(),
+            lang.layer_number(selected + 1, ""),
             window,
             cx,
             |this, value, cx| {
@@ -391,35 +399,57 @@ impl SettingsView {
         });
         let tabs = row().flex_wrap().gap_1().children(tabs.collect::<Vec<_>>());
 
-        Some(
+        let confirm = self.confirm_remove_layer.then(|| {
             row()
                 .flex_wrap()
-                .child(tabs)
                 .child(
-                    Btn::new("add-layer")
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(lang.inherited_shift()),
+                )
+                .child(
+                    Btn::new("confirm-remove-layer")
+                        .small()
+                        .label(lang.confirm_remove())
+                        .on_click(cx.listener(|this, _, _, cx| this.remove_layer(true, cx))),
+                )
+                .child(
+                    Btn::new("keep-layer")
                         .small()
                         .ghost()
-                        .label(lang.add_layer())
-                        .disabled(!can_add)
+                        .label(lang.cancel())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.edit(cx, |editor| editor.add_layer());
-                            this.reset_widgets();
+                            this.confirm_remove_layer = false;
+                            cx.notify();
                         })),
                 )
-                .child(div().flex_1())
-                .child(div().w(px(180.)).child(Input::new(&name_input).small()))
-                .child(
-                    Btn::new("remove-layer")
-                        .small()
-                        .ghost()
-                        .label(lang.remove_layer())
-                        .disabled(!can_remove)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.edit(cx, |editor| editor.remove_layer());
-                            this.reset_widgets();
-                        })),
-                ),
-        )
+        });
+        let bar = row()
+            .flex_wrap()
+            .child(tabs)
+            .child(
+                Btn::new("add-layer")
+                    .small()
+                    .ghost()
+                    .label(lang.add_layer())
+                    .disabled(!can_add)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.edit(cx, |editor| editor.add_layer());
+                        this.reset_widgets();
+                    })),
+            )
+            .child(div().flex_1())
+            .child(div().w(px(180.)).child(Input::new(&name_input).small()))
+            .child(
+                Btn::new("remove-layer")
+                    .small()
+                    .ghost()
+                    .label(lang.remove_layer())
+                    .disabled(!can_remove)
+                    .on_click(cx.listener(|this, _, _, cx| this.remove_layer(false, cx))),
+            );
+        Some(column().child(bar).children(confirm))
     }
 
     fn table(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -632,6 +662,7 @@ impl SettingsView {
                 let mut sliders = div().flex().flex_row().flex_wrap().gap_x_4().gap_y_1();
                 for &(field, label, unit) in fields {
                     let value = field.get(action).unwrap_or_default();
+                    let number_id = WidgetId::ScrollNumber(button, field);
                     let state = self.slider(
                         WidgetId::Scroll(button, field),
                         field.range(),
@@ -639,6 +670,7 @@ impl SettingsView {
                         window,
                         cx,
                         move |this, value, cx| {
+                            this.widgets.invalid.remove(&number_id);
                             this.edit(cx, |editor| {
                                 if let Some(action) = editor.action_mut(button) {
                                     field.set(action, value);
@@ -646,18 +678,66 @@ impl SettingsView {
                             });
                         },
                     );
+                    let number =
+                        self.number(number_id, value, window, cx, move |this, text, cx| {
+                            match field.parse(text) {
+                                Some(value) => {
+                                    this.widgets.invalid.remove(&number_id);
+                                    // Setting the text from the slider also lands here.
+                                    let current = this
+                                        .editor
+                                        .as_ref()
+                                        .and_then(|e| field.get(e.action(button)?));
+                                    if current != Some(value) {
+                                        this.edit(cx, |editor| {
+                                            if let Some(action) = editor.action_mut(button) {
+                                                field.set_typed(action, value);
+                                            }
+                                        });
+                                    }
+                                }
+                                None => {
+                                    this.widgets.invalid.insert(number_id);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    let caption = if unit.is_empty() {
+                        label.to_string()
+                    } else {
+                        format!("{label} ({unit})")
+                    };
+                    let invalid = self.widgets.invalid.contains(&number_id);
                     sliders = sliders.child(
                         div()
-                            .w(px(200.))
+                            .w(px(240.))
                             .flex()
                             .flex_col()
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{label}: {value} {unit}")),
+                                    .child(caption),
                             )
-                            .child(Slider::new(&state).accessibility_label(label.to_string())),
+                            .child(
+                                row()
+                                    .child(div().flex_1().child(
+                                        Slider::new(&state).accessibility_label(label.to_string()),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(72.))
+                                            .child(Input::new(&number).small().aria_label(label)),
+                                    ),
+                            )
+                            .when(invalid, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .child(lang.invalid_number()),
+                                )
+                            }),
                     );
                 }
                 column()
@@ -772,7 +852,7 @@ impl SettingsView {
             })
             .collect();
 
-        row()
+        let line = row()
             .flex_wrap()
             .when(keys.is_empty(), |this| {
                 this.child(
@@ -792,9 +872,12 @@ impl SettingsView {
                     } else {
                         lang.record()
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.recording = (this.recording != Some(target)).then_some(target);
-                        cx.notify();
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        // No mouse went down for a keyboard click.
+                        if matches!(event, ClickEvent::Keyboard(_)) {
+                            this.recording_before_click = None;
+                        }
+                        this.toggle_recording(target, cx);
                     })),
             )
             .child(
@@ -812,7 +895,24 @@ impl SettingsView {
                             this.edit_keys(target, cx, Vec::clear);
                         })),
                 )
+            });
+        let unrecordable = recording && self.unrecordable;
+        column().child(line).when(recording, |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(lang.record_hint()),
+            )
+            .when(unrecordable, |this| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(lang.unrecordable()),
+                )
             })
+        })
     }
 
     /// Change the step list of the sequence bound to `button`.
@@ -923,7 +1023,13 @@ impl SettingsView {
                         window,
                         cx,
                         move |this, value, cx| {
-                            let value = value.trim().parse().unwrap_or(0);
+                            let id = WidgetId::StepDelay(button, index);
+                            let Some(value) = parse_delay(value) else {
+                                this.widgets.invalid.insert(id);
+                                cx.notify();
+                                return;
+                            };
+                            this.widgets.invalid.remove(&id);
                             this.edit(cx, |editor| {
                                 if let Some(Action::Sequence { steps }) = editor.action_mut(button)
                                     && let Some(SequenceStep::Delay { ms }) = steps.get_mut(index)
@@ -933,6 +1039,10 @@ impl SettingsView {
                             });
                         },
                     );
+                    let invalid = self
+                        .widgets
+                        .invalid
+                        .contains(&WidgetId::StepDelay(button, index));
                     row()
                         .child(
                             div()
@@ -940,6 +1050,14 @@ impl SettingsView {
                                 .child(Input::new(&input).small().aria_label(lang.delay_ms())),
                         )
                         .child("ms")
+                        .when(invalid, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child(lang.invalid_number()),
+                            )
+                        })
                 }
             };
             lines = lines.child(
@@ -1004,6 +1122,7 @@ impl SettingsView {
             theme.border,
         );
         let dirty = self.editor.as_ref().is_some_and(|e| e.is_dirty());
+        let invalid = !self.widgets.invalid.is_empty();
         let problem = self
             .editor
             .as_ref()
@@ -1011,15 +1130,20 @@ impl SettingsView {
 
         // Most urgent first.
         let (text, color) = if let Some(error) = &self.load_error {
+            let error = lang.backend_error(error);
             (format!("{} {error}", lang.load_failed()), danger)
         } else if let Some(message) = self.message.as_ref().filter(|m| m.error) {
             (message.text.clone(), danger)
+        } else if invalid {
+            (lang.invalid_number().into(), danger)
         } else if let Some(problem) = problem {
             (problem, warning)
         } else if self.conflict {
             (lang.changed_outside().into(), warning)
         } else if self.applying {
             (lang.applying().into(), muted)
+        } else if let Some(notice) = &self.notice {
+            (notice.clone(), warning)
         } else if dirty {
             (lang.unsaved().into(), muted)
         } else {
@@ -1059,7 +1183,7 @@ impl SettingsView {
             .child(
                 Btn::new("revert")
                     .label(lang.revert())
-                    .disabled(!dirty || self.applying)
+                    .disabled(!(dirty || invalid) || self.applying)
                     .on_click(cx.listener(|this, _, _, cx| this.revert(cx))),
             )
             .child(
@@ -1209,6 +1333,11 @@ impl Render for SettingsView {
 
         div()
             .track_focus(&self.focus)
+            // Any click moves on from recording; Record itself starts it again.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.recording_before_click = this.recording;
+                this.stop_recording(cx);
+            }))
             .relative()
             .size_full()
             .flex()

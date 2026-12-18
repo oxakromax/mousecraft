@@ -119,7 +119,7 @@ pub fn sample_config() -> Config {
     let mut config = Config::default();
     config.profiles[0].layers = vec![
         layer(
-            "Layer 1",
+            "",
             [
                 (Button::Back, default_scroll(ScrollDirection::Down)),
                 (Button::Forward, default_scroll(ScrollDirection::Up)),
@@ -172,7 +172,7 @@ pub fn sample_config() -> Config {
         "Firefox",
         "firefox",
         vec![layer(
-            "Layer 1",
+            "",
             [
                 (Button::Middle, keys(&[Key::Ctrl, Key::W], KeyMode::Tap)),
                 (
@@ -204,7 +204,7 @@ pub fn sample_config() -> Config {
         "Krita",
         "krita",
         vec![layer(
-            "Layer 1",
+            "",
             [
                 (Button::Back, keys(&[Key::Space], KeyMode::Hold)),
                 (
@@ -216,7 +216,7 @@ pub fn sample_config() -> Config {
             ],
         )],
     ));
-    let mut blender = app("Blender", "blender", vec![layer("Layer 1", [])]);
+    let mut blender = app("Blender", "blender", vec![layer("", [])]);
     blender.enabled = false;
     config.profiles.push(blender);
     config

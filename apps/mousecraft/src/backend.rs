@@ -1,7 +1,9 @@
 //! Data access for the settings window. Every method blocks, so the UI only
 //! calls them from background tasks.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 use mousecraft_core::config::{ConfigError, default_path};
 use mousecraft_core::{AppInfo, Button, Config};
@@ -9,7 +11,39 @@ use mousecraft_ipc::{Client, RequestBody, ResponseBody, Status};
 
 pub mod demo;
 
-pub type Result<T> = std::result::Result<T, String>;
+/// Why a backend call failed. `Lang::backend_error` turns it into text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendError {
+    NotRunning,
+    /// An answer of the wrong kind from the daemon.
+    Unexpected(String),
+    /// `mousecraftd` could not be started.
+    Spawn(String),
+    /// A bug: the call panicked.
+    Panicked(String),
+    /// A message from the daemon or `mousecraft-core`, shown as it is.
+    Message(String),
+}
+
+pub type Result<T> = std::result::Result<T, BackendError>;
+
+/// Run `call`, turning a panic into an error so the window survives it.
+pub fn guard<T>(call: impl FnOnce() -> T) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(call)).map_err(|panic| {
+        let text = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        BackendError::Panicked(text)
+    })
+}
+
+pub fn lock(session: &Mutex<Session>) -> MutexGuard<'_, Session> {
+    session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -48,7 +82,9 @@ fn spawn_daemon() -> Result<()> {
         .stderr(std::process::Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command.spawn().map_err(|e| format!("mousecraftd: {e}"))?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| BackendError::Spawn(e.to_string()))?;
     // Reap it if it exits while this window is open.
     std::thread::spawn(move || child.wait());
     Ok(())
@@ -68,13 +104,13 @@ impl IpcBackend {
     fn request(&mut self, body: RequestBody) -> Result<ResponseBody> {
         self.client
             .request(body)
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.message)
+            .map_err(|e| BackendError::Message(e.to_string()))?
+            .map_err(|e| BackendError::Message(e.message))
     }
 }
 
-fn unexpected(response: ResponseBody) -> String {
-    format!("unexpected response from mousecraftd: {response:?}")
+fn unexpected(response: ResponseBody) -> BackendError {
+    BackendError::Unexpected(format!("{response:?}"))
 }
 
 impl Backend for IpcBackend {
@@ -155,12 +191,14 @@ impl Backend for FileBackend {
             {
                 Ok(Config::default())
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(BackendError::Message(e.to_string())),
         }
     }
 
     fn save(&mut self, config: &Config) -> Result<()> {
-        config.save(&self.path).map_err(|e| e.to_string())
+        config
+            .save(&self.path)
+            .map_err(|e| BackendError::Message(e.to_string()))
     }
 
     fn status(&mut self) -> Result<Option<Status>> {
@@ -168,7 +206,7 @@ impl Backend for FileBackend {
     }
 
     fn set_paused(&mut self, _: bool) -> Result<()> {
-        Err("mousecraftd is not running".into())
+        Err(BackendError::NotRunning)
     }
 
     fn recent_apps(&mut self) -> Result<Vec<AppInfo>> {
@@ -176,7 +214,7 @@ impl Backend for FileBackend {
     }
 
     fn capture_button(&mut self, _: u32) -> Result<Option<Button>> {
-        Err("mousecraftd is not running".into())
+        Err(BackendError::NotRunning)
     }
 
     fn start_daemon(&mut self) -> Result<()> {
@@ -211,28 +249,51 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub fn with(backend: Box<dyn Backend>) -> Self {
+        Self { backend }
+    }
+
     pub fn backend(&mut self) -> &mut dyn Backend {
         self.backend.as_mut()
     }
 
-    pub fn refresh(&mut self) -> Snapshot {
-        if self.backend.kind() == BackendKind::File
-            && let Ok(ipc) = IpcBackend::connect()
-        {
-            self.backend = Box::new(ipc);
+    /// Look at the daemon or the file again. Connecting happens without the
+    /// lock, so a slow daemon does not stall the other calls.
+    pub fn refresh(session: &Mutex<Session>) -> Snapshot {
+        let on_file = lock(session).backend.kind() == BackendKind::File;
+        // A client bug must not stop the fallback to the file.
+        let ipc = on_file.then(|| guard(IpcBackend::connect));
+        let mut session = lock(session);
+        if let Some(Ok(Ok(ipc))) = ipc {
+            session.backend = Box::new(ipc);
         }
-        let status = match self.backend.status() {
+        let status = match session.backend.status() {
             Ok(status) => status,
             Err(e) => {
-                log::warn!("lost the daemon: {e}");
-                self.backend = Box::new(FileBackend::new());
+                log::warn!("lost the daemon: {e:?}");
+                session.backend = Box::new(FileBackend::new());
                 None
             }
         };
         Snapshot {
-            kind: self.backend.kind(),
+            kind: session.backend.kind(),
             status,
-            config: self.backend.load(),
+            config: session.backend.load(),
         }
+    }
+}
+
+/// A connection of its own for `CaptureButton`, which blocks for seconds and
+/// must not hold up the shared one.
+pub fn connect_for_capture(kind: BackendKind) -> Result<Box<dyn Backend>> {
+    match kind {
+        BackendKind::Demo => Ok(Box::new(demo::DemoBackend::new())),
+        BackendKind::File => Err(BackendError::NotRunning),
+        // TODO: set `Client::set_timeout` here and in `IpcBackend::connect`
+        // once mousecraft-ipc offers it.
+        BackendKind::Ipc => IpcBackend::connect()
+            .map(|ipc| Box::new(ipc) as Box<dyn Backend>)
+            .map_err(|e| BackendError::Message(e.to_string())),
     }
 }

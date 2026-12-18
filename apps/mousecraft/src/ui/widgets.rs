@@ -3,9 +3,11 @@
 //! `SettingsView::reset_widgets` drops them all when the draft changes under
 //! them (profile or layer switch, revert, reload).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use gpui::{App, AppContext, Context, Entity, FocusHandle, SharedString, Subscription, Window};
+use gpui::{
+    App, AppContext, Context, Entity, FocusHandle, Focusable, SharedString, Subscription, Window,
+};
 use gpui_component::IndexPath;
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::searchable_list::SearchableListItem;
@@ -48,6 +50,7 @@ pub enum WidgetId {
     KeyMode(Button),
     LayerNumber(Button),
     Scroll(Button, ScrollField),
+    ScrollNumber(Button, ScrollField),
     Argv(Button),
     AddKey(KeyTarget),
     StepKind(Button, usize),
@@ -71,6 +74,7 @@ impl WidgetId {
             | Self::KeyMode(b)
             | Self::LayerNumber(b)
             | Self::Scroll(b, _)
+            | Self::ScrollNumber(b, _)
             | Self::Argv(b)
             | Self::StepKind(b, _)
             | Self::StepKey(b, _)
@@ -87,6 +91,8 @@ pub struct Widgets {
     dropdowns: HashMap<WidgetId, (Entity<Dropdown>, Subscription)>,
     sliders: HashMap<WidgetId, (Entity<SliderState>, Subscription)>,
     inputs: HashMap<WidgetId, (Entity<InputState>, Subscription)>,
+    /// Number fields whose text is not a valid value. They block Apply.
+    pub invalid: HashSet<WidgetId>,
 }
 
 impl Widgets {
@@ -97,6 +103,7 @@ impl Widgets {
         self.dropdowns.retain(|id, _| keep(id));
         self.sliders.retain(|id, _| keep(id));
         self.inputs.retain(|id, _| keep(id));
+        self.invalid.retain(keep);
     }
 
     pub fn forget_add_key(&mut self, target: KeyTarget) {
@@ -184,7 +191,7 @@ impl SettingsView {
         &mut self,
         id: WidgetId,
         value: &str,
-        placeholder: &'static str,
+        placeholder: impl Into<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
         on_change: impl Fn(&mut Self, &str, &mut Context<Self>) + 'static,
@@ -193,6 +200,7 @@ impl SettingsView {
             return entity.clone();
         }
         let value = value.to_string();
+        let placeholder = placeholder.into();
         let entity = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(value)
@@ -207,6 +215,28 @@ impl SettingsView {
         self.widgets
             .inputs
             .insert(id, (entity.clone(), subscription));
+        entity
+    }
+
+    /// A text field for a number that something else (its slider) can also
+    /// change. While it has the focus its text is left alone.
+    pub fn number(
+        &mut self,
+        id: WidgetId,
+        value: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_change: impl Fn(&mut Self, &str, &mut Context<Self>) + 'static,
+    ) -> Entity<InputState> {
+        let text = value.to_string();
+        let entity = self.input(id, &text, "", window, cx, on_change);
+        let (shown, focused) = {
+            let state = entity.read(cx);
+            (state.value(), state.focus_handle(cx).is_focused(window))
+        };
+        if !focused && !self.widgets.invalid.contains(&id) && shown.trim().parse() != Ok(value) {
+            entity.update(cx, |state, cx| state.set_value(text, window, cx));
+        }
         entity
     }
 }
