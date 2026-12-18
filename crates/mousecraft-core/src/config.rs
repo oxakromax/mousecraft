@@ -564,14 +564,16 @@ impl Config {
         }
         #[cfg(unix)]
         {
-            let dir = std::fs::File::open(parent).map_err(|source| ConfigError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            dir.sync_all().map_err(|source| ConfigError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            // The rename has already committed the new file. A directory fsync
+            // failure (e.g. a read-only/unreadable parent or a FUSE mount that
+            // rejects fsync on directories) must not turn a successful save into
+            // an error, so report it only as a warning.
+            if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+                log::warn!(
+                    "mousecraft: could not fsync config directory {}: {error}",
+                    parent.display()
+                );
+            }
         }
         Ok(())
     }
@@ -1898,6 +1900,39 @@ name = "Layer 2"
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_is_best_effort_when_parent_directory_fsync_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mousecraft-core-fsync-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        Config::default().save(&path).unwrap();
+
+        // No read permission on the directory makes opening it for fsync fail,
+        // but create/rename by name still work (write + execute).
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let mut updated = Config::default();
+        updated.devices.include.push("gaming mouse".into());
+        let result = updated.save(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            result.is_ok(),
+            "save must not fail after rename: {result:?}"
+        );
+        assert_eq!(Config::load(&path).unwrap(), updated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

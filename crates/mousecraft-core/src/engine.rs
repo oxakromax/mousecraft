@@ -30,11 +30,16 @@
 //! accumulations are still Consumed. A reversal zeroes the opposite direction's
 //! accumulator on the same axis, and at most 16 fires are performed per
 //! `InputEvent::Wheel` (any excess is dropped). `Scroll` bound to a wheel button
-//! sends `steps` notches per fire regardless of `mode`.
+//! sends `steps` notches per fire regardless of `mode`. A `Run` binding spawns at
+//! most once per `InputEvent::Wheel`, regardless of how many notches fire.
 //!
 //! **Outputs.** Keyboard keys and mouse buttons are reference-counted engine-wide:
 //! a down is emitted only on a 0→1 transition and an up only on 1→0. Releasing one
 //! source therefore never releases an output another held source still needs.
+//! Tap-style actions (`Keys{Tap}`, `DoubleClick`, and the `Keys`/`Click` sequence
+//! steps) are net-zero: if their output is already held by another binding, their
+//! down/up pair cancels in the count and emits no events at all rather than
+//! releasing and re-pressing the held output.
 //!
 //! **Actions** (press = ButtonDown or a wheel fire):
 //! - `Default`: Pass. `Disabled`: Consume, no output.
@@ -59,7 +64,8 @@
 //! - `Run{argv}`: press → `Spawn{argv}`.
 //! - `Sequence`: press → run steps; `Delay` schedules the rest via `next_deadline`.
 //!   A new press of the same button while running restarts it after first releasing
-//!   anything the sequence holds down.
+//!   anything the sequence holds down. A sequence `KeyUp` only releases a key that
+//!   same sequence previously pressed with `KeyDown`; otherwise it is ignored.
 //!
 //! **Switching.** `set_active_app` changes the active profile and, only when the
 //! resolved profile index changes, resets the toggled layer to 1 and the wheel
@@ -67,7 +73,8 @@
 //! actions. `set_config` and `set_paused(true)` first release everything currently held
 //! (keys, buttons, sequences; smooth scroll stops without inertia), flush any
 //! reference-counted outputs still down, and return those release events. While paused
-//! every event is Passed.
+//! every event is Passed, except a one-shot swallowed ButtonUp for a consumed press
+//! released earlier, which is Consumed.
 
 use std::collections::BTreeSet;
 
@@ -75,117 +82,8 @@ use crate::config::{Action, Config, KeyMode, ScrollDirection, ScrollMode, Sequen
 use crate::input::{AppInfo, Button, InputEvent, Key, OutputEvent, Timestamp, WheelAxis};
 
 const BUTTON_COUNT: usize = 12;
-const KEY_COUNT: usize = Key::BrowserHome as usize + 1;
-
-/// Every `Key` variant in declaration order, for flushing reference counts.
-const ALL_KEYS: [Key; KEY_COUNT] = [
-    Key::Ctrl,
-    Key::Shift,
-    Key::Alt,
-    Key::Super,
-    Key::A,
-    Key::B,
-    Key::C,
-    Key::D,
-    Key::E,
-    Key::F,
-    Key::G,
-    Key::H,
-    Key::I,
-    Key::J,
-    Key::K,
-    Key::L,
-    Key::M,
-    Key::N,
-    Key::O,
-    Key::P,
-    Key::Q,
-    Key::R,
-    Key::S,
-    Key::T,
-    Key::U,
-    Key::V,
-    Key::W,
-    Key::X,
-    Key::Y,
-    Key::Z,
-    Key::Digit0,
-    Key::Digit1,
-    Key::Digit2,
-    Key::Digit3,
-    Key::Digit4,
-    Key::Digit5,
-    Key::Digit6,
-    Key::Digit7,
-    Key::Digit8,
-    Key::Digit9,
-    Key::F1,
-    Key::F2,
-    Key::F3,
-    Key::F4,
-    Key::F5,
-    Key::F6,
-    Key::F7,
-    Key::F8,
-    Key::F9,
-    Key::F10,
-    Key::F11,
-    Key::F12,
-    Key::F13,
-    Key::F14,
-    Key::F15,
-    Key::F16,
-    Key::F17,
-    Key::F18,
-    Key::F19,
-    Key::F20,
-    Key::F21,
-    Key::F22,
-    Key::F23,
-    Key::F24,
-    Key::Escape,
-    Key::Tab,
-    Key::CapsLock,
-    Key::Space,
-    Key::Enter,
-    Key::Backspace,
-    Key::Delete,
-    Key::Insert,
-    Key::Home,
-    Key::End,
-    Key::PageUp,
-    Key::PageDown,
-    Key::Up,
-    Key::Down,
-    Key::Left,
-    Key::Right,
-    Key::PrintScreen,
-    Key::ScrollLock,
-    Key::Pause,
-    Key::Menu,
-    Key::Minus,
-    Key::Equal,
-    Key::LeftBracket,
-    Key::RightBracket,
-    Key::Backslash,
-    Key::Semicolon,
-    Key::Apostrophe,
-    Key::Grave,
-    Key::Comma,
-    Key::Period,
-    Key::Slash,
-    Key::VolumeUp,
-    Key::VolumeDown,
-    Key::VolumeMute,
-    Key::MediaPlayPause,
-    Key::MediaNext,
-    Key::MediaPrevious,
-    Key::MediaStop,
-    Key::BrowserBack,
-    Key::BrowserForward,
-    Key::BrowserRefresh,
-    Key::BrowserHome,
-];
+const KEY_COUNT: usize = Key::COUNT;
+const ALL_KEYS: [Key; KEY_COUNT] = Key::ALL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
@@ -361,10 +259,17 @@ impl Engine {
     }
 
     pub fn handle(&mut self, event: InputEvent, now: Timestamp) -> EngineOutput {
-        if self.paused {
-            if let InputEvent::ButtonUp(button) = event {
-                self.swallow_next_up[button_index(button)] = false;
+        if let InputEvent::ButtonUp(button) = event {
+            let idx = button_index(button);
+            if self.swallow_next_up[idx] {
+                self.swallow_next_up[idx] = false;
+                return EngineOutput {
+                    disposition: Disposition::Consume,
+                    events: Vec::new(),
+                };
             }
+        }
+        if self.paused {
             return EngineOutput {
                 disposition: Disposition::Pass,
                 events: Vec::new(),
@@ -503,13 +408,6 @@ impl Engine {
 
     fn handle_button_up(&mut self, button: Button, now: Timestamp) -> EngineOutput {
         let idx = button_index(button);
-        if self.swallow_next_up[idx] {
-            self.swallow_next_up[idx] = false;
-            return EngineOutput {
-                disposition: Disposition::Consume,
-                events: Vec::new(),
-            };
-        }
         let Some(held) = self.held[idx].take() else {
             return EngineOutput {
                 disposition: Disposition::Pass,
@@ -556,8 +454,10 @@ impl Engine {
         let total = self.wheel_accum[dir_idx].saturating_add(delta.unsigned_abs());
         let fires = (total / 120).min(16);
         self.wheel_accum[dir_idx] = total % 120;
+        let is_run = matches!(aref.action(&self.config), Some(Action::Run { .. }));
+        let action_fires = if is_run { fires.min(1) } else { fires };
         let mut events = Vec::new();
-        for _ in 0..fires {
+        for _ in 0..action_fires {
             self.press_action(button, aref, now, true, &mut events);
             self.release_action(button, aref, now, true, false, &mut events);
         }
@@ -986,10 +886,10 @@ impl Engine {
                     }
                 }
                 StepNext::KeyUp(key) => {
-                    key_up(&mut self.key_counts, key, out);
                     if let Some(run) = self.sequences[idx].as_mut() {
                         if let Some(pos) = run.held_keys.iter().rposition(|&k| k == key) {
                             run.held_keys.remove(pos);
+                            key_up(&mut self.key_counts, key, out);
                         }
                         run.next_step = next_step + 1;
                     }
@@ -1153,7 +1053,115 @@ enum StepNext {
 }
 
 fn key_index(key: Key) -> usize {
-    key as usize
+    // Exhaustive so adding a Key variant fails to compile until it is mapped.
+    match key {
+        Key::Ctrl => 0,
+        Key::Shift => 1,
+        Key::Alt => 2,
+        Key::Super => 3,
+        Key::A => 4,
+        Key::B => 5,
+        Key::C => 6,
+        Key::D => 7,
+        Key::E => 8,
+        Key::F => 9,
+        Key::G => 10,
+        Key::H => 11,
+        Key::I => 12,
+        Key::J => 13,
+        Key::K => 14,
+        Key::L => 15,
+        Key::M => 16,
+        Key::N => 17,
+        Key::O => 18,
+        Key::P => 19,
+        Key::Q => 20,
+        Key::R => 21,
+        Key::S => 22,
+        Key::T => 23,
+        Key::U => 24,
+        Key::V => 25,
+        Key::W => 26,
+        Key::X => 27,
+        Key::Y => 28,
+        Key::Z => 29,
+        Key::Digit0 => 30,
+        Key::Digit1 => 31,
+        Key::Digit2 => 32,
+        Key::Digit3 => 33,
+        Key::Digit4 => 34,
+        Key::Digit5 => 35,
+        Key::Digit6 => 36,
+        Key::Digit7 => 37,
+        Key::Digit8 => 38,
+        Key::Digit9 => 39,
+        Key::F1 => 40,
+        Key::F2 => 41,
+        Key::F3 => 42,
+        Key::F4 => 43,
+        Key::F5 => 44,
+        Key::F6 => 45,
+        Key::F7 => 46,
+        Key::F8 => 47,
+        Key::F9 => 48,
+        Key::F10 => 49,
+        Key::F11 => 50,
+        Key::F12 => 51,
+        Key::F13 => 52,
+        Key::F14 => 53,
+        Key::F15 => 54,
+        Key::F16 => 55,
+        Key::F17 => 56,
+        Key::F18 => 57,
+        Key::F19 => 58,
+        Key::F20 => 59,
+        Key::F21 => 60,
+        Key::F22 => 61,
+        Key::F23 => 62,
+        Key::F24 => 63,
+        Key::Escape => 64,
+        Key::Tab => 65,
+        Key::CapsLock => 66,
+        Key::Space => 67,
+        Key::Enter => 68,
+        Key::Backspace => 69,
+        Key::Delete => 70,
+        Key::Insert => 71,
+        Key::Home => 72,
+        Key::End => 73,
+        Key::PageUp => 74,
+        Key::PageDown => 75,
+        Key::Up => 76,
+        Key::Down => 77,
+        Key::Left => 78,
+        Key::Right => 79,
+        Key::PrintScreen => 80,
+        Key::ScrollLock => 81,
+        Key::Pause => 82,
+        Key::Menu => 83,
+        Key::Minus => 84,
+        Key::Equal => 85,
+        Key::LeftBracket => 86,
+        Key::RightBracket => 87,
+        Key::Backslash => 88,
+        Key::Semicolon => 89,
+        Key::Apostrophe => 90,
+        Key::Grave => 91,
+        Key::Comma => 92,
+        Key::Period => 93,
+        Key::Slash => 94,
+        Key::VolumeUp => 95,
+        Key::VolumeDown => 96,
+        Key::VolumeMute => 97,
+        Key::MediaPlayPause => 98,
+        Key::MediaNext => 99,
+        Key::MediaPrevious => 100,
+        Key::MediaStop => 101,
+        Key::BrowserBack => 102,
+        Key::BrowserForward => 103,
+        Key::BrowserRefresh => 104,
+        Key::BrowserHome => 105,
+    }
 }
 
 fn key_down(counts: &mut [u32; KEY_COUNT], key: Key, out: &mut Vec<OutputEvent>) {
@@ -2309,10 +2317,10 @@ mod tests {
                 .all(|event| !matches!(event, OutputEvent::Wheel { .. }))
         );
 
-        // While paused everything is passed through untouched.
+        // While paused normal events are passed through untouched.
         for event in [
             InputEvent::ButtonDown(Button::Left),
-            InputEvent::ButtonUp(Button::Left),
+            InputEvent::ButtonUp(Button::Forward),
             InputEvent::Wheel {
                 axis: WheelAxis::Vertical,
                 delta: 120,
@@ -2322,6 +2330,11 @@ mod tests {
             assert_eq!(out.disposition, Disposition::Pass);
             assert!(out.events.is_empty());
         }
+        // The up of a consumed press released by pause is swallowed even while
+        // paused.
+        let swallowed = engine.handle(InputEvent::ButtonUp(Button::Left), ts(21));
+        assert_eq!(swallowed.disposition, Disposition::Consume);
+        assert!(swallowed.events.is_empty());
         assert!(engine.tick(ts(10_000 * MS)).is_empty());
 
         assert!(engine.set_paused(false, ts(30)).is_empty());
@@ -2453,13 +2466,23 @@ mod tests {
                 ..
             }
         )));
+        // i32::MAX retains remainder 7 after the 16 capped fires.
+        let remainder = engine.handle(
+            InputEvent::Wheel {
+                axis: WheelAxis::Vertical,
+                delta: 1,
+            },
+            ts(1),
+        );
+        assert_eq!(remainder.disposition, Disposition::Consume);
+        assert!(remainder.events.is_empty());
 
         let out = engine.handle(
             InputEvent::Wheel {
                 axis: WheelAxis::Vertical,
                 delta: i32::MIN,
             },
-            ts(1),
+            ts(2),
         );
         assert_eq!(out.disposition, Disposition::Consume);
         assert_eq!(out.events.len(), 32);
@@ -2474,6 +2497,16 @@ mod tests {
                 ..
             }
         )));
+        // i32::MIN retains remainder 8 after the 16 capped fires.
+        let remainder = engine.handle(
+            InputEvent::Wheel {
+                axis: WheelAxis::Vertical,
+                delta: -1,
+            },
+            ts(3),
+        );
+        assert_eq!(remainder.disposition, Disposition::Consume);
+        assert!(remainder.events.is_empty());
     }
 
     #[test]
@@ -2676,15 +2709,31 @@ mod tests {
         let up = engine.handle(InputEvent::ButtonUp(Button::Forward), ts(2));
         assert_eq!(up.disposition, Disposition::Pass);
 
-        // A physical up while paused is Passed and forgets the marker.
+        // The marker is honoured before the paused short-circuit, so the up
+        // of a consumed press released while paused is still Consumed.
         let mut engine = make_engine();
         engine.handle(InputEvent::ButtonDown(Button::Back), ts(0));
         engine.set_paused(true, ts(1));
         let up = engine.handle(InputEvent::ButtonUp(Button::Back), ts(2));
-        assert_eq!(up.disposition, Disposition::Pass);
+        assert_eq!(up.disposition, Disposition::Consume);
+        assert!(up.events.is_empty());
         engine.set_paused(false, ts(3));
         let up = engine.handle(InputEvent::ButtonUp(Button::Back), ts(4));
         assert_eq!(up.disposition, Disposition::Pass);
+
+        // A new press clears a stale marker, so its own release is handled.
+        let mut engine = make_engine();
+        engine.handle(InputEvent::ButtonDown(Button::Back), ts(0));
+        engine.set_paused(true, ts(1));
+        engine.set_paused(false, ts(2));
+        let down = engine.handle(InputEvent::ButtonDown(Button::Back), ts(3));
+        assert_eq!(down.disposition, Disposition::Consume);
+        assert_eq!(key_events(&down.events), vec![(Key::Ctrl, true)]);
+        let up = engine.handle(InputEvent::ButtonUp(Button::Back), ts(4));
+        assert_eq!(up.disposition, Disposition::Consume);
+        assert_eq!(key_events(&up.events), vec![(Key::Ctrl, false)]);
+        let stray = engine.handle(InputEvent::ButtonUp(Button::Back), ts(5));
+        assert_eq!(stray.disposition, Disposition::Pass);
     }
 
     #[test]
@@ -2959,6 +3008,218 @@ mod tests {
         assert_eq!(out.disposition, Disposition::Consume);
     }
 
+    #[test]
+    fn sequence_key_up_only_releases_keys_it_owns() {
+        // Scenario 1: a sequence KeyUp for a key held by another binding is ignored.
+        let mut engine = engine_for(vec![layer_of(vec![
+            (Button::Back, keys_hold(&[Key::Ctrl])),
+            (
+                Button::Forward,
+                Action::Sequence {
+                    steps: vec![SequenceStep::KeyUp { key: Key::Ctrl }],
+                },
+            ),
+        ])]);
+        let out = engine.handle(InputEvent::ButtonDown(Button::Back), ts(0));
+        assert_eq!(key_events(&out.events), vec![(Key::Ctrl, true)]);
+        let out = engine.handle(InputEvent::ButtonDown(Button::Forward), ts(1));
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert!(out.events.is_empty());
+        let out = engine.handle(InputEvent::ButtonUp(Button::Forward), ts(2));
+        assert_eq!(out.disposition, Disposition::Consume);
+        let out = engine.handle(InputEvent::ButtonUp(Button::Back), ts(3));
+        assert_eq!(key_events(&out.events), vec![(Key::Ctrl, false)]);
+
+        // Scenario 2: an extra KeyUp in the same sequence cannot steal the count.
+        let mut engine = engine_for(vec![layer_of(vec![
+            (Button::Back, keys_hold(&[Key::A])),
+            (
+                Button::Forward,
+                Action::Sequence {
+                    steps: vec![
+                        SequenceStep::KeyDown { key: Key::A },
+                        SequenceStep::KeyUp { key: Key::A },
+                        SequenceStep::KeyUp { key: Key::A },
+                    ],
+                },
+            ),
+        ])]);
+        let out = engine.handle(InputEvent::ButtonDown(Button::Back), ts(0));
+        assert_eq!(key_events(&out.events), vec![(Key::A, true)]);
+        let out = engine.handle(InputEvent::ButtonDown(Button::Forward), ts(1));
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert!(out.events.is_empty());
+        let out = engine.handle(InputEvent::ButtonUp(Button::Forward), ts(2));
+        assert_eq!(out.disposition, Disposition::Consume);
+        let out = engine.handle(InputEvent::ButtonUp(Button::Back), ts(3));
+        assert_eq!(key_events(&out.events), vec![(Key::A, false)]);
+    }
+
+    #[test]
+    fn disabled_default_profile_is_ignored_by_engine_lookup() {
+        let config = config_with(vec![
+            profile_of(
+                "Default",
+                false,
+                vec![],
+                true,
+                vec![layer_of(vec![
+                    (Button::Back, key_tap(Key::A)),
+                    (Button::Middle, key_tap(Key::B)),
+                ])],
+            ),
+            profile_of(
+                "Firefox",
+                true,
+                vec![AppMatch {
+                    process: Some("firefox".into()),
+                    ..Default::default()
+                }],
+                true,
+                vec![layer_of(vec![(Button::Forward, key_tap(Key::F))])],
+            ),
+        ]);
+        // Config::validate rejects this config, but Engine::new says the config
+        // must already be validated; keep the lookup guard defensive anyway.
+        let mut engine = Engine::new(config);
+        let bound = engine.bound_buttons();
+        assert_eq!(bound.into_iter().collect::<Vec<_>>(), vec![Button::Forward]);
+        for button in [Button::Back, Button::Middle] {
+            let down = engine.handle(InputEvent::ButtonDown(button), ts(0));
+            assert_eq!(down.disposition, Disposition::Pass);
+            assert!(down.events.is_empty());
+            engine.handle(InputEvent::ButtonUp(button), ts(1));
+        }
+        engine.set_active_app(&app("firefox"), ts(2));
+        let inherited = engine.handle(InputEvent::ButtonDown(Button::Back), ts(3));
+        assert_eq!(inherited.disposition, Disposition::Pass);
+        assert!(inherited.events.is_empty());
+        engine.handle(InputEvent::ButtonUp(Button::Back), ts(4));
+        let own = engine.handle(InputEvent::ButtonDown(Button::Forward), ts(5));
+        assert_eq!(own.disposition, Disposition::Consume);
+        assert_eq!(pressed_keys(&own.events), vec![Key::F]);
+    }
+
+    #[test]
+    fn release_all_flushes_remaining_reference_counts() {
+        // The flush is defensive: public actions balance their counts, so seed
+        // non-zero counts directly to ensure release_all emits final ups.
+        let mut engine = engine_for(vec![layer_of(vec![])]);
+        engine.key_counts[key_index(Key::A)] = 2;
+        engine.button_counts[button_index(Button::Left)] = 2;
+        let releases = engine.set_paused(true, ts(0));
+        assert_eq!(key_events(&releases), vec![(Key::A, false)]);
+        assert_eq!(button_events(&releases), vec![(Button::Left, false)]);
+        assert!(engine.key_counts.iter().all(|&count| count == 0));
+        assert!(engine.button_counts.iter().all(|&count| count == 0));
+
+        let mut engine = engine_for(vec![layer_of(vec![])]);
+        engine.key_counts[key_index(Key::B)] = 1;
+        engine.button_counts[button_index(Button::Right)] = 3;
+        let releases = engine.set_config(Config::default(), ts(1));
+        assert_eq!(key_events(&releases), vec![(Key::B, false)]);
+        assert_eq!(button_events(&releases), vec![(Button::Right, false)]);
+        assert!(engine.key_counts.iter().all(|&count| count == 0));
+        assert!(engine.button_counts.iter().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn tap_style_actions_on_held_outputs_emit_nothing() {
+        let mut engine = engine_for(vec![layer_of(vec![
+            (
+                Button::Back,
+                Action::Button {
+                    button: Button::Left,
+                },
+            ),
+            (
+                Button::Forward,
+                Action::DoubleClick {
+                    button: Button::Left,
+                },
+            ),
+            (
+                Button::Extra1,
+                Action::Sequence {
+                    steps: vec![SequenceStep::Click {
+                        button: Button::Left,
+                    }],
+                },
+            ),
+            (Button::Extra2, keys_hold(&[Key::Ctrl])),
+            (Button::Extra3, key_tap(Key::Ctrl)),
+        ])]);
+        let out = engine.handle(InputEvent::ButtonDown(Button::Back), ts(0));
+        assert_eq!(button_events(&out.events), vec![(Button::Left, true)]);
+
+        // DoubleClick on a held button is a net-zero no-op.
+        let out = engine.handle(InputEvent::ButtonDown(Button::Forward), ts(1));
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert!(out.events.is_empty());
+        let out = engine.handle(InputEvent::ButtonUp(Button::Forward), ts(2));
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert!(out.events.is_empty());
+
+        // Sequence Click on a held button is also a net-zero no-op.
+        let out = engine.handle(InputEvent::ButtonDown(Button::Extra1), ts(3));
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert!(out.events.is_empty());
+        assert!(engine.next_deadline().is_none());
+        let out = engine.handle(InputEvent::ButtonUp(Button::Extra1), ts(4));
+        assert_eq!(out.disposition, Disposition::Consume);
+
+        // Keys Tap on an already-held key emits nothing.
+        let out = engine.handle(InputEvent::ButtonDown(Button::Extra2), ts(5));
+        assert_eq!(key_events(&out.events), vec![(Key::Ctrl, true)]);
+        let out = engine.handle(InputEvent::ButtonDown(Button::Extra3), ts(6));
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert!(out.events.is_empty());
+        let out = engine.handle(InputEvent::ButtonUp(Button::Extra3), ts(7));
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert!(out.events.is_empty());
+
+        let out = engine.handle(InputEvent::ButtonUp(Button::Extra2), ts(8));
+        assert_eq!(key_events(&out.events), vec![(Key::Ctrl, false)]);
+        let out = engine.handle(InputEvent::ButtonUp(Button::Back), ts(9));
+        assert_eq!(button_events(&out.events), vec![(Button::Left, false)]);
+    }
+
+    #[test]
+    fn wheel_run_spawns_at_most_once_per_event() {
+        let argv = vec!["echo".to_string(), "hi".to_string()];
+        let mut engine = engine_for(vec![layer_of(vec![(
+            Button::WheelUp,
+            Action::Run { argv: argv.clone() },
+        )])]);
+        let out = engine.handle(
+            InputEvent::Wheel {
+                axis: WheelAxis::Vertical,
+                delta: 1920,
+            },
+            ts(0),
+        );
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert_eq!(out.events, vec![OutputEvent::Spawn { argv: argv.clone() }]);
+        // A single notch accumulates a new fire and spawns once again.
+        let out = engine.handle(
+            InputEvent::Wheel {
+                axis: WheelAxis::Vertical,
+                delta: 120,
+            },
+            ts(1),
+        );
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert_eq!(out.events, vec![OutputEvent::Spawn { argv }]);
+    }
+
+    #[test]
+    fn key_index_matches_key_all_order() {
+        assert_eq!(Key::ALL.len(), KEY_COUNT);
+        for (index, key) in Key::ALL.iter().enumerate() {
+            assert_eq!(key_index(*key), index);
+        }
+    }
+
     // --- no-stuck-outputs randomized regression test -------------------------
 
     struct Lcg(u64);
@@ -3125,7 +3386,21 @@ mod tests {
         config
             .validate()
             .expect("randomized test config must validate");
-        let alternate = config.clone();
+        let original = config.clone();
+        // Structurally different config swapped in by set_config during the run:
+        // fewer profiles, fewer layers and a changed binding.
+        let mut alternate = config.clone();
+        alternate.profiles.pop();
+        alternate.profiles[0].layers.pop();
+        alternate.profiles[0].layers[0]
+            .bindings
+            .insert(Button::Forward, key_tap(Key::F));
+        alternate.profiles[0].layers[0]
+            .bindings
+            .insert(Button::Extra3, Action::LayerToggle { layer: 2 });
+        alternate
+            .validate()
+            .expect("alternate randomized config must validate");
         let mut engine = Engine::new(config);
 
         let physical_buttons = [
@@ -3141,6 +3416,8 @@ mod tests {
         let mut rng = Lcg(0x1234_5678_9abc_def0);
         let mut now = ts(0);
         let mut down = [false; 8];
+        let mut held_press: [Option<bool>; 8] = [None; 8];
+        let mut swallow = [false; 8];
         let mut keys: BTreeMap<Key, i32> = BTreeMap::new();
         let mut buttons: BTreeMap<Button, i32> = BTreeMap::new();
         let mut seen = Seen::default();
@@ -3152,6 +3429,23 @@ mod tests {
                 0..=27 => {
                     let i = rng.below(8) as usize;
                     let out = engine.handle(InputEvent::ButtonDown(physical_buttons[i]), now);
+                    if paused {
+                        // Pausing passes events through and leaves stale markers alone.
+                        assert_eq!(out.disposition, Disposition::Pass);
+                    } else {
+                        // A new physical press clears any stale swallow marker.
+                        swallow[i] = false;
+                        if held_press[i].is_none() {
+                            held_press[i] = Some(out.disposition == Disposition::Consume);
+                        } else {
+                            let expected = if held_press[i] == Some(true) {
+                                Disposition::Consume
+                            } else {
+                                Disposition::Pass
+                            };
+                            assert_eq!(out.disposition, expected);
+                        }
+                    }
                     if !down[i] {
                         down[i] = true;
                     }
@@ -3160,6 +3454,21 @@ mod tests {
                 28..=55 => {
                     let i = rng.below(8) as usize;
                     let out = engine.handle(InputEvent::ButtonUp(physical_buttons[i]), now);
+                    if swallow[i] {
+                        // One-shot marker wins over the paused short-circuit.
+                        assert_eq!(out.disposition, Disposition::Consume);
+                        swallow[i] = false;
+                    } else if paused {
+                        assert_eq!(out.disposition, Disposition::Pass);
+                    } else {
+                        let expected = if held_press[i] == Some(true) {
+                            Disposition::Consume
+                        } else {
+                            Disposition::Pass
+                        };
+                        assert_eq!(out.disposition, expected);
+                    }
+                    held_press[i] = None;
                     if down[i] {
                         down[i] = false;
                     }
@@ -3174,6 +3483,9 @@ mod tests {
                     let choices = [15, 60, 120, 240, -15, -60, -120, -240, 1, -1];
                     let delta = choices[rng.below(choices.len() as u32) as usize];
                     let out = engine.handle(InputEvent::Wheel { axis, delta }, now);
+                    if paused {
+                        assert_eq!(out.disposition, Disposition::Pass);
+                    }
                     record_outputs(&out.events, &mut keys, &mut buttons, &mut seen);
                 }
                 74..=80 => {
@@ -3190,8 +3502,16 @@ mod tests {
                 }
                 88..=91 => {
                     let out = engine.set_paused(true, now);
+                    if !paused {
+                        for i in 0..8 {
+                            if held_press[i] == Some(true) {
+                                swallow[i] = true;
+                            }
+                            held_press[i] = None;
+                        }
+                        paused = true;
+                    }
                     record_outputs(&out, &mut keys, &mut buttons, &mut seen);
-                    paused = true;
                 }
                 92..=93 => {
                     let out = engine.set_paused(false, now);
@@ -3199,7 +3519,18 @@ mod tests {
                     paused = false;
                 }
                 _ => {
-                    let out = engine.set_config(alternate.clone(), now);
+                    let next = if rng.below(2) == 0 {
+                        original.clone()
+                    } else {
+                        alternate.clone()
+                    };
+                    let out = engine.set_config(next, now);
+                    for i in 0..8 {
+                        if held_press[i] == Some(true) {
+                            swallow[i] = true;
+                        }
+                        held_press[i] = None;
+                    }
                     record_outputs(&out, &mut keys, &mut buttons, &mut seen);
                 }
             }
