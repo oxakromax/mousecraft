@@ -229,6 +229,7 @@ name = "mousecraft-core"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "log",
  "serde",
  "serde_json",
  "thiserror",
