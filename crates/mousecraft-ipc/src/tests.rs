@@ -757,7 +757,7 @@ fn fallback_runtime_dir_is_per_user_and_private() {
 #[cfg(windows)]
 #[test]
 fn pipe_has_restricted_dacl_and_peer_check_works() {
-    use std::os::windows::io::AsRawHandle as _;
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -770,7 +770,7 @@ fn pipe_has_restricted_dacl_and_peer_check_works() {
     let client = Client::connect().unwrap();
     let sid = current_user_sid_string().unwrap();
     let handle = match &*client.conn.stream {
-        LocalSocketStream::NamedPipe(pipe) => pipe.as_raw_handle(),
+        LocalSocketStream::NamedPipe(pipe) => pipe.as_handle().as_raw_handle(),
         #[allow(unreachable_patterns)]
         _ => panic!("expected a named pipe stream"),
     };

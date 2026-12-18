@@ -390,12 +390,12 @@ fn shutdown_stream(stream: &LocalSocketStream) {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle as _;
+        use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
         use windows_sys::Win32::System::IO::CancelIoEx;
         use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 
         if let LocalSocketStream::NamedPipe(pipe) = stream {
-            let handle = pipe.as_raw_handle();
+            let handle = pipe.as_handle().as_raw_handle();
             // SAFETY: handle is a valid open pipe handle; null overlapped cancels all.
             unsafe {
                 CancelIoEx(handle, std::ptr::null());
