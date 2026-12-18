@@ -338,14 +338,7 @@ fn hook_inject_timer_and_shutdown() {
     wait_for("own output", || {
         SEEN.lock().unwrap().iter().filter(|seen| seen.2).count() >= 2
     });
-    let own: Vec<_> = SEEN
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|seen| seen.2)
-        .copied()
-        .collect();
-    assert_eq!(own, [(WM_MOUSEWHEEL, 7, true), (WM_MOUSEHWHEEL, -9, true)]);
+    assert_eq!(own(), [(WM_MOUSEWHEEL, 7), (WM_MOUSEHWHEEL, -9)]);
     assert_eq!(
         fake.lock().unwrap().inputs,
         [
