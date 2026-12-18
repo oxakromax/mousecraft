@@ -155,8 +155,9 @@ against the same GPUI). One window:
 - Every IPC call runs off the UI thread. If the daemon is down the app still loads
   and saves the config file directly.
 
-## Packaging (later)
+## Packaging
 
-Linux: AUR package with the udev rule, the systemd user unit and a `.desktop` file.
+Linux: `packaging/linux/install.sh` installs the udev rule, the systemd user unit, the icon and
+the `.desktop` file for the current user; an AUR package may follow.
 Windows: a zip (and later an installer) with `mousecraftd.exe` registered to start at
 login.

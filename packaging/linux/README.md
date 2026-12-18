@@ -5,18 +5,21 @@ Files in this directory:
 - `70-mousecraft.rules`: udev rule tagging `/dev/uinput`, pointer event devices and listed
   mice that also register as keyboards with `uaccess`.
 - `mousecraftd.service`: systemd user unit for the daemon.
+- `install.sh`: installs or removes all of it for the current user.
+- `io.github.oxakromax.mousecraft.desktop`: app menu entry.
 - `kwin/mousecraft.js`: KWin script used for active-window reporting on KDE Plasma 6.
 
 ## Install
 
+From the repository root, as your normal user (it asks for `sudo` only for the udev rule):
+
 ```sh
-sudo install -m 0644 70-mousecraft.rules /etc/udev/rules.d/70-mousecraft.rules
-sudo udevadm control --reload-rules
-sudo udevadm trigger
-install -Dm0644 mousecraftd.service ~/.config/systemd/user/mousecraftd.service
-systemctl --user daemon-reload
-systemctl --user enable --now mousecraftd.service
+packaging/linux/install.sh
 ```
+
+It builds a release, puts both programs in `~/.local/bin`, adds the app menu entry, the icon
+and the systemd user unit, and starts the daemon now and at every login. Run it again to
+update. `packaging/linux/install.sh --uninstall` removes everything except your settings.
 
 Replug already connected mice (or restart the graphical session) after installing the rule
 so their event nodes receive the `uaccess` ACL.

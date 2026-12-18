@@ -1,3 +1,5 @@
+<img src="assets/mousecraft.svg" width="96" alt="">
+
 # mousecraft
 
 Per-application mouse button remapping for Linux and Windows, written in Rust.
@@ -6,7 +8,23 @@ Bind any mouse button to smooth scrolling with acceleration and inertia, key
 combinations, other buttons, layers or programs, with a separate profile for every
 app. A tiny daemon does the remapping; a GPUI settings app edits the profiles.
 
-**Status:** early development, not usable yet. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+**Status:** early. It works on Linux with KDE Plasma 6 and real mice; the Windows build passes
+its tests but has not been tried on real hardware yet.
+
+![Settings window](docs/screenshots/settings-dark.png)
+
+## Install on Linux
+
+```sh
+git clone https://github.com/oxakromax/mousecraft
+cd mousecraft
+packaging/linux/install.sh
+```
+
+See [packaging/linux/README.md](packaging/linux/README.md) for what it installs, mice that
+need an extra line in the udev rule, and how to remove it. Per-app profiles need KDE Plasma 6.
+
+How it works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## License
 
