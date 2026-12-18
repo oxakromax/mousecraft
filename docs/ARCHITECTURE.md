@@ -67,13 +67,25 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
 
 ## Linux backend
 
-- **Devices.** Enumerate `/dev/input/event*` with the `evdev` crate. For each device
-  where `wants_device` is true: `EVIOCGRAB` it and create a uinput clone with the
-  same name prefixed `mousecraft: ` (same EV_KEY buttons, EV_REL axes including
-  `REL_WHEEL_HI_RES`/`REL_HWHEEL_HI_RES`, same `EV_MSC`). Everything except
-  bound button/wheel events is written to the clone unchanged, preserving `SYN_REPORT`
-  framing. One extra virtual keyboard device emits `OutputEvent::Key`. Never grab
-  keyboards. Never grab our own virtual devices (skip names starting `mousecraft:`).
+- **Devices.** Enumerate `/dev/input/event*` from sysfs. A candidate has
+  `ID_INPUT_MOUSE=1`, `REL_X`, `REL_Y` and `BTN_LEFT`, no `ABS_X`/`ABS_Y`/`ABS_MT_*` and no
+  touch property. A node that is also `ID_INPUT_KEYBOARD=1` needs `MOUSECRAFT_MOUSE=1` from
+  the udev rule. Anything under `/sys/devices/virtual/input` is skipped (unless
+  `MOUSECRAFT_ALLOW_VIRTUAL=1`). For each candidate where `wants_device` is true: wait until
+  no pointer button is down, `EVIOCGRAB` it, then create a uinput clone named
+  `mousecraft: <name>` (at most 78 bytes) with the same keys, relative and absolute axes,
+  properties and `EV_MSC`. A failed grab creates no clone and is retried per device identity
+  after 1 s, doubling to 60 s, reset when the node is re-added. Everything except consumed
+  events is written to the clone unchanged, preserving `SYN_REPORT` framing. One extra
+  virtual keyboard emits `OutputEvent::Key`.
+- **Output order.** One FIFO queue carries passed events, hook outputs and injected outputs.
+  Producers append while holding the `Hooks` lock and the loop writes after releasing it, so
+  `Control::inject` must be called with the lock held and never takes it itself. The daemon
+  must not do I/O while holding the lock. Frames with only motion do not take it.
+- **Release.** A button or key is released on the source device's clone if that clone holds
+  it, otherwise on the clone that does. When the logind session becomes inactive the queue is
+  drained and everything held is released before ungrabbing. After `SYN_DROPPED` the key
+  state is read again and the lost releases are fed to the engine.
 - **Wheel.** A hi-res wheel sends both `REL_WHEEL_HI_RES` and `REL_WHEEL`; feed the
   engine the hi-res value and drop the matching low-res event when consumed. Output:
   write `REL_WHEEL_HI_RES = delta` and, per axis, accumulate and write `REL_WHEEL = ±1`
@@ -93,8 +105,8 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   Unload the script on shutdown. Outside KDE: `app_detection = false`, only the
   Default profile applies, and a warning says so.
 - **Permissions.** The daemon runs as the user (systemd user unit). Access comes from
-  `packaging/linux/70-mousecraft.rules`, which tags `/dev/uinput` and pointer event
-  devices (`ID_INPUT_MOUSE=="1"`, not keyboards) with `uaccess`. On EACCES report a
+  `packaging/linux/70-mousecraft.rules`, which tags `/dev/uinput`, pointer event devices
+  that are not keyboards and the listed combined mice with `uaccess`. On EACCES report a
   `Status.warnings` entry naming the rule file.
 - **Testing.** Unit-test the pure parts (event translation, wheel accumulation). An
   `#[ignore]` integration test creates a fake uinput mouse, lets the backend grab it,

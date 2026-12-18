@@ -1,29 +1,31 @@
 //! Linux backend: evdev grab + uinput injection + KWin active-window script.
 //! See docs/ARCHITECTURE.md, "Linux backend".
+//!
+//! All output goes through one FIFO queue. Every producer appends to it while it holds
+//! the `Hooks` lock (`Control::inject` callers hold it themselves), and the loop writes
+//! it to the virtual devices after unlocking, so outputs keep the engine's order.
 
+mod device;
 mod kwin;
 mod logind;
 mod output;
+mod spawn;
+#[cfg(test)]
+mod tests;
 mod translate;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use evdev::uinput::VirtualDevice;
-use evdev::{
-    AttributeSet, Device, EventType, InputEvent, KeyCode, MiscCode, PropType, RelativeAxisCode,
-};
-use mousecraft_core::{
-    Button, Disposition, InputEvent as McInput, OutputEvent, Timestamp, WheelAxis,
-};
+use evdev::{EventType, InputEvent, SynchronizationCode};
+use mousecraft_core::{Disposition, InputEvent as McInput, OutputEvent, Timestamp, WheelAxis};
 use rustix::buffer::spare_capacity;
 use rustix::event::{EventfdFlags, epoll, eventfd};
 use rustix::fs::inotify;
@@ -35,11 +37,11 @@ use rustix::time::{
 
 use crate::{BackendStatus, Control, DeviceDescriptor, Hooks, PlatformError};
 
+use device::{Candidate, DeviceIdentity, Host, OutputSink, Source, SystemHost};
 use output::{OutputFramer, OutputRouter, OutputTarget, RoutedEvent};
 use translate::{
-    DeviceTraits, FrameSplitter, VIRTUAL_PREFIX, WheelRole, all_evdev_keys, button_from_evdev,
-    button_to_evdev, classic_wheel_delta, classify_wheel_events, device_is_eligible, hi_res_rel,
-    is_own_virtual_name, is_syn_report, keys_look_like_keyboard,
+    Backoff, Eligibility, FrameSplitter, WheelRole, button_from_evdev, classic_wheel_delta,
+    classify_wheel_events, device_eligibility, hi_res_rel, is_own_virtual_name, is_syn_report,
 };
 
 const INPUT_DIR: &str = "/dev/input";
@@ -52,17 +54,13 @@ const TOKEN_INOTIFY: u64 = 2;
 const TOKEN_DEVICE_BASE: u64 = 0x1000;
 const TOKEN_PENDING_BASE: u64 = 0x8000_0000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct DeviceIdentity {
-    rdev: u64,
-    ino: u64,
-}
-
-struct NodeMeta {
-    identity: DeviceIdentity,
-    udev_mouse: bool,
-    udev_keyboard: bool,
-}
+const GRAB_RETRY_FIRST: Duration = Duration::from_secs(1);
+const GRAB_RETRY_MAX: Duration = Duration::from_secs(60);
+/// A grab deferred this long is reported in the status.
+const PENDING_WARNING_AFTER_US: u64 = 5_000_000;
+/// Delay before rescanning a node that udev had not finished with.
+const UDEV_RESCAN_US: u64 = 500_000;
+const EBUSY: i32 = 16;
 
 fn now_micros() -> u64 {
     let ts = clock_gettime(ClockId::Monotonic);
@@ -75,7 +73,7 @@ fn now_timestamp() -> Timestamp {
     Timestamp::from_micros(now_micros())
 }
 
-fn lock_hooks(hooks: &Arc<Mutex<dyn Hooks>>) -> MutexGuard<'_, dyn Hooks> {
+fn lock_hooks(hooks: &Mutex<dyn Hooks>) -> MutexGuard<'_, dyn Hooks + 'static> {
     hooks
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -88,14 +86,28 @@ fn lock_state(shared: &Shared) -> MutexGuard<'_, SharedState> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// One entry of the output queue.
+enum Queued {
+    /// An original event to write to the clone of the device it came from.
+    Passed { device: u64, event: InputEvent },
+    /// Following outputs without an origin belong to this device.
+    Action(u64),
+    Output {
+        event: OutputEvent,
+        source: Option<u64>,
+    },
+}
+
 #[derive(Default)]
 struct SharedState {
-    pending_inject: Vec<OutputEvent>,
+    queue: VecDeque<Queued>,
     pending_active: Vec<kwin::RawActiveWindow>,
     refresh: bool,
+    reread_deadline: bool,
     shutdown: bool,
     pending_kwin_state: Option<(bool, Option<String>)>,
     pending_session_active: Option<bool>,
+    pending_logind_warning: Option<String>,
     status: BackendStatus,
     devices: Vec<DeviceDescriptor>,
 }
@@ -106,6 +118,13 @@ struct Shared {
 }
 
 impl Shared {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            wake_fd: eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)?,
+            state: Mutex::new(SharedState::default()),
+        })
+    }
+
     fn wake(&self) {
         let one = 1u64.to_ne_bytes();
         let _ = retry_on_intr(|| rustix::io::write(&self.wake_fd, &one));
@@ -118,19 +137,34 @@ struct ControlHandle {
 
 impl Control for ControlHandle {
     fn refresh_devices(&self) {
-        lock_state(&self.shared).refresh = true;
+        {
+            let mut state = lock_state(&self.shared);
+            state.refresh = true;
+            state.reread_deadline = true;
+        }
         self.shared.wake();
     }
 
+    // Never takes the Hooks lock: callers that need ordering hold it already.
     fn inject(&self, events: Vec<OutputEvent>) {
         if events.is_empty() {
             return;
         }
-        lock_state(&self.shared).pending_inject.extend(events);
+        {
+            let mut state = lock_state(&self.shared);
+            state
+                .queue
+                .extend(events.into_iter().map(|event| Queued::Output {
+                    event,
+                    source: None,
+                }));
+            state.reread_deadline = true;
+        }
         self.shared.wake();
     }
 
     fn wake(&self) {
+        lock_state(&self.shared).reread_deadline = true;
         self.shared.wake();
     }
 
@@ -173,17 +207,52 @@ impl logind::LogindSink for SharedLogindSink {
         lock_state(&self.shared).pending_session_active = Some(active);
         self.shared.wake();
     }
+
+    fn warning(&self, message: String) {
+        lock_state(&self.shared).pending_logind_warning = Some(message);
+        self.shared.wake();
+    }
 }
 
-trait OutputSink {
-    fn emit(&mut self, events: &[InputEvent]) -> io::Result<()>;
+/// A virtual device plus the key codes it currently has down.
+struct VirtualOutput {
+    sink: Box<dyn OutputSink>,
+    down: BTreeSet<u16>,
 }
 
-struct UinputSink(VirtualDevice);
+impl VirtualOutput {
+    fn new(sink: Box<dyn OutputSink>) -> Self {
+        Self {
+            sink,
+            down: BTreeSet::new(),
+        }
+    }
 
-impl OutputSink for UinputSink {
     fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
-        self.0.emit(events)
+        for event in events {
+            if event.event_type() == EventType::KEY {
+                if event.value() == 0 {
+                    self.down.remove(&event.code());
+                } else {
+                    self.down.insert(event.code());
+                }
+            }
+        }
+        self.sink.emit(events)
+    }
+
+    fn release_all(&mut self) {
+        if self.down.is_empty() {
+            return;
+        }
+        let releases: Vec<InputEvent> = self
+            .down
+            .iter()
+            .map(|code| InputEvent::new(EventType::KEY.0, *code, 0))
+            .collect();
+        if let Err(e) = self.emit(&releases) {
+            log::warn!("cannot release held keys: {e}");
+        }
     }
 }
 
@@ -192,10 +261,13 @@ struct GrabbedDevice {
     path: PathBuf,
     identity: DeviceIdentity,
     desc: DeviceDescriptor,
-    dev: Option<Device>,
-    clone: Box<dyn OutputSink>,
+    source: Box<dyn Source>,
+    clone: VirtualOutput,
     frames: FrameSplitter,
-    held: BTreeSet<Button>,
+    /// Between SYN_DROPPED and the next SYN_REPORT.
+    dropping: bool,
+    /// Key codes the source has down, as far as we processed them.
+    down: BTreeSet<u16>,
     source_hi: [bool; 2],
 }
 
@@ -204,19 +276,22 @@ struct PendingGrab {
     path: PathBuf,
     identity: DeviceIdentity,
     desc: DeviceDescriptor,
-    dev: Device,
+    source: Box<dyn Source>,
+    warn_at: u64,
+    warned: bool,
 }
 
-struct Candidate {
+struct FailedGrab {
     path: PathBuf,
-    identity: DeviceIdentity,
-    desc: DeviceDescriptor,
-    device: Option<Device>,
-    traits: DeviceTraits,
+    backoff: Backoff,
+    retry_at: u64,
+    warning: String,
+    permission: bool,
 }
 
 #[derive(Default)]
 struct InotifyBatch {
+    changed: bool,
     fresh: HashSet<PathBuf>,
     attrib: HashSet<PathBuf>,
 }
@@ -224,20 +299,30 @@ struct InotifyBatch {
 struct Backend {
     hooks: Arc<Mutex<dyn Hooks>>,
     shared: Arc<Shared>,
+    host: Box<dyn Host>,
+    allow_virtual: bool,
     epoll: OwnedFd,
     timer_fd: OwnedFd,
     inotify: Option<OwnedFd>,
+    own_nodes: HashSet<PathBuf>,
     devices: Vec<GrabbedDevice>,
     pending_grabs: Vec<PendingGrab>,
+    failed: HashMap<DeviceIdentity, FailedGrab>,
+    udev_rescanned: HashSet<DeviceIdentity>,
+    rescan_at: Option<u64>,
     next_device_id: u64,
     next_pending_id: u64,
-    keyboard: Option<Box<dyn OutputSink>>,
+    keyboard: Option<VirtualOutput>,
     framer: OutputFramer,
     router: OutputRouter,
+    /// `next_deadline()` as of the last callback or control call.
+    deadline: Option<Timestamp>,
+    last_tick_deadline: Option<Timestamp>,
     static_warnings: Vec<String>,
     uinput_warning: Option<String>,
     device_warnings: Vec<String>,
     kwin_warning: Option<String>,
+    logind_warning: Option<String>,
     session_active: bool,
     kwin: Option<kwin::KWinBridge>,
     logind: Option<logind::LogindWatcher>,
@@ -249,57 +334,9 @@ pub fn run(
     hooks: Arc<Mutex<dyn Hooks>>,
     on_ready: Box<dyn FnOnce(Arc<dyn Control>) + Send>,
 ) -> Result<(), PlatformError> {
-    let wake_fd = eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)
-        .map_err(|e| PlatformError::Io(io::Error::from(e)))?;
-    let shared = Arc::new(Shared {
-        wake_fd,
-        state: Mutex::new(SharedState::default()),
-    });
-
-    let epoll_fd = epoll::create(epoll::CreateFlags::CLOEXEC)
-        .map_err(|e| PlatformError::Io(io::Error::from(e)))?;
-    let timer_fd = timerfd_create(
-        TimerfdClockId::Monotonic,
-        TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
-    )
-    .map_err(|e| PlatformError::Io(io::Error::from(e)))?;
-
-    epoll::add(
-        &epoll_fd,
-        &shared.wake_fd,
-        epoll::EventData::new_u64(TOKEN_WAKE),
-        epoll::EventFlags::IN,
-    )
-    .map_err(|e| PlatformError::Io(io::Error::from(e)))?;
-    epoll::add(
-        &epoll_fd,
-        &timer_fd,
-        epoll::EventData::new_u64(TOKEN_TIMER),
-        epoll::EventFlags::IN,
-    )
-    .map_err(|e| PlatformError::Io(io::Error::from(e)))?;
-
-    let mut backend = Backend {
-        hooks,
-        shared: shared.clone(),
-        epoll: epoll_fd,
-        timer_fd,
-        inotify: None,
-        devices: Vec::new(),
-        pending_grabs: Vec::new(),
-        next_device_id: 1,
-        next_pending_id: 1,
-        keyboard: None,
-        framer: OutputFramer::new(),
-        router: OutputRouter::new(),
-        static_warnings: Vec::new(),
-        uinput_warning: None,
-        device_warnings: Vec::new(),
-        kwin_warning: None,
-        session_active: true,
-        kwin: None,
-        logind: None,
-    };
+    let shared = Arc::new(Shared::new()?);
+    let mut backend = Backend::new(hooks, shared.clone(), Box::new(SystemHost))?;
+    backend.allow_virtual = std::env::var_os("MOUSECRAFT_ALLOW_VIRTUAL").is_some_and(|v| v == "1");
 
     match setup_inotify() {
         Ok(fd) => {
@@ -344,19 +381,15 @@ pub fn run(
     }
 
     backend.ensure_keyboard();
-    backend.reconcile(&HashSet::new(), &HashSet::new());
-    backend.sync_deadline();
-    backend.flush_frames();
+    backend.reconcile(&InotifyBatch::default());
+    backend.read_deadline();
+    backend.run_timers();
 
-    let control: Arc<dyn Control> = Arc::new(ControlHandle {
-        shared: shared.clone(),
-    });
-    on_ready(control);
+    on_ready(Arc::new(ControlHandle { shared }));
 
     let result = backend.event_loop();
     backend.cleanup();
-    result?;
-    Ok(())
+    result
 }
 
 fn setup_inotify() -> io::Result<OwnedFd> {
@@ -387,11 +420,89 @@ fn epoll_add(epoll_fd: &OwnedFd, fd: &impl AsFd, token: u64) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-fn epoll_delete(epoll_fd: &OwnedFd, fd: &impl AsFd) {
-    let _ = retry_on_intr(|| epoll::delete(epoll_fd, fd));
+fn epoll_add_source(epoll_fd: &OwnedFd, source: &dyn Source, token: u64) -> io::Result<()> {
+    match source.poll_fd() {
+        Some(fd) => epoll_add(epoll_fd, &fd, token),
+        None => Ok(()),
+    }
+}
+
+fn epoll_delete_source(epoll_fd: &OwnedFd, source: &dyn Source) {
+    if let Some(fd) = source.poll_fd() {
+        let _ = retry_on_intr(|| epoll::delete(epoll_fd, fd));
+    }
+}
+
+/// Run a blocking wait again when a signal interrupts it.
+fn wait_events(wait: impl FnMut() -> rustix::io::Result<usize>) -> rustix::io::Result<usize> {
+    retry_on_intr(wait)
+}
+
+/// Whether any of `codes` is a pointer button.
+fn pointer_button_down(source: &dyn Source) -> bool {
+    source
+        .keys_down()
+        .is_ok_and(|codes| codes.into_iter().any(|c| button_from_evdev(c).is_some()))
+}
+
+/// Read and discard what is queued on a device.
+fn discard_input(source: &mut dyn Source) -> io::Result<()> {
+    loop {
+        match source.read() {
+            Ok(events) if events.is_empty() => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 impl Backend {
+    fn new(
+        hooks: Arc<Mutex<dyn Hooks>>,
+        shared: Arc<Shared>,
+        host: Box<dyn Host>,
+    ) -> io::Result<Self> {
+        let epoll_fd = epoll::create(epoll::CreateFlags::CLOEXEC)?;
+        let timer_fd = timerfd_create(
+            TimerfdClockId::Monotonic,
+            TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
+        )?;
+        epoll_add(&epoll_fd, &shared.wake_fd, TOKEN_WAKE)?;
+        epoll_add(&epoll_fd, &timer_fd, TOKEN_TIMER)?;
+        Ok(Self {
+            hooks,
+            shared,
+            host,
+            allow_virtual: false,
+            epoll: epoll_fd,
+            timer_fd,
+            inotify: None,
+            own_nodes: HashSet::new(),
+            devices: Vec::new(),
+            pending_grabs: Vec::new(),
+            failed: HashMap::new(),
+            udev_rescanned: HashSet::new(),
+            rescan_at: None,
+            next_device_id: 1,
+            next_pending_id: 1,
+            keyboard: None,
+            framer: OutputFramer::new(),
+            router: OutputRouter::new(),
+            deadline: None,
+            last_tick_deadline: None,
+            static_warnings: Vec::new(),
+            uinput_warning: None,
+            device_warnings: Vec::new(),
+            kwin_warning: None,
+            logind_warning: None,
+            session_active: true,
+            kwin: None,
+            logind: None,
+        })
+    }
+
     fn primary_id(&self) -> Option<u64> {
         self.devices.first().map(|d| d.id)
     }
@@ -404,23 +515,10 @@ impl Backend {
         if self.keyboard.is_some() {
             return;
         }
-        let mut keys = AttributeSet::<KeyCode>::new();
-        for key in all_evdev_keys() {
-            keys.insert(key);
-        }
-        let name = format!("{VIRTUAL_PREFIX} keyboard");
-        let result = VirtualDevice::builder()
-            .and_then(|b| b.name(&name).with_keys(&keys))
-            .and_then(|b| b.build());
-        match result {
-            Ok(kb) => {
-                self.keyboard = Some(Box::new(UinputSink(kb)));
+        match self.host.create_keyboard() {
+            Ok(sink) => {
+                self.keyboard = Some(VirtualOutput::new(sink));
                 self.uinput_warning = None;
-            }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                self.uinput_warning = Some(format!(
-                    "permission denied opening /dev/uinput; {RULES_NOTE} (/dev/uinput needs uaccess)"
-                ));
             }
             Err(e) => {
                 log::warn!("cannot create virtual keyboard on /dev/uinput: {e}");
@@ -429,374 +527,395 @@ impl Backend {
                 ));
             }
         }
-        self.rebuild_warnings();
+        self.publish_warnings();
     }
 
-    fn rebuild_warnings(&mut self) {
-        let mut warnings = self.static_warnings.clone();
-        if let Some(warning) = &self.uinput_warning {
-            warnings.push(warning.clone());
-        }
-        if let Some(warning) = &self.kwin_warning {
-            warnings.push(warning.clone());
-        }
-        warnings.extend(self.device_warnings.iter().cloned());
-        let mut deduped = Vec::new();
-        for warning in warnings {
-            if !deduped.contains(&warning) {
-                deduped.push(warning);
+    fn publish_warnings(&self) {
+        let mut failed: Vec<&FailedGrab> = self.failed.values().collect();
+        failed.sort_by(|a, b| a.path.cmp(&b.path));
+        let pending = self.pending_grabs.iter().filter(|p| p.warned).map(|p| {
+            format!(
+                "{} is not grabbed yet: waiting for its buttons to be released",
+                p.desc.name
+            )
+        });
+        let mut warnings: Vec<String> = Vec::new();
+        for warning in self
+            .static_warnings
+            .iter()
+            .chain(&self.uinput_warning)
+            .chain(&self.kwin_warning)
+            .chain(&self.logind_warning)
+            .chain(&self.device_warnings)
+            .chain(failed.iter().map(|f| &f.warning))
+            .cloned()
+            .chain(pending)
+        {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
             }
         }
-        lock_state(&self.shared).status.warnings = deduped;
+        lock_state(&self.shared).status.warnings = warnings;
     }
 
-    fn publish_devices(&self, descriptors: Vec<DeviceDescriptor>) {
-        let mut state = lock_state(&self.shared);
-        state.devices = descriptors;
-        state.status.grabbed_devices = self.devices.iter().map(|d| d.desc.name.clone()).collect();
-    }
-
-    fn remove_shared_device(&mut self, path: &Path) {
-        let mut state = lock_state(&self.shared);
-        state.devices.retain(|d| d.path != path.to_string_lossy());
-        state.status.grabbed_devices = self.devices.iter().map(|d| d.desc.name.clone()).collect();
+    fn publish_grabbed(&self) {
+        lock_state(&self.shared).status.grabbed_devices =
+            self.devices.iter().map(|d| d.desc.name.clone()).collect();
     }
 
     fn wants(&self, descriptor: &DeviceDescriptor) -> bool {
-        let hooks = lock_hooks(&self.hooks);
-        hooks.wants_device(descriptor)
+        lock_hooks(&self.hooks).wants_device(descriptor)
     }
 
-    fn candidate_wanted(&self, candidates: &[Candidate], identity: DeviceIdentity) -> bool {
-        let Some(candidate) = candidates
-            .iter()
-            .find(|candidate| candidate.identity == identity)
-        else {
-            return false;
-        };
-        self.session_active
-            && !is_own_virtual_name(&candidate.desc.name)
-            && self.wants(&candidate.desc)
-            && device_is_eligible(candidate.traits)
-    }
-
-    fn reconcile(&mut self, fresh: &HashSet<PathBuf>, attrib: &HashSet<PathBuf>) {
-        if self.keyboard.is_none() {
-            self.ensure_keyboard();
-        }
+    /// Bring grabs in line with the devices present and what the hooks want.
+    fn reconcile(&mut self, batch: &InotifyBatch) {
+        self.ensure_keyboard();
         self.device_warnings.clear();
-        let mut candidates = enumerate_candidates();
-        let descriptors: Vec<DeviceDescriptor> = candidates
+        let candidates = self.host.enumerate();
+        let allow_virtual = self.allow_virtual;
+        let usable =
+            |c: &Candidate| !is_own_virtual_name(&c.desc.name) && (allow_virtual || !c.is_virtual);
+        lock_state(&self.shared).devices = candidates
             .iter()
-            .filter(|candidate| !is_own_virtual_name(&candidate.desc.name))
-            .map(|candidate| candidate.desc.clone())
+            .filter(|c| usable(c))
+            .map(|c| c.desc.clone())
             .collect();
+
+        // A re-added node starts over; new permissions clear permission failures.
+        self.failed.retain(|_, f| {
+            !batch.fresh.contains(&f.path) && !(f.permission && batch.attrib.contains(&f.path))
+        });
+
+        let now = now_micros();
+        self.udev_rescanned
+            .retain(|id| candidates.iter().any(|c| c.identity == *id));
+        let mut wanted = Vec::new();
+        for candidate in candidates.iter().filter(|c| usable(c)) {
+            if !candidate.udev_ready {
+                if self.udev_rescanned.insert(candidate.identity) {
+                    self.rescan_at = Some(now + UDEV_RESCAN_US);
+                }
+                continue;
+            }
+            if !self.session_active || !self.wants(&candidate.desc) {
+                continue;
+            }
+            match device_eligibility(candidate.traits) {
+                Eligibility::Eligible => wanted.push(candidate.clone()),
+                Eligibility::CombinedNotAllowed => self.device_warnings.push(format!(
+                    "skipped {}: combined mouse and keyboard node; see packaging/linux/README.md \
+                     to add your mouse",
+                    candidate.desc.name
+                )),
+                Eligibility::NotAMouse => {}
+            }
+        }
+        let is_wanted = |id: DeviceIdentity| wanted.iter().any(|c| c.identity == id);
+        self.failed.retain(|id, _| is_wanted(*id));
 
         let mut i = 0;
         while i < self.pending_grabs.len() {
-            let identity = self.pending_grabs[i].identity;
-            if self.candidate_wanted(&candidates, identity) {
+            if is_wanted(self.pending_grabs[i].identity) {
                 i += 1;
             } else {
-                self.remove_pending_grab(i);
+                let pending = self.pending_grabs.remove(i);
+                epoll_delete_source(&self.epoll, pending.source.as_ref());
             }
         }
-
         let mut i = 0;
         while i < self.devices.len() {
-            let identity = self.devices[i].identity;
-            if self.candidate_wanted(&candidates, identity) {
+            if is_wanted(self.devices[i].identity) {
                 i += 1;
             } else {
                 self.release_device_at(i, "device removed or no longer wanted");
             }
         }
 
-        for candidate in candidates.drain(..) {
-            if self
-                .devices
-                .iter()
-                .any(|device| device.identity == candidate.identity)
-                || self
-                    .pending_grabs
-                    .iter()
-                    .any(|pending| pending.identity == candidate.identity)
+        for candidate in wanted {
+            let id = candidate.identity;
+            if self.devices.iter().any(|d| d.identity == id)
+                || self.pending_grabs.iter().any(|p| p.identity == id)
+                || self.failed.get(&id).is_some_and(|f| f.retry_at > now)
             {
                 continue;
             }
-            if is_own_virtual_name(&candidate.desc.name) {
-                continue;
-            }
-            if !self.wants(&candidate.desc) {
-                continue;
-            }
-            if !device_is_eligible(candidate.traits) {
-                continue;
-            }
-            if !self.session_active {
-                continue;
-            }
-            self.grab_candidate(candidate, fresh, attrib);
+            let fresh =
+                batch.fresh.contains(&candidate.path) && !batch.attrib.contains(&candidate.path);
+            self.grab_candidate(candidate, fresh);
         }
 
-        self.publish_devices(descriptors);
+        self.publish_grabbed();
         self.router.set_primary(self.primary_id());
-        self.rebuild_warnings();
+        self.publish_warnings();
     }
 
-    fn grab_candidate(
+    fn grab_failed(
         &mut self,
-        candidate: Candidate,
-        fresh: &HashSet<PathBuf>,
-        attrib: &HashSet<PathBuf>,
-    ) -> bool {
+        identity: DeviceIdentity,
+        path: &Path,
+        warning: String,
+        permission: bool,
+    ) {
+        log::warn!("{warning}");
+        let failed = self.failed.entry(identity).or_insert_with(|| FailedGrab {
+            path: path.to_path_buf(),
+            backoff: Backoff::new(GRAB_RETRY_FIRST, GRAB_RETRY_MAX),
+            retry_at: 0,
+            warning: String::new(),
+            permission,
+        });
+        failed.retry_at = now_micros() + failed.backoff.next_delay().as_micros() as u64;
+        failed.warning = warning;
+        failed.permission = permission;
+    }
+
+    fn grab_candidate(&mut self, candidate: Candidate, fresh: bool) {
         let Candidate {
             path,
             identity,
             desc,
-            mut device,
             ..
         } = candidate;
-
-        let dev = match device.take() {
-            Some(dev) => dev,
-            None => match Device::open(&path) {
-                Ok(dev) => dev,
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    let is_fresh = fresh.contains(&path) && !attrib.contains(&path);
-                    if !is_fresh {
-                        self.device_warnings.push(format!(
-                            "permission denied opening {}; {RULES_NOTE}",
-                            path.display()
-                        ));
-                    }
-                    return false;
+        let source = match self.host.open(&path) {
+            Ok(source) => source,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // udev applies the ACL shortly after creating a node: wait for ATTRIB.
+                if !fresh {
+                    let warning =
+                        format!("permission denied opening {}; {RULES_NOTE}", path.display());
+                    self.grab_failed(identity, &path, warning, true);
                 }
-                Err(e) => {
-                    log::debug!("cannot open {}: {e}", path.display());
-                    return false;
-                }
-            },
+                return;
+            }
+            Err(e) => {
+                let warning = format!("cannot open {}: {e}", desc.name);
+                self.grab_failed(identity, &path, warning, false);
+                return;
+            }
         };
-
-        if let Err(e) = dev.set_nonblocking(true) {
-            log::warn!("cannot set {} nonblocking: {e}", path.display());
-            return false;
+        if pointer_button_down(source.as_ref()) {
+            self.defer_grab(source, path, identity, desc);
+        } else {
+            self.finish_grab(source, path, identity, desc);
         }
-        if keys_down(&dev) {
-            return self.defer_grab(dev, path, identity, desc);
-        }
-        self.finish_grab(dev, path, identity, desc)
     }
 
     fn defer_grab(
         &mut self,
-        dev: Device,
+        source: Box<dyn Source>,
         path: PathBuf,
         identity: DeviceIdentity,
         desc: DeviceDescriptor,
-    ) -> bool {
+    ) {
         let id = self.next_pending_id;
         self.next_pending_id += 1;
-        if let Err(e) = epoll_add(&self.epoll, &dev, TOKEN_PENDING_BASE + id) {
-            log::warn!("cannot watch pending device {}: {e}", path.display());
-            return false;
+        if let Err(e) = epoll_add_source(&self.epoll, source.as_ref(), TOKEN_PENDING_BASE + id) {
+            let warning = format!("cannot watch {}: {e}", desc.name);
+            self.grab_failed(identity, &path, warning, false);
+            return;
         }
         log::info!(
             "deferring grab of {} until its buttons are released",
             desc.name
         );
+        self.failed.remove(&identity);
         self.pending_grabs.push(PendingGrab {
             id,
             path,
             identity,
             desc,
-            dev,
+            source,
+            warn_at: now_micros() + PENDING_WARNING_AFTER_US,
+            warned: false,
         });
-        false
     }
 
+    /// Grab first, then create the clone: a device held by another program must not
+    /// make a uinput device appear and disappear.
     fn finish_grab(
         &mut self,
-        mut dev: Device,
+        mut source: Box<dyn Source>,
         path: PathBuf,
         identity: DeviceIdentity,
         desc: DeviceDescriptor,
-    ) -> bool {
-        let clone = match create_clone(&dev, &desc.name) {
+    ) {
+        if let Err(e) = source.grab() {
+            let warning = if e.raw_os_error() == Some(EBUSY) {
+                format!("{} is in use by another program", desc.name)
+            } else {
+                format!("cannot grab {}: {e}", desc.name)
+            };
+            let permission = e.kind() == io::ErrorKind::PermissionDenied;
+            self.grab_failed(identity, &path, warning, permission);
+            return;
+        }
+        // A press between the key check and the grab was also seen by the desktop.
+        if let Err(e) = discard_input(source.as_mut()) {
+            let _ = source.ungrab();
+            let warning = format!("cannot read {}: {e}", desc.name);
+            self.grab_failed(identity, &path, warning, false);
+            return;
+        }
+        if pointer_button_down(source.as_ref()) {
+            let _ = source.ungrab();
+            self.defer_grab(source, path, identity, desc);
+            return;
+        }
+        let clone = match source.create_clone(&desc.name) {
             Ok(clone) => clone,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                self.device_warnings.push(format!(
-                    "permission denied opening /dev/uinput for {}; {RULES_NOTE}",
-                    desc.name
-                ));
-                return false;
-            }
             Err(e) => {
-                log::warn!("cannot create uinput clone for {}: {e}", desc.name);
-                self.device_warnings
-                    .push(format!("cannot create uinput clone for {}: {e}", desc.name));
-                return false;
+                let _ = source.ungrab();
+                let warning = format!(
+                    "cannot create uinput clone for {}: {e}; {RULES_NOTE}",
+                    desc.name
+                );
+                self.grab_failed(identity, &path, warning, false);
+                return;
             }
         };
-
-        if keys_down(&dev) {
-            drop(clone);
-            return self.defer_grab(dev, path, identity, desc);
-        }
-        if let Err(e) = dev.grab() {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                self.device_warnings.push(format!(
-                    "permission denied grabbing {}; {RULES_NOTE}",
-                    path.display()
-                ));
-            } else {
-                log::warn!("cannot grab {}: {e}", path.display());
-            }
-            return false;
-        }
-
-        let axes = dev.supported_relative_axes();
-        let source_hi = [
-            axes.is_some_and(|axes| axes.contains(RelativeAxisCode::REL_WHEEL_HI_RES)),
-            axes.is_some_and(|axes| axes.contains(RelativeAxisCode::REL_HWHEEL_HI_RES)),
-        ];
-
         let id = self.next_device_id;
-        self.next_device_id += 1;
-        if let Err(e) = epoll_add(&self.epoll, &dev, TOKEN_DEVICE_BASE + id) {
-            log::warn!("cannot watch {}: {e}", path.display());
-            let _ = dev.ungrab();
-            return false;
+        if let Err(e) = epoll_add_source(&self.epoll, source.as_ref(), TOKEN_DEVICE_BASE + id) {
+            let _ = source.ungrab();
+            let warning = format!("cannot watch {}: {e}", desc.name);
+            self.grab_failed(identity, &path, warning, false);
+            return;
         }
-
+        self.next_device_id += 1;
+        self.failed.remove(&identity);
         log::info!("grabbed {} ({})", desc.name, path.display());
+        let source_hi = source.hi_res();
         self.devices.push(GrabbedDevice {
             id,
             path,
             identity,
             desc,
-            dev: Some(dev),
-            clone: Box::new(UinputSink(clone)),
+            source,
+            clone: VirtualOutput::new(clone),
             frames: FrameSplitter::new(),
-            held: BTreeSet::new(),
+            dropping: false,
+            down: BTreeSet::new(),
             source_hi,
         });
         self.router.set_primary(self.primary_id());
-        true
-    }
-
-    fn remove_pending_grab(&mut self, idx: usize) {
-        let pending = self.pending_grabs.remove(idx);
-        epoll_delete(&self.epoll, &pending.dev);
     }
 
     fn handle_pending_readable(&mut self, pending_id: u64) {
-        let Some(idx) = self
-            .pending_grabs
-            .iter()
-            .position(|pending| pending.id == pending_id)
-        else {
+        let Some(idx) = self.pending_grabs.iter().position(|p| p.id == pending_id) else {
             return;
         };
-        loop {
-            let result = match self.pending_grabs[idx].dev.fetch_events() {
-                Ok(iter) => Ok(iter.collect::<Vec<_>>()),
-                Err(e) => Err(e),
-            };
-            match result {
-                Ok(events) => {
-                    if events.is_empty() {
-                        break;
-                    }
-                    // Discard pre-grab input; the desktop already received it.
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(11) => {
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    self.remove_pending_grab(idx);
-                    return;
-                }
-            }
+        // Pre-grab input is discarded: the desktop already received it.
+        let ready = discard_input(self.pending_grabs[idx].source.as_mut())
+            .and_then(|()| self.pending_grabs[idx].source.keys_down())
+            .map(|codes| !codes.into_iter().any(|c| button_from_evdev(c).is_some()));
+        if matches!(ready, Ok(false)) {
+            return;
         }
-        let all_up = match self.pending_grabs[idx].dev.get_key_state() {
-            Ok(state) => state.iter().next().is_none(),
-            Err(_) => {
-                self.remove_pending_grab(idx);
-                return;
-            }
-        };
-        if all_up {
-            let pending = self.pending_grabs.remove(idx);
-            epoll_delete(&self.epoll, &pending.dev);
-            self.finish_grab(pending.dev, pending.path, pending.identity, pending.desc);
+        let pending = self.pending_grabs.remove(idx);
+        epoll_delete_source(&self.epoll, pending.source.as_ref());
+        if ready.is_ok() {
+            self.finish_grab(pending.source, pending.path, pending.identity, pending.desc);
         }
+        self.publish_grabbed();
+        self.publish_warnings();
     }
 
+    /// Call `on_input` and queue the passed originals and outputs under the same lock.
     fn call_on_input(
         &mut self,
+        device: u64,
         input: McInput,
-        source: Option<u64>,
-    ) -> (Disposition, Vec<OutputEvent>) {
-        let deadline_before = {
-            let hooks = lock_hooks(&self.hooks);
-            hooks.next_deadline()
-        };
+        originals: &[InputEvent],
+    ) -> Disposition {
+        let mut hooks = lock_hooks(&self.hooks);
         let now = now_timestamp();
-        let (disposition, outputs) = {
-            let mut hooks = lock_hooks(&self.hooks);
-            hooks.on_input(input, now)
-        };
-        let deadline_after = {
-            let hooks = lock_hooks(&self.hooks);
-            hooks.next_deadline()
-        };
-        if let Some(source) = source
-            && (!outputs.is_empty()
-                || (disposition == Disposition::Consume && deadline_after != deadline_before))
-        {
-            self.router.note_action(source);
+        let (disposition, outputs) = hooks.on_input(input, now);
+        let deadline = hooks.next_deadline();
+        let mut state = lock_state(&self.shared);
+        if disposition == Disposition::Pass {
+            state
+                .queue
+                .extend(originals.iter().map(|event| Queued::Passed {
+                    device,
+                    event: *event,
+                }));
         }
-        (disposition, outputs)
+        if !outputs.is_empty() || (disposition == Disposition::Consume && deadline != self.deadline)
+        {
+            state.queue.push_back(Queued::Action(device));
+        }
+        state
+            .queue
+            .extend(outputs.into_iter().map(|event| Queued::Output {
+                event,
+                source: Some(device),
+            }));
+        drop(state);
+        drop(hooks);
+        self.deadline = deadline;
+        disposition
+    }
+
+    /// Queue an event the engine never sees. Does not take the Hooks lock.
+    fn pass(&self, device: u64, event: InputEvent) {
+        lock_state(&self.shared)
+            .queue
+            .push_back(Queued::Passed { device, event });
+    }
+
+    /// Write everything queued to the virtual devices, in order.
+    fn drain_queue(&mut self) {
+        let queued = std::mem::take(&mut lock_state(&self.shared).queue);
+        if !self.session_active {
+            return;
+        }
+        for item in queued {
+            match item {
+                Queued::Passed { device, event } => {
+                    self.emit_framed(OutputTarget::Mouse(device), event);
+                }
+                Queued::Action(device) => self.router.note_action(device),
+                Queued::Output {
+                    event: OutputEvent::Spawn { argv },
+                    ..
+                } => spawn::spawn_detached(argv),
+                Queued::Output { event, source } => {
+                    for RoutedEvent { target, event } in self.router.route(event, source) {
+                        self.emit_framed(target, event);
+                    }
+                }
+            }
+        }
+        self.flush_frames();
     }
 
     fn release_device_at(&mut self, idx: usize, reason: &str) {
         let id = self.devices[idx].id;
-        let path = self.devices[idx].path.clone();
-        let name = self.devices[idx].desc.name.clone();
-        if let Some(dev) = self.devices[idx].dev.as_ref() {
-            epoll_delete(&self.epoll, dev);
-        }
-
-        let held: Vec<Button> = std::mem::take(&mut self.devices[idx].held)
-            .into_iter()
-            .collect();
-        for button in held {
-            let (disposition, outputs) = self.call_on_input(McInput::ButtonUp(button), Some(id));
-            if disposition == Disposition::Pass
-                && let Some(code) = button_to_evdev(button)
-            {
-                self.emit_framed_event(
-                    OutputTarget::Mouse(id),
-                    InputEvent::new(EventType::KEY.0, code.0, 0),
-                );
-            }
-            self.apply_outputs(outputs, Some(id));
-            self.sync_deadline();
-        }
-        self.flush_frames();
+        epoll_delete_source(&self.epoll, self.devices[idx].source.as_ref());
+        self.release_source_buttons(idx);
+        self.devices[idx].clone.release_all();
 
         let mut removed = self.devices.remove(idx);
         self.router.forget_device(id);
         self.router.set_primary(self.primary_id());
-        log::info!("released {} ({})", name, reason);
-        if let Some(dev) = removed.dev.as_mut() {
-            let _ = dev.ungrab();
+        log::info!(
+            "released {} ({}, {reason})",
+            removed.desc.name,
+            removed.path.display()
+        );
+        let _ = removed.source.ungrab();
+        self.publish_grabbed();
+    }
+
+    /// Tell the engine that every button the device holds was released.
+    fn release_source_buttons(&mut self, idx: usize) {
+        let id = self.devices[idx].id;
+        for code in std::mem::take(&mut self.devices[idx].down) {
+            if let Some(button) = button_from_evdev(code) {
+                let release = InputEvent::new(EventType::KEY.0, code, 0);
+                self.call_on_input(id, McInput::ButtonUp(button), &[release]);
+            }
         }
-        self.remove_shared_device(&path);
-        self.rebuild_warnings();
+        self.drain_queue();
     }
 
     fn set_session_active(&mut self, active: bool) {
@@ -805,176 +924,271 @@ impl Backend {
         }
         if active {
             self.session_active = true;
-            self.reconcile(&HashSet::new(), &HashSet::new());
-        } else {
-            while !self.devices.is_empty() {
-                let last = self.devices.len() - 1;
-                self.release_device_at(last, "session inactive");
-            }
-            while !self.pending_grabs.is_empty() {
-                self.remove_pending_grab(0);
-            }
-            self.flush_frames();
-            self.session_active = false;
-            self.rebuild_warnings();
+            self.reconcile(&InotifyBatch::default());
+            return;
         }
+        self.drain_queue();
+        for idx in 0..self.devices.len() {
+            self.release_source_buttons(idx);
+        }
+        // Release everything on every virtual device before giving up any grab.
+        for device in &mut self.devices {
+            device.clone.release_all();
+        }
+        if let Some(keyboard) = &mut self.keyboard {
+            keyboard.release_all();
+        }
+        while let Some(last) = self.devices.len().checked_sub(1) {
+            self.release_device_at(last, "session inactive");
+        }
+        for pending in std::mem::take(&mut self.pending_grabs) {
+            epoll_delete_source(&self.epoll, pending.source.as_ref());
+        }
+        self.failed.clear();
+        self.session_active = false;
+        self.publish_warnings();
     }
 
     fn event_loop(&mut self) -> Result<(), PlatformError> {
         let mut events: Vec<epoll::Event> = Vec::with_capacity(32);
         loop {
             if self.handle_shared_actions() {
-                break;
+                return Ok(());
             }
             events.clear();
-            let n = retry_on_intr(|| epoll::wait(&self.epoll, spare_capacity(&mut events), None))
+            let n = wait_events(|| epoll::wait(&self.epoll, spare_capacity(&mut events), None))
                 .map_err(|e| PlatformError::Io(io::Error::from(e)))?;
             let tokens: Vec<u64> = events.iter().take(n).map(|e| e.data.u64()).collect();
 
-            let mut stop = false;
             for token in tokens {
                 match token {
                     TOKEN_WAKE => clear_fd(&self.shared.wake_fd),
                     TOKEN_TIMER => clear_fd(&self.timer_fd),
                     TOKEN_INOTIFY => {
                         let batch = self.drain_inotify();
-                        self.reconcile(&batch.fresh, &batch.attrib);
+                        if batch.changed {
+                            self.reconcile(&batch);
+                        }
                     }
                     token if token >= TOKEN_PENDING_BASE => {
                         self.handle_pending_readable(token - TOKEN_PENDING_BASE);
                     }
                     token if token >= TOKEN_DEVICE_BASE => {
-                        let id = token - TOKEN_DEVICE_BASE;
-                        if let Some(idx) = self.device_index(id) {
+                        if let Some(idx) = self.device_index(token - TOKEN_DEVICE_BASE) {
                             self.handle_device_readable(idx);
                         }
                     }
                     _ => {}
                 }
                 if self.handle_shared_actions() {
-                    stop = true;
-                    break;
+                    return Ok(());
                 }
             }
-            if stop {
-                break;
-            }
-            self.sync_deadline();
-            self.flush_frames();
         }
-        Ok(())
     }
 
-    /// Drain commands queued by [`Control`] and D-Bus/logind callbacks. Returns true
-    /// on shutdown.
+    /// Drain commands queued by [`Control`] and D-Bus/logind callbacks, then run due
+    /// timers. Returns true on shutdown.
     fn handle_shared_actions(&mut self) -> bool {
-        let (inject, active, refresh, shutdown, kwin_state, session_update) = {
+        let (active, refresh, reread, shutdown, kwin_state, session, logind_warning) = {
             let mut state = lock_state(&self.shared);
             (
-                std::mem::take(&mut state.pending_inject),
                 std::mem::take(&mut state.pending_active),
                 std::mem::take(&mut state.refresh),
+                std::mem::take(&mut state.reread_deadline),
                 state.shutdown,
                 state.pending_kwin_state.take(),
                 state.pending_session_active.take(),
+                state.pending_logind_warning.take(),
             )
         };
 
+        // Before the session change: releases queued in the same wake-up must land.
+        self.drain_queue();
         if let Some((enabled, warning)) = kwin_state {
             log::debug!("app_detection={enabled} warning={warning:?}");
             lock_state(&self.shared).status.app_detection = enabled;
             self.kwin_warning = warning;
+            self.publish_warnings();
         }
-        if let Some(active) = session_update {
+        if let Some(warning) = logind_warning {
+            self.logind_warning = Some(warning);
+            self.publish_warnings();
+        }
+        if let Some(active) = session {
             self.set_session_active(active);
-        }
-        self.rebuild_warnings();
-
-        if !inject.is_empty() {
-            self.apply_outputs(inject, None);
-            self.flush_frames();
         }
         if shutdown {
             return true;
         }
-
         for raw in active {
             let app = kwin::app_info_from_event(&raw);
-            let now = now_timestamp();
-            let outputs = {
+            {
                 let mut hooks = lock_hooks(&self.hooks);
-                hooks.on_active_app(app, now)
-            };
-            self.apply_outputs(outputs, None);
-            self.flush_frames();
-            self.sync_deadline();
-            self.flush_frames();
+                let outputs = hooks.on_active_app(app, now_timestamp());
+                self.deadline = hooks.next_deadline();
+                self.queue_outputs(outputs);
+            }
+            self.drain_queue();
         }
-
         if refresh {
-            self.reconcile(&HashSet::new(), &HashSet::new());
+            self.reconcile(&InotifyBatch::default());
         }
-
-        self.sync_deadline();
-        self.flush_frames();
+        if reread {
+            self.read_deadline();
+        }
+        self.run_timers();
         false
     }
 
-    fn drain_inotify(&mut self) -> InotifyBatch {
-        let mut batch = InotifyBatch::default();
-        let Some(fd) = self.inotify.as_ref() else {
-            return batch;
+    /// Queue outputs that have no source device. Call with the Hooks lock held.
+    fn queue_outputs(&self, outputs: Vec<OutputEvent>) {
+        lock_state(&self.shared)
+            .queue
+            .extend(outputs.into_iter().map(|event| Queued::Output {
+                event,
+                source: None,
+            }));
+    }
+
+    fn read_deadline(&mut self) {
+        self.deadline = lock_hooks(&self.hooks).next_deadline();
+    }
+
+    /// Tick the engine, retry grabs and raise delayed warnings, then arm the timer.
+    fn run_timers(&mut self) {
+        let now = now_micros();
+        if let Some(deadline) = self.deadline
+            && deadline.as_micros() <= now
+        {
+            {
+                let mut hooks = lock_hooks(&self.hooks);
+                let outputs = hooks.on_tick(Timestamp::from_micros(now));
+                self.deadline = hooks.next_deadline();
+                self.queue_outputs(outputs);
+            }
+            self.last_tick_deadline = Some(deadline);
+            self.drain_queue();
+        }
+
+        let rescan = self.rescan_at.is_some_and(|at| at <= now);
+        if rescan || self.failed.values().any(|f| f.retry_at <= now) {
+            if rescan {
+                self.rescan_at = None;
+            }
+            self.reconcile(&InotifyBatch::default());
+        }
+
+        let mut warn = false;
+        for pending in &mut self.pending_grabs {
+            if !pending.warned && pending.warn_at <= now {
+                pending.warned = true;
+                warn = true;
+            }
+        }
+        if warn {
+            self.publish_warnings();
+        }
+        self.arm_timer(self.next_wakeup(now));
+    }
+
+    /// Microseconds (monotonic) of the next timed task.
+    fn next_wakeup(&self, now: u64) -> Option<u64> {
+        let tick = self.deadline.map(|deadline| {
+            // An engine that keeps the same past deadline is retried every millisecond.
+            if deadline.as_micros() <= now && self.last_tick_deadline == Some(deadline) {
+                now + 1_000
+            } else {
+                deadline.as_micros()
+            }
+        });
+        tick.into_iter()
+            .chain(self.rescan_at)
+            .chain(self.failed.values().map(|f| f.retry_at))
+            .chain(
+                self.pending_grabs
+                    .iter()
+                    .filter(|p| !p.warned)
+                    .map(|p| p.warn_at),
+            )
+            .min()
+    }
+
+    fn arm_timer(&self, at: Option<u64>) {
+        // A zero `it_value` disarms the timer.
+        let wait_us = at.map_or(0, |at| at.saturating_sub(now_micros()).max(1));
+        let spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: (wait_us / 1_000_000) as _,
+                tv_nsec: ((wait_us % 1_000_000) * 1_000) as _,
+            },
         };
-        let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
-        let mut reader = inotify::Reader::new(fd, &mut buf);
-        loop {
-            match reader.next() {
-                Ok(event) => {
-                    if let Some(name) = event.file_name() {
-                        let file_name = OsStr::from_bytes(name.to_bytes());
-                        let path = Path::new(INPUT_DIR).join(file_name);
-                        let flags = event.events();
-                        if flags.contains(inotify::ReadFlags::CREATE)
-                            || flags.contains(inotify::ReadFlags::MOVED_TO)
-                        {
-                            batch.fresh.insert(path.clone());
-                        }
-                        if flags.contains(inotify::ReadFlags::ATTRIB) {
-                            batch.attrib.insert(path);
+        if let Err(e) =
+            retry_on_intr(|| timerfd_settime(&self.timer_fd, TimerfdTimerFlags::empty(), &spec))
+        {
+            log::warn!("timerfd_settime failed: {e}");
+        }
+    }
+
+    fn drain_inotify(&mut self) -> InotifyBatch {
+        let mut changes = Vec::new();
+        if let Some(fd) = self.inotify.as_ref() {
+            let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+            let mut reader = inotify::Reader::new(fd, &mut buf);
+            loop {
+                match reader.next() {
+                    Ok(event) => {
+                        if let Some(name) = event.file_name() {
+                            let file_name = OsStr::from_bytes(name.to_bytes());
+                            changes.push((Path::new(INPUT_DIR).join(file_name), event.events()));
                         }
                     }
+                    Err(Errno::INTR) => continue,
+                    Err(_) => break,
                 }
-                Err(Errno::INTR) => continue,
-                Err(e) if e == Errno::AGAIN || e == Errno::WOULDBLOCK => break,
-                Err(_) => break,
+            }
+        }
+        self.filter_inotify(changes)
+    }
+
+    /// Drop the events of our own virtual devices.
+    fn filter_inotify(&mut self, changes: Vec<(PathBuf, inotify::ReadFlags)>) -> InotifyBatch {
+        use inotify::ReadFlags as Flags;
+        let mut batch = InotifyBatch::default();
+        for (path, flags) in changes {
+            if flags.intersects(Flags::DELETE | Flags::MOVED_FROM) {
+                if self.own_nodes.remove(&path) {
+                    continue;
+                }
+            } else if self.host.is_own_node(&path) {
+                self.own_nodes.insert(path);
+                continue;
+            }
+            batch.changed = true;
+            if flags.intersects(Flags::CREATE | Flags::MOVED_TO) {
+                batch.fresh.insert(path.clone());
+            }
+            if flags.contains(Flags::ATTRIB) {
+                batch.attrib.insert(path);
             }
         }
         batch
     }
 
-    #[allow(clippy::while_let_loop)]
     fn handle_device_readable(&mut self, idx: usize) {
         loop {
-            let result = match self.devices[idx].dev.as_mut() {
-                Some(dev) => match dev.fetch_events() {
-                    Ok(iter) => Ok(iter.collect::<Vec<_>>()),
-                    Err(e) => Err(e),
-                },
-                None => break,
-            };
-            match result {
+            match self.devices[idx].source.read() {
+                Ok(events) if events.is_empty() => break,
                 Ok(events) => {
-                    if events.is_empty() {
-                        break;
-                    }
-                    let frames = self.devices[idx].frames.push(events);
-                    for frame in frames {
-                        self.process_frame(idx, frame);
+                    for event in events {
+                        self.process_event(idx, event);
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(11) => {
-                    break;
-                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     log::warn!("read failed on {}: {e}", self.devices[idx].path.display());
@@ -985,11 +1199,46 @@ impl Backend {
         }
     }
 
+    fn process_event(&mut self, idx: usize, event: InputEvent) {
+        let device = &mut self.devices[idx];
+        if device.dropping {
+            if is_syn_report(&event) {
+                device.dropping = false;
+                self.resync(idx);
+            }
+        } else if event.event_type() == EventType::SYNCHRONIZATION
+            && event.code() == SynchronizationCode::SYN_DROPPED.0
+        {
+            device.dropping = true;
+            device.frames.clear();
+        } else {
+            for frame in device.frames.push([event]) {
+                self.process_frame(idx, frame);
+            }
+        }
+    }
+
+    /// The kernel dropped events: feed the releases that were lost.
+    fn resync(&mut self, idx: usize) {
+        let Ok(actual) = self.devices[idx].source.keys_down() else {
+            return;
+        };
+        let lost: Vec<InputEvent> = self.devices[idx]
+            .down
+            .iter()
+            .filter(|code| !actual.contains(code))
+            .map(|code| InputEvent::new(EventType::KEY.0, *code, 0))
+            .collect();
+        if !lost.is_empty() {
+            self.process_frame(idx, lost);
+        }
+    }
+
     fn process_frame(&mut self, idx: usize, frame: Vec<InputEvent>) {
         if !self.session_active {
             return;
         }
-        let target_id = self.devices[idx].id;
+        let id = self.devices[idx].id;
         let source_hi = self.devices[idx].source_hi;
         let roles = classify_wheel_events(&frame);
         let mut hi_disposition: [Option<Disposition>; 2] = [None, None];
@@ -999,164 +1248,68 @@ impl Backend {
             match role {
                 WheelRole::HiRes(axis) => {
                     let delta = event.value();
-                    let (disposition, outputs) =
-                        self.call_on_input(McInput::Wheel { axis, delta }, Some(target_id));
+                    let disposition =
+                        self.call_on_input(id, McInput::Wheel { axis, delta }, &[event]);
                     hi_disposition[axis_idx(axis)] = Some(disposition);
-                    if disposition == Disposition::Pass {
-                        self.emit_framed_event(OutputTarget::Mouse(target_id), event);
-                    }
-                    self.apply_outputs(outputs, Some(target_id));
-                    self.sync_deadline();
                 }
-                WheelRole::PairedLowRes(axis) => {
-                    if let Some(disposition) = hi_disposition[axis_idx(axis)] {
-                        if disposition == Disposition::Pass {
-                            self.emit_framed_event(OutputTarget::Mouse(target_id), event);
-                        }
-                    } else {
-                        deferred_low.push((event, axis));
-                    }
-                }
+                WheelRole::PairedLowRes(axis) => match hi_disposition[axis_idx(axis)] {
+                    Some(Disposition::Pass) => self.pass(id, event),
+                    Some(Disposition::Consume) => {}
+                    None => deferred_low.push((event, axis)),
+                },
                 WheelRole::ClassicLowRes(axis) => {
                     let delta = classic_wheel_delta(event.value());
-                    let (disposition, outputs) =
-                        self.call_on_input(McInput::Wheel { axis, delta }, Some(target_id));
-                    if disposition == Disposition::Pass {
-                        if !source_hi[axis_idx(axis)] {
-                            let hi =
-                                InputEvent::new(EventType::RELATIVE.0, hi_res_rel(axis).0, delta);
-                            self.emit_framed_event(OutputTarget::Mouse(target_id), hi);
-                        }
-                        self.emit_framed_event(OutputTarget::Mouse(target_id), event);
-                    }
-                    self.apply_outputs(outputs, Some(target_id));
-                    self.sync_deadline();
+                    let hi = InputEvent::new(EventType::RELATIVE.0, hi_res_rel(axis).0, delta);
+                    let both = [hi, event];
+                    let originals = if source_hi[axis_idx(axis)] {
+                        &both[1..]
+                    } else {
+                        &both[..]
+                    };
+                    self.call_on_input(id, McInput::Wheel { axis, delta }, originals);
                 }
                 WheelRole::Other => match event.event_type() {
-                    EventType::SYNCHRONIZATION => {
-                        if is_syn_report(&event) {
-                            continue;
-                        }
-                        self.emit_framed_event(OutputTarget::Mouse(target_id), event);
-                    }
+                    EventType::SYNCHRONIZATION if is_syn_report(&event) => {}
                     EventType::KEY => {
-                        let Some(button) = button_from_evdev(event.code()) else {
-                            self.emit_framed_event(OutputTarget::Mouse(target_id), event);
-                            continue;
-                        };
-                        let value = event.value();
-                        if value != 0 && value != 1 {
-                            self.emit_framed_event(OutputTarget::Mouse(target_id), event);
-                            continue;
+                        let pressed = event.value() == 1;
+                        if pressed {
+                            self.devices[idx].down.insert(event.code());
+                        } else if event.value() == 0 {
+                            self.devices[idx].down.remove(&event.code());
                         }
-                        let input = if value == 1 {
-                            self.devices[idx].held.insert(button);
-                            McInput::ButtonDown(button)
-                        } else {
-                            self.devices[idx].held.remove(&button);
-                            McInput::ButtonUp(button)
-                        };
-                        let (disposition, outputs) = self.call_on_input(input, Some(target_id));
-                        if disposition == Disposition::Pass {
-                            self.emit_framed_event(OutputTarget::Mouse(target_id), event);
+                        match button_from_evdev(event.code()) {
+                            Some(button) if pressed || event.value() == 0 => {
+                                let input = if pressed {
+                                    McInput::ButtonDown(button)
+                                } else {
+                                    McInput::ButtonUp(button)
+                                };
+                                self.call_on_input(id, input, &[event]);
+                            }
+                            _ => self.pass(id, event),
                         }
-                        self.apply_outputs(outputs, Some(target_id));
-                        self.sync_deadline();
                     }
-                    _ => self.emit_framed_event(OutputTarget::Mouse(target_id), event),
+                    _ => self.pass(id, event),
                 },
             }
         }
 
         for (event, axis) in deferred_low {
             if hi_disposition[axis_idx(axis)] == Some(Disposition::Pass) {
-                self.emit_framed_event(OutputTarget::Mouse(target_id), event);
+                self.pass(id, event);
             }
         }
-        self.flush_frames();
+        self.drain_queue();
     }
 
-    fn sync_deadline(&mut self) {
-        let mut previous: Option<Timestamp> = None;
-        loop {
-            let deadline = {
-                let hooks = lock_hooks(&self.hooks);
-                hooks.next_deadline()
-            };
-            let now = now_timestamp();
-            match deadline {
-                Some(deadline) if deadline <= now => {
-                    if previous == Some(deadline) {
-                        self.arm_timer(Some(now.plus_micros(1_000)));
-                        return;
-                    }
-                    let outputs = {
-                        let mut hooks = lock_hooks(&self.hooks);
-                        hooks.on_tick(now)
-                    };
-                    self.apply_outputs(outputs, None);
-                    previous = Some(deadline);
-                }
-                Some(deadline) => {
-                    self.arm_timer(Some(deadline));
-                    return;
-                }
-                None => {
-                    self.arm_timer(None);
-                    return;
-                }
-            }
-        }
-    }
-
-    fn arm_timer(&self, deadline: Option<Timestamp>) {
-        let spec = match deadline {
-            Some(deadline) => {
-                let now = now_micros();
-                let wait_us = deadline.as_micros().saturating_sub(now).max(1);
-                Itimerspec {
-                    it_interval: Timespec {
-                        tv_sec: 0,
-                        tv_nsec: 0,
-                    },
-                    it_value: Timespec {
-                        tv_sec: (wait_us / 1_000_000) as _,
-                        tv_nsec: ((wait_us % 1_000_000) * 1_000) as _,
-                    },
-                }
-            }
-            None => Itimerspec {
-                it_interval: Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                },
-                it_value: Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                },
-            },
-        };
-        if let Err(e) =
-            retry_on_intr(|| timerfd_settime(&self.timer_fd, TimerfdTimerFlags::empty(), &spec))
-        {
-            log::warn!("timerfd_settime failed: {e}");
-        }
-    }
-
-    fn emit_framed_event(&mut self, target: OutputTarget, event: InputEvent) {
-        let flushed = self.framer.push(target, event);
-        for (frame_target, events) in flushed {
+    fn emit_framed(&mut self, target: OutputTarget, event: InputEvent) {
+        for (frame_target, events) in self.framer.push(target, event) {
             self.write_frame(frame_target, &events);
         }
     }
 
-    fn emit_routed(&mut self, routed: RoutedEvent) {
-        self.emit_framed_event(routed.target, routed.event);
-    }
-
     fn flush_frames(&mut self) {
-        let flushed = self.framer.flush();
-        for (target, events) in flushed {
+        for (target, events) in self.framer.flush() {
             self.write_frame(target, &events);
         }
     }
@@ -1164,9 +1317,7 @@ impl Backend {
     fn write_frame(&mut self, target: OutputTarget, events: &[InputEvent]) {
         match target {
             OutputTarget::Keyboard => {
-                if self.keyboard.is_none() {
-                    self.ensure_keyboard();
-                }
+                self.ensure_keyboard();
                 if let Some(keyboard) = self.keyboard.as_mut()
                     && let Err(e) = keyboard.emit(events)
                 {
@@ -1176,7 +1327,7 @@ impl Backend {
             OutputTarget::Mouse(id) => {
                 let idx = self
                     .device_index(id)
-                    .or_else(|| self.primary_id().and_then(|id| self.device_index(id)));
+                    .or_else(|| (!self.devices.is_empty()).then_some(0));
                 if let Some(idx) = idx
                     && let Err(e) = self.devices[idx].clone.emit(events)
                 {
@@ -1189,31 +1340,17 @@ impl Backend {
         }
     }
 
-    fn apply_outputs(&mut self, outputs: Vec<OutputEvent>, explicit: Option<u64>) {
-        if !self.session_active {
-            return;
-        }
-        for output in outputs {
-            if let OutputEvent::Spawn { argv } = output {
-                spawn_detached(&argv);
-                continue;
-            }
-            let routed = self.router.route(output, explicit);
-            for event in routed {
-                self.emit_routed(event);
-            }
-        }
-    }
-
     fn cleanup(&mut self) {
-        while !self.devices.is_empty() {
-            let last = self.devices.len() - 1;
+        self.drain_queue();
+        while let Some(last) = self.devices.len().checked_sub(1) {
             self.release_device_at(last, "shutdown");
         }
-        while !self.pending_grabs.is_empty() {
-            self.remove_pending_grab(0);
+        for pending in std::mem::take(&mut self.pending_grabs) {
+            epoll_delete_source(&self.epoll, pending.source.as_ref());
         }
-        self.flush_frames();
+        if let Some(keyboard) = &mut self.keyboard {
+            keyboard.release_all();
+        }
         if let Some(detection) = self.kwin.take() {
             detection.shutdown();
         }
@@ -1235,743 +1372,4 @@ fn axis_idx(axis: WheelAxis) -> usize {
 fn clear_fd(fd: &impl AsFd) {
     let mut buf = [0u8; 8];
     while let Err(Errno::INTR) = rustix::io::read(fd, &mut buf[..]) {}
-}
-
-fn keys_down(device: &Device) -> bool {
-    device
-        .get_key_state()
-        .map(|state| state.iter().next().is_some())
-        .unwrap_or(false)
-}
-
-fn find_in_path(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(program);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn build_spawn_command(argv: &[String]) -> Option<Command> {
-    let (program, args) = argv.split_first()?;
-    if std::env::var_os("INVOCATION_ID").is_some()
-        && let Some(systemd_run) = find_in_path("systemd-run")
-    {
-        let mut command = Command::new(systemd_run);
-        command
-            .args(["--user", "--scope", "--collect", "--quiet", "--"])
-            .arg(program)
-            .args(args);
-        return Some(command);
-    }
-    let mut command = Command::new(program);
-    command.args(args);
-    Some(command)
-}
-
-fn spawn_detached(argv: &[String]) {
-    let Some(mut command) = build_spawn_command(argv) else {
-        return;
-    };
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-    match command.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(e) => log::warn!("cannot spawn {argv:?}: {e}"),
-    }
-}
-
-fn create_clone(device: &Device, name: &str) -> io::Result<VirtualDevice> {
-    let mut keys = AttributeSet::<KeyCode>::new();
-    if let Some(source) = device.supported_keys() {
-        for key in source.iter() {
-            keys.insert(key);
-        }
-    }
-    for key in translate::POINTER_BUTTONS {
-        keys.insert(key);
-    }
-
-    let mut axes = AttributeSet::<RelativeAxisCode>::new();
-    if let Some(source) = device.supported_relative_axes() {
-        for axis in source.iter() {
-            axes.insert(axis);
-        }
-    }
-    for axis in translate::WHEEL_AXES {
-        axes.insert(axis);
-    }
-
-    let mut properties = AttributeSet::<PropType>::new();
-    for property in device.properties().iter() {
-        properties.insert(property);
-    }
-
-    let clone_name = format!("{VIRTUAL_PREFIX} {name}");
-    let mut builder = VirtualDevice::builder()?
-        .name(&clone_name)
-        .input_id(device.input_id())
-        .with_keys(&keys)?
-        .with_relative_axes(&axes)?;
-
-    if properties.iter().next().is_some() {
-        builder = builder.with_properties(&properties)?;
-    }
-
-    if let Some(misc) = device.misc_properties() {
-        let mut misc_set = AttributeSet::<MiscCode>::new();
-        for code in misc.iter() {
-            misc_set.insert(code);
-        }
-        if misc_set.iter().next().is_some() {
-            builder = builder.with_msc(&misc_set)?;
-        }
-    }
-
-    builder.build()
-}
-
-fn node_meta(path: &Path) -> Option<NodeMeta> {
-    let metadata = std::fs::metadata(path).ok()?;
-    let rdev = metadata.rdev();
-    let major = rustix::fs::major(rdev);
-    let minor = rustix::fs::minor(rdev);
-    let udev =
-        std::fs::read_to_string(format!("/run/udev/data/c{major}:{minor}")).unwrap_or_default();
-    let udev_mouse = udev.lines().any(|line| line == "E:ID_INPUT_MOUSE=1");
-    let udev_keyboard = udev.lines().any(|line| line == "E:ID_INPUT_KEYBOARD=1");
-    Some(NodeMeta {
-        identity: DeviceIdentity {
-            rdev,
-            ino: metadata.ino(),
-        },
-        udev_mouse,
-        udev_keyboard,
-    })
-}
-
-fn read_sysfs_trimmed(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-}
-
-fn read_sysfs_hex_u16(path: &Path) -> Option<u16> {
-    let text = read_sysfs_trimmed(path)?;
-    let text = text.trim_start_matches("0x");
-    u16::from_str_radix(text, 16).ok()
-}
-
-fn bitmap_has(text: &str, bit: u16) -> bool {
-    let words: Vec<u64> = text
-        .split_whitespace()
-        .filter_map(|word| u64::from_str_radix(word, 16).ok())
-        .collect();
-    if words.is_empty() {
-        return false;
-    }
-    let word_bits = usize::BITS as usize;
-    let word_idx = usize::from(bit) / word_bits;
-    if word_idx >= words.len() {
-        return false;
-    }
-    let word = words[words.len() - 1 - word_idx];
-    let bit_in_word = usize::from(bit) % word_bits;
-    (word >> bit_in_word) & 1 != 0
-}
-
-fn bitmap_any_set(text: &str) -> bool {
-    text.split_whitespace()
-        .filter_map(|word| u64::from_str_radix(word, 16).ok())
-        .any(|word| word != 0)
-}
-
-fn sysfs_metadata(
-    event_path: &Path,
-    udev_mouse: bool,
-    udev_keyboard: bool,
-) -> Option<(DeviceDescriptor, DeviceTraits)> {
-    let file_name = event_path.file_name()?.to_str()?;
-    let dir = Path::new("/sys/class/input").join(file_name).join("device");
-    let name = read_sysfs_trimmed(&dir.join("name"))?;
-    let keys = std::fs::read_to_string(dir.join("capabilities/key")).unwrap_or_default();
-    let rels = std::fs::read_to_string(dir.join("capabilities/rel")).unwrap_or_default();
-    let abs = std::fs::read_to_string(dir.join("capabilities/abs")).unwrap_or_default();
-    let props = std::fs::read_to_string(dir.join("properties")).unwrap_or_default();
-    let vendor_id = read_sysfs_hex_u16(&dir.join("id/vendor")).unwrap_or(0);
-    let product_id = read_sysfs_hex_u16(&dir.join("id/product")).unwrap_or(0);
-
-    let has_button = (KeyCode::BTN_LEFT.0..=KeyCode::BTN_TASK.0).any(|bit| bitmap_has(&keys, bit));
-    let has_wheel = translate::WHEEL_AXES
-        .iter()
-        .any(|axis| bitmap_has(&rels, axis.0));
-    let keyboard =
-        udev_keyboard || (KeyCode::KEY_A.0..=KeyCode::KEY_Z.0).any(|bit| bitmap_has(&keys, bit));
-    let traits = DeviceTraits {
-        udev_mouse,
-        keyboard,
-        has_abs: bitmap_any_set(&abs),
-        direct: bitmap_has(&props, PropType::DIRECT.0),
-        buttonpad: bitmap_has(&props, PropType::BUTTONPAD.0),
-        semi_mt: bitmap_has(&props, PropType::SEMI_MT.0),
-        top_button_pad: bitmap_has(&props, PropType::TOPBUTTONPAD.0),
-    };
-    Some((
-        DeviceDescriptor {
-            name,
-            path: event_path.to_string_lossy().into_owned(),
-            vendor_id,
-            product_id,
-            is_pointer: has_button || has_wheel,
-        },
-        traits,
-    ))
-}
-
-fn descriptor_from_device(device: &Device, path: &Path) -> DeviceDescriptor {
-    let name = device.name().unwrap_or("").to_string();
-    let id = device.input_id();
-    let has_button = device.supported_keys().is_some_and(|keys| {
-        keys.iter()
-            .any(|key| (KeyCode::BTN_LEFT.0..=KeyCode::BTN_TASK.0).contains(&key.0))
-    });
-    let has_wheel = device.supported_relative_axes().is_some_and(|axes| {
-        axes.iter()
-            .any(|axis| translate::WHEEL_AXES.contains(&axis))
-    });
-    DeviceDescriptor {
-        name,
-        path: path.to_string_lossy().into_owned(),
-        vendor_id: id.vendor(),
-        product_id: id.product(),
-        is_pointer: has_button || has_wheel,
-    }
-}
-
-fn traits_from_device(device: &Device, udev_mouse: bool, udev_keyboard: bool) -> DeviceTraits {
-    let keyboard = udev_keyboard
-        || device
-            .supported_keys()
-            .is_some_and(|keys| keys_look_like_keyboard(keys.iter().map(|key| key.0)));
-    let properties = device.properties();
-    DeviceTraits {
-        udev_mouse,
-        keyboard,
-        has_abs: device.supported_events().contains(EventType::ABSOLUTE),
-        direct: properties.contains(PropType::DIRECT),
-        buttonpad: properties.contains(PropType::BUTTONPAD),
-        semi_mt: properties.contains(PropType::SEMI_MT),
-        top_button_pad: properties.contains(PropType::TOPBUTTONPAD),
-    }
-}
-
-fn input_event_paths() -> io::Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for entry in std::fs::read_dir(INPUT_DIR)? {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str.starts_with("event") {
-            paths.push(entry.path());
-        }
-    }
-    paths.sort_by_key(|path| event_number(path));
-    Ok(paths)
-}
-
-fn event_number(path: &Path) -> u32 {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("event"))
-        .and_then(|n| n.parse::<u32>().ok())
-        .unwrap_or(u32::MAX)
-}
-
-fn enumerate_candidates() -> Vec<Candidate> {
-    let mut candidates = Vec::new();
-    let mut seen_paths = BTreeSet::new();
-
-    for (path, device) in evdev::enumerate() {
-        let Some(meta) = node_meta(&path) else {
-            continue;
-        };
-        let descriptor = descriptor_from_device(&device, &path);
-        let traits = traits_from_device(&device, meta.udev_mouse, meta.udev_keyboard);
-        seen_paths.insert(path.clone());
-        candidates.push(Candidate {
-            path,
-            identity: meta.identity,
-            desc: descriptor,
-            device: Some(device),
-            traits,
-        });
-    }
-
-    if let Ok(paths) = input_event_paths() {
-        for path in paths {
-            if seen_paths.contains(&path) {
-                continue;
-            }
-            let Some(meta) = node_meta(&path) else {
-                continue;
-            };
-            if let Some((desc, traits)) = sysfs_metadata(&path, meta.udev_mouse, meta.udev_keyboard)
-            {
-                candidates.push(Candidate {
-                    path,
-                    identity: meta.identity,
-                    desc,
-                    device: None,
-                    traits,
-                });
-            } else if let Ok(device) = Device::open(&path) {
-                let desc = descriptor_from_device(&device, &path);
-                let traits = traits_from_device(&device, meta.udev_mouse, meta.udev_keyboard);
-                candidates.push(Candidate {
-                    path,
-                    identity: meta.identity,
-                    desc,
-                    device: Some(device),
-                    traits,
-                });
-            }
-        }
-    }
-
-    candidates.sort_by_key(|candidate| event_number(&candidate.path));
-    candidates
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mousecraft_core::{AppInfo, Key};
-
-    struct TestState {
-        wants: bool,
-        deadline: Option<Timestamp>,
-        on_input: Box<dyn FnMut(McInput) -> (Disposition, Vec<OutputEvent>) + Send>,
-        on_tick: Box<dyn FnMut(Timestamp) -> Vec<OutputEvent> + Send>,
-        seen: Vec<McInput>,
-    }
-
-    impl TestState {
-        fn new() -> Self {
-            Self {
-                wants: true,
-                deadline: None,
-                on_input: Box::new(|_| (Disposition::Pass, Vec::new())),
-                on_tick: Box::new(|_| Vec::new()),
-                seen: Vec::new(),
-            }
-        }
-    }
-
-    struct TestHooks {
-        state: Arc<Mutex<TestState>>,
-    }
-
-    impl Hooks for TestHooks {
-        fn on_input(&mut self, event: McInput, _now: Timestamp) -> (Disposition, Vec<OutputEvent>) {
-            let mut state = self.state.lock().unwrap();
-            state.seen.push(event);
-            (state.on_input)(event)
-        }
-
-        fn on_tick(&mut self, now: Timestamp) -> Vec<OutputEvent> {
-            let mut state = self.state.lock().unwrap();
-            (state.on_tick)(now)
-        }
-
-        fn next_deadline(&self) -> Option<Timestamp> {
-            self.state.lock().unwrap().deadline
-        }
-
-        fn on_active_app(&mut self, _app: AppInfo, _now: Timestamp) -> Vec<OutputEvent> {
-            Vec::new()
-        }
-
-        fn wants_device(&self, _device: &DeviceDescriptor) -> bool {
-            self.state.lock().unwrap().wants
-        }
-    }
-
-    type RecordedFrames = Arc<Mutex<Vec<Vec<InputEvent>>>>;
-    type TestHookState = Arc<Mutex<TestState>>;
-
-    struct RecordingSink {
-        frames: RecordedFrames,
-    }
-
-    impl OutputSink for RecordingSink {
-        fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
-            self.frames.lock().unwrap().push(events.to_vec());
-            Ok(())
-        }
-    }
-
-    fn test_backend() -> (Backend, TestHookState, RecordedFrames) {
-        let state = Arc::new(Mutex::new(TestState::new()));
-        let hooks: Arc<Mutex<dyn Hooks>> = Arc::new(Mutex::new(TestHooks {
-            state: state.clone(),
-        }));
-        let wake_fd = eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC).unwrap();
-        let shared = Arc::new(Shared {
-            wake_fd,
-            state: Mutex::new(SharedState::default()),
-        });
-        let epoll = epoll::create(epoll::CreateFlags::CLOEXEC).unwrap();
-        let timer_fd = timerfd_create(
-            TimerfdClockId::Monotonic,
-            TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
-        )
-        .unwrap();
-        let keyboard_frames = Arc::new(Mutex::new(Vec::new()));
-        let backend = Backend {
-            hooks,
-            shared,
-            epoll,
-            timer_fd,
-            inotify: None,
-            devices: Vec::new(),
-            pending_grabs: Vec::new(),
-            next_device_id: 1,
-            next_pending_id: 1,
-            keyboard: Some(Box::new(RecordingSink {
-                frames: keyboard_frames.clone(),
-            })),
-            framer: OutputFramer::new(),
-            router: OutputRouter::new(),
-            static_warnings: Vec::new(),
-            uinput_warning: None,
-            device_warnings: Vec::new(),
-            kwin_warning: None,
-            session_active: true,
-            kwin: None,
-            logind: None,
-        };
-        (backend, state, keyboard_frames)
-    }
-
-    fn add_test_device(backend: &mut Backend, id: u64, source_hi: [bool; 2]) -> RecordedFrames {
-        let frames = Arc::new(Mutex::new(Vec::new()));
-        let path = format!("/dev/input/event{id}");
-        backend.devices.push(GrabbedDevice {
-            id,
-            path: PathBuf::from(&path),
-            identity: DeviceIdentity { rdev: id, ino: id },
-            desc: DeviceDescriptor {
-                name: format!("test mouse {id}"),
-                path,
-                vendor_id: 0,
-                product_id: 0,
-                is_pointer: true,
-            },
-            dev: None,
-            clone: Box::new(RecordingSink {
-                frames: frames.clone(),
-            }),
-            frames: FrameSplitter::new(),
-            held: BTreeSet::new(),
-            source_hi,
-        });
-        backend.router.set_primary(backend.primary_id());
-        frames
-    }
-
-    fn key(code: KeyCode, value: i32) -> InputEvent {
-        InputEvent::new(EventType::KEY.0, code.0, value)
-    }
-
-    fn rel(code: RelativeAxisCode, value: i32) -> InputEvent {
-        InputEvent::new(EventType::RELATIVE.0, code.0, value)
-    }
-
-    fn syn() -> InputEvent {
-        InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0)
-    }
-
-    #[test]
-    fn process_frame_hi_res_pairing_respects_disposition() {
-        let (mut backend, state, _keyboard) = test_backend();
-        let mouse = add_test_device(&mut backend, 1, [true, true]);
-        let hi = rel(RelativeAxisCode::REL_WHEEL_HI_RES, 120);
-        let lo = rel(RelativeAxisCode::REL_WHEEL, 1);
-
-        state.lock().unwrap().on_input = Box::new(|event| match event {
-            McInput::Wheel { .. } => (Disposition::Consume, Vec::new()),
-            _ => (Disposition::Pass, Vec::new()),
-        });
-        backend.process_frame(0, vec![hi, lo, syn()]);
-        assert!(mouse.lock().unwrap().is_empty());
-        assert_eq!(
-            state.lock().unwrap().seen,
-            vec![McInput::Wheel {
-                axis: WheelAxis::Vertical,
-                delta: 120
-            }]
-        );
-
-        state.lock().unwrap().seen.clear();
-        state.lock().unwrap().on_input = Box::new(|_| (Disposition::Pass, Vec::new()));
-        backend.process_frame(0, vec![hi, lo, syn()]);
-        let frames = mouse.lock().unwrap().clone();
-        assert_eq!(frames, vec![vec![hi, lo]]);
-        assert_eq!(
-            state.lock().unwrap().seen,
-            vec![McInput::Wheel {
-                axis: WheelAxis::Vertical,
-                delta: 120
-            }]
-        );
-    }
-
-    #[test]
-    fn classic_wheel_passthrough_synthesizes_hires() {
-        let (mut backend, state, _keyboard) = test_backend();
-        let mouse = add_test_device(&mut backend, 1, [false, false]);
-        let low = rel(RelativeAxisCode::REL_WHEEL, 1);
-        let expected_hi = rel(RelativeAxisCode::REL_WHEEL_HI_RES, 120);
-
-        backend.process_frame(0, vec![low, syn()]);
-        assert_eq!(mouse.lock().unwrap().clone(), vec![vec![expected_hi, low]]);
-
-        mouse.lock().unwrap().clear();
-        state.lock().unwrap().seen.clear();
-        state.lock().unwrap().on_input = Box::new(|_| (Disposition::Consume, Vec::new()));
-        backend.process_frame(0, vec![low, syn()]);
-        assert!(mouse.lock().unwrap().is_empty());
-        assert_eq!(
-            state.lock().unwrap().seen,
-            vec![McInput::Wheel {
-                axis: WheelAxis::Vertical,
-                delta: 120
-            }]
-        );
-    }
-
-    #[test]
-    fn double_click_produces_four_frames_on_the_clone() {
-        let (mut backend, state, _keyboard) = test_backend();
-        let mouse = add_test_device(&mut backend, 1, [true, true]);
-        state.lock().unwrap().on_input = Box::new(|event| match event {
-            McInput::ButtonDown(Button::Back) => (
-                Disposition::Consume,
-                vec![
-                    OutputEvent::Button {
-                        button: Button::Left,
-                        pressed: true,
-                    },
-                    OutputEvent::Button {
-                        button: Button::Left,
-                        pressed: false,
-                    },
-                    OutputEvent::Button {
-                        button: Button::Left,
-                        pressed: true,
-                    },
-                    OutputEvent::Button {
-                        button: Button::Left,
-                        pressed: false,
-                    },
-                ],
-            ),
-            _ => (Disposition::Consume, Vec::new()),
-        });
-        backend.process_frame(0, vec![key(KeyCode::BTN_SIDE, 1), syn()]);
-        let frames = mouse.lock().unwrap().clone();
-        assert_eq!(frames.len(), 4);
-        for (index, frame) in frames.iter().enumerate() {
-            assert_eq!(frame.len(), 1);
-            assert_eq!(frame[0].code(), KeyCode::BTN_LEFT.0);
-            assert_eq!(frame[0].value(), if index % 2 == 0 { 1 } else { 0 });
-        }
-    }
-
-    #[test]
-    fn keyboard_mouse_order_and_frames_are_preserved() {
-        let (mut backend, state, keyboard) = test_backend();
-        let mouse = add_test_device(&mut backend, 1, [true, true]);
-        state.lock().unwrap().on_input = Box::new(|event| match event {
-            McInput::ButtonDown(Button::Back) => (
-                Disposition::Consume,
-                vec![
-                    OutputEvent::Key {
-                        key: Key::Ctrl,
-                        pressed: true,
-                    },
-                    OutputEvent::Button {
-                        button: Button::Left,
-                        pressed: true,
-                    },
-                    OutputEvent::Button {
-                        button: Button::Left,
-                        pressed: false,
-                    },
-                    OutputEvent::Key {
-                        key: Key::Ctrl,
-                        pressed: false,
-                    },
-                ],
-            ),
-            _ => (Disposition::Consume, Vec::new()),
-        });
-        backend.process_frame(0, vec![key(KeyCode::BTN_SIDE, 1), syn()]);
-        let keyboard_frames = keyboard.lock().unwrap().clone();
-        let mouse_frames = mouse.lock().unwrap().clone();
-        assert_eq!(
-            keyboard_frames,
-            vec![
-                vec![key(KeyCode::KEY_LEFTCTRL, 1)],
-                vec![key(KeyCode::KEY_LEFTCTRL, 0)]
-            ]
-        );
-        assert_eq!(
-            mouse_frames,
-            vec![
-                vec![key(KeyCode::BTN_LEFT, 1)],
-                vec![key(KeyCode::BTN_LEFT, 0)]
-            ]
-        );
-    }
-
-    #[test]
-    fn output_origin_follows_two_fake_devices_for_inject_and_tick() {
-        let (mut backend, state, _keyboard) = test_backend();
-        let first = add_test_device(&mut backend, 1, [true, true]);
-        let second = add_test_device(&mut backend, 2, [true, true]);
-
-        state.lock().unwrap().on_input = Box::new(|event| match event {
-            McInput::ButtonDown(Button::Back) => (
-                Disposition::Consume,
-                vec![OutputEvent::Button {
-                    button: Button::Middle,
-                    pressed: true,
-                }],
-            ),
-            _ => (Disposition::Pass, Vec::new()),
-        });
-        backend.process_frame(1, vec![key(KeyCode::BTN_SIDE, 1), syn()]);
-        assert_eq!(
-            second.lock().unwrap().clone(),
-            vec![vec![key(KeyCode::BTN_MIDDLE, 1)]]
-        );
-        assert!(first.lock().unwrap().is_empty());
-
-        backend
-            .shared
-            .state
-            .lock()
-            .unwrap()
-            .pending_inject
-            .push(OutputEvent::Button {
-                button: Button::Middle,
-                pressed: false,
-            });
-        backend.handle_shared_actions();
-        assert_eq!(
-            second.lock().unwrap().clone(),
-            vec![
-                vec![key(KeyCode::BTN_MIDDLE, 1)],
-                vec![key(KeyCode::BTN_MIDDLE, 0)]
-            ]
-        );
-        assert!(first.lock().unwrap().is_empty());
-
-        {
-            let mut state = state.lock().unwrap();
-            state.deadline = Some(Timestamp::from_micros(0));
-            state.on_tick = Box::new(|_| {
-                vec![OutputEvent::Wheel {
-                    axis: WheelAxis::Vertical,
-                    delta: 60,
-                }]
-            });
-        }
-        backend.sync_deadline();
-        backend.flush_frames();
-        assert_eq!(second.lock().unwrap().len(), 3);
-        assert_eq!(
-            second.lock().unwrap()[2],
-            vec![rel(RelativeAxisCode::REL_WHEEL_HI_RES, 60)]
-        );
-        assert!(first.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn removal_mid_press_releases_held_outputs() {
-        let (mut backend, state, keyboard) = test_backend();
-        let _mouse = add_test_device(&mut backend, 1, [true, true]);
-        state.lock().unwrap().on_input = Box::new(|event| match event {
-            McInput::ButtonDown(Button::Back) => (
-                Disposition::Consume,
-                vec![OutputEvent::Key {
-                    key: Key::A,
-                    pressed: true,
-                }],
-            ),
-            McInput::ButtonUp(Button::Back) => (
-                Disposition::Consume,
-                vec![OutputEvent::Key {
-                    key: Key::A,
-                    pressed: false,
-                }],
-            ),
-            _ => (Disposition::Pass, Vec::new()),
-        });
-        backend.process_frame(0, vec![key(KeyCode::BTN_SIDE, 1), syn()]);
-        backend.release_device_at(0, "test removal");
-        assert!(backend.devices.is_empty());
-        assert_eq!(
-            keyboard.lock().unwrap().clone(),
-            vec![vec![key(KeyCode::KEY_A, 1)], vec![key(KeyCode::KEY_A, 0)]]
-        );
-        let seen = state.lock().unwrap().seen.clone();
-        assert!(seen.contains(&McInput::ButtonDown(Button::Back)));
-        assert!(seen.contains(&McInput::ButtonUp(Button::Back)));
-    }
-
-    #[test]
-    fn warnings_are_rebuilt_from_current_sources() {
-        let (mut backend, _state, _keyboard) = test_backend();
-        backend.static_warnings.push("static".into());
-        backend.uinput_warning = Some("uinput".into());
-        backend.kwin_warning = Some("kwin".into());
-        backend.device_warnings.push("device".into());
-        backend.rebuild_warnings();
-        assert_eq!(
-            backend.shared.state.lock().unwrap().status.warnings,
-            vec![
-                "static".to_string(),
-                "uinput".to_string(),
-                "kwin".to_string(),
-                "device".to_string()
-            ]
-        );
-
-        backend.uinput_warning = None;
-        backend.kwin_warning = None;
-        backend.device_warnings.clear();
-        backend.rebuild_warnings();
-        assert_eq!(
-            backend.shared.state.lock().unwrap().status.warnings,
-            vec!["static".to_string()]
-        );
-    }
 }

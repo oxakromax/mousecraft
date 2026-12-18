@@ -2,6 +2,8 @@
 //! permission to read `/dev/input/event*` nodes created by uinput (the udev rule in
 //! `packaging/linux/70-mousecraft.rules` grants that through `uaccess`).
 
+#![cfg(target_os = "linux")]
+
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -10,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, RelativeAxisCode};
+use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, PropType, RelativeAxisCode};
 use mousecraft_core::{
     AppInfo, Button, Disposition, InputEvent as McInputEvent, OutputEvent, Timestamp, WheelAxis,
 };
@@ -114,6 +116,8 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
     // any thread is spawned.
     unsafe {
         std::env::set_var("MOUSECRAFT_DISABLE_APP_DETECTION", "1");
+        // The fake mouse lives under /sys/devices/virtual, which is skipped otherwise.
+        std::env::set_var("MOUSECRAFT_ALLOW_VIRTUAL", "1");
     }
 
     let mut keys = AttributeSet::<KeyCode>::new();
@@ -142,6 +146,8 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
         .expect("set keys")
         .with_relative_axes(&axes)
         .expect("set axes")
+        .with_properties(&AttributeSet::from_iter([PropType::POINTING_STICK]))
+        .expect("set properties")
         .build()
         .expect("create fake mouse");
 
@@ -203,6 +209,10 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
         ),
         Err(e) => panic!("cannot open clone {}: {e}", clone_path.display()),
     };
+    assert!(
+        clone_dev.properties().contains(PropType::POINTING_STICK),
+        "clone lost the source's input properties"
+    );
     clone_dev
         .set_nonblocking(true)
         .expect("set clone nonblocking");

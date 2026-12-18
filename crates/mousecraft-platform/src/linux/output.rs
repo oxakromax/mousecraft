@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use evdev::{EventType, InputEvent};
-use mousecraft_core::{Button, Key, OutputEvent};
+use mousecraft_core::{Button, OutputEvent};
 
 use crate::linux::translate::{
     WheelOutputAcc, button_to_evdev, hi_res_rel, key_to_evdev, low_res_rel, wheel_axis_from_rel,
@@ -21,14 +21,13 @@ pub struct RoutedEvent {
     pub event: InputEvent,
 }
 
-/// Decides which clone an [`OutputEvent`] belongs to, remembering the device on
-/// which each output button/key was pressed.
+/// Decides which clone an [`OutputEvent`] belongs to, remembering the devices holding
+/// each output button. Keys all go to the one virtual keyboard.
 #[derive(Debug, Default)]
 pub struct OutputRouter {
     primary: Option<u64>,
     last_action_device: Option<u64>,
-    pressed_buttons: HashMap<Button, u64>,
-    pressed_keys: HashMap<Key, u64>,
+    pressed_buttons: HashMap<Button, Vec<u64>>,
     wheel_out: HashMap<u64, WheelOutputAcc>,
 }
 
@@ -46,8 +45,10 @@ impl OutputRouter {
     }
 
     pub fn forget_device(&mut self, device: u64) {
-        self.pressed_buttons.retain(|_, value| *value != device);
-        self.pressed_keys.retain(|_, value| *value != device);
+        self.pressed_buttons.retain(|_, holders| {
+            holders.retain(|holder| *holder != device);
+            !holders.is_empty()
+        });
         self.wheel_out.remove(&device);
         if self.last_action_device == Some(device) {
             self.last_action_device = None;
@@ -73,12 +74,21 @@ impl OutputRouter {
                     let Some(device) = self.default_device(explicit) else {
                         return Vec::new();
                     };
-                    self.pressed_buttons.insert(button, device);
+                    let holders = self.pressed_buttons.entry(button).or_default();
+                    if !holders.contains(&device) {
+                        holders.push(device);
+                    }
                     Some(device)
                 } else {
-                    self.pressed_buttons
-                        .remove(&button)
-                        .or_else(|| self.default_device(explicit))
+                    // Release on the source device if it holds the button, else on a holder.
+                    let held = self.pressed_buttons.get_mut(&button).and_then(|holders| {
+                        let index = holders
+                            .iter()
+                            .position(|holder| Some(*holder) == explicit)
+                            .unwrap_or(0);
+                        (index < holders.len()).then(|| holders.remove(index))
+                    });
+                    held.or_else(|| self.default_device(explicit))
                 };
                 let Some(device) = device else {
                     return Vec::new();
@@ -88,24 +98,10 @@ impl OutputRouter {
                     event: InputEvent::new(EventType::KEY.0, code.0, i32::from(pressed)),
                 }]
             }
-            OutputEvent::Key { key, pressed } => {
-                let origin = self.default_device(explicit);
-                if pressed {
-                    if let Some(device) = origin {
-                        self.pressed_keys.insert(key, device);
-                    }
-                } else {
-                    self.pressed_keys.remove(&key);
-                }
-                vec![RoutedEvent {
-                    target: OutputTarget::Keyboard,
-                    event: InputEvent::new(
-                        EventType::KEY.0,
-                        key_to_evdev(key).0,
-                        i32::from(pressed),
-                    ),
-                }]
-            }
+            OutputEvent::Key { key, pressed } => vec![RoutedEvent {
+                target: OutputTarget::Keyboard,
+                event: InputEvent::new(EventType::KEY.0, key_to_evdev(key).0, i32::from(pressed)),
+            }],
             OutputEvent::Wheel { axis, delta } => {
                 if delta == 0 {
                     return Vec::new();
@@ -200,7 +196,7 @@ impl OutputFramer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mousecraft_core::WheelAxis;
+    use mousecraft_core::{Key, WheelAxis};
 
     #[test]
     fn key_click_key_preserves_order_across_devices() {
@@ -363,5 +359,59 @@ mod tests {
             evdev::RelativeAxisCode::REL_HWHEEL.0
         );
         assert_eq!(routed[1].event.value(), 32);
+    }
+
+    fn button(pressed: bool) -> OutputEvent {
+        OutputEvent::Button {
+            button: Button::Middle,
+            pressed,
+        }
+    }
+
+    #[test]
+    fn release_uses_the_source_only_if_it_holds_the_button() {
+        let mut router = OutputRouter::new();
+        router.route(button(true), Some(2));
+        assert_eq!(
+            router.route(button(false), Some(1))[0].target,
+            OutputTarget::Mouse(2)
+        );
+
+        router.route(button(true), Some(1));
+        router.route(button(true), Some(2));
+        assert_eq!(
+            router.route(button(false), Some(2))[0].target,
+            OutputTarget::Mouse(2)
+        );
+        assert_eq!(
+            router.route(button(false), Some(2))[0].target,
+            OutputTarget::Mouse(1)
+        );
+    }
+
+    #[test]
+    fn forgotten_device_no_longer_holds_buttons_or_receives_output() {
+        let mut router = OutputRouter::new();
+        router.set_primary(Some(1));
+        router.note_action(2);
+        router.route(button(true), Some(2));
+        router.forget_device(2);
+        assert_eq!(
+            router.route(button(false), None)[0].target,
+            OutputTarget::Mouse(1)
+        );
+    }
+
+    #[test]
+    fn repeated_wheel_code_closes_the_frame() {
+        let mut framer = OutputFramer::new();
+        let wheel = InputEvent::new(
+            EventType::RELATIVE.0,
+            evdev::RelativeAxisCode::REL_WHEEL.0,
+            1,
+        );
+        assert!(framer.push(OutputTarget::Mouse(1), wheel).is_empty());
+        assert_eq!(framer.push(OutputTarget::Mouse(1), wheel).len(), 1);
+        assert_eq!(framer.flush().len(), 1);
     }
 }

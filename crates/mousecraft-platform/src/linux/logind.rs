@@ -17,6 +17,8 @@ const DBUS_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) trait LogindSink: Send + Sync {
     fn session_active(&self, active: bool);
+    /// Session watching is unavailable.
+    fn warning(&self, message: String);
 }
 
 struct LogindCore {
@@ -103,7 +105,20 @@ fn session_path(conn: &Connection) -> Option<String> {
         return Some(path);
     }
     let pid = std::process::id();
-    manager_call(conn, "GetSessionByPID", &(pid,))
+    manager_call(conn, "GetSessionByPID", &(pid,)).or_else(|| display_session_path(conn))
+}
+
+/// The user's graphical session: a process under the user manager belongs to no session.
+fn display_session_path(conn: &Connection) -> Option<String> {
+    let uid = rustix::process::getuid().as_raw();
+    let user = manager_call(conn, "GetUser", &(uid,))?;
+    let proxy =
+        zbus::blocking::Proxy::new(conn, LOGIND_BUS_NAME, user, "org.freedesktop.login1.User")
+            .ok()?;
+    let (id, path) = proxy
+        .get_property::<(String, zbus::zvariant::OwnedObjectPath)>("Display")
+        .ok()?;
+    (!id.is_empty()).then(|| path.as_str().to_string())
 }
 
 fn get_active(conn: &Connection, path: &str) -> Option<bool> {
@@ -113,30 +128,33 @@ fn get_active(conn: &Connection, path: &str) -> Option<bool> {
 }
 
 fn watch_thread(core: Arc<LogindCore>) {
-    let Ok(conn) = system_connection() else {
-        return;
-    };
+    if watch_session(&core).is_none() && !core.stopped() {
+        core.sink.warning(
+            "cannot watch the logind session; grabs stay active when you switch users or VTs"
+                .to_string(),
+        );
+    }
+}
+
+/// Report `Active` changes until the connection closes. `None` if it cannot start.
+fn watch_session(core: &LogindCore) -> Option<()> {
+    let conn = system_connection().ok()?;
     core.connections
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(conn.clone());
 
-    let Some(path) = session_path(&conn) else {
-        return;
-    };
-    let Ok(props) = zbus::blocking::Proxy::new(
+    let path = session_path(&conn)?;
+    let props = zbus::blocking::Proxy::new(
         &conn,
         LOGIND_BUS_NAME,
         path.as_str(),
         "org.freedesktop.DBus.Properties",
-    ) else {
-        return;
-    };
-    let Ok(mut changes) =
-        props.receive_signal_with_args("PropertiesChanged", &[(0, LOGIND_SESSION_IFACE)])
-    else {
-        return;
-    };
+    )
+    .ok()?;
+    let mut changes = props
+        .receive_signal_with_args("PropertiesChanged", &[(0, LOGIND_SESSION_IFACE)])
+        .ok()?;
 
     if let Some(active) = get_active(&conn, &path) {
         core.sink.session_active(active);
@@ -162,12 +180,7 @@ fn watch_thread(core: Arc<LogindCore>) {
             core.sink.session_active(active);
         }
     }
-}
-
-#[allow(dead_code)]
-fn _assert_send_sync() {
-    fn check<T: Send + Sync>() {}
-    check::<Connection>();
+    Some(())
 }
 
 #[cfg(test)]

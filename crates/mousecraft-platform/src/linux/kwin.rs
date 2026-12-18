@@ -8,15 +8,17 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mousecraft_core::AppInfo;
 use zbus::blocking::Connection;
 use zbus::blocking::fdo::DBusProxy;
 use zbus::fdo::RequestNameReply;
 use zbus::names::BusName;
+
+use super::translate::Backoff;
 
 pub(crate) const BUS_NAME: &str = "io.github.oxakromax.Mousecraft";
 pub(crate) const OBJECT_PATH: &str = "/io/github/oxakromax/Mousecraft";
@@ -27,6 +29,10 @@ const SCRIPT_PLUGIN_NAME: &str = "mousecraft";
 const SCRIPT_SOURCE: &str = include_str!("../../../../packaging/linux/kwin/mousecraft.js");
 const SCRIPT_FILENAME: &str = "mousecraft-kwin.js";
 const DBUS_TIMEOUT: Duration = Duration::from_secs(2);
+const LOAD_RETRY_FIRST: Duration = Duration::from_millis(500);
+const LOAD_RETRY_MAX: Duration = Duration::from_secs(30);
+/// How long shutdown waits for the script to be unloaded.
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawActiveWindow {
@@ -51,7 +57,6 @@ struct KwinCore {
     sink: Arc<dyn KwinSink>,
     stop: AtomicBool,
     owner: Mutex<Option<String>>,
-    script_loaded: AtomicBool,
     tx: Sender<CoordMsg>,
     connections: Mutex<Vec<Connection>>,
 }
@@ -198,51 +203,58 @@ fn session_connection() -> zbus::Result<Connection> {
         .build()
 }
 
-fn call_load_script(conn: &Connection, path: &str) -> zbus::Result<i32> {
-    let reply = conn.call_method(
-        Some(KWIN_BUS_NAME),
-        KWIN_SCRIPTING_PATH,
-        Some(KWIN_SCRIPTING_INTERFACE),
-        "loadScript",
-        &(path, SCRIPT_PLUGIN_NAME),
-    )?;
-    reply.body().deserialize()
+/// The calls of `org.kde.kwin.Scripting` we use.
+trait Scripting {
+    fn load(&self, path: &str) -> zbus::Result<i32>;
+    fn unload(&self) -> zbus::Result<()>;
+    fn start(&self) -> zbus::Result<()>;
 }
 
-fn call_unload_script(conn: &Connection) -> zbus::Result<()> {
+fn call_scripting(
+    conn: &Connection,
+    method: &str,
+    body: &(impl zbus::export::serde::Serialize + zbus::zvariant::DynamicType),
+) -> zbus::Result<zbus::Message> {
     conn.call_method(
         Some(KWIN_BUS_NAME),
         KWIN_SCRIPTING_PATH,
         Some(KWIN_SCRIPTING_INTERFACE),
-        "unloadScript",
-        &(SCRIPT_PLUGIN_NAME,),
-    )?;
-    Ok(())
+        method,
+        body,
+    )
 }
 
-fn call_start_script(conn: &Connection) -> zbus::Result<()> {
-    conn.call_method(
-        Some(KWIN_BUS_NAME),
-        KWIN_SCRIPTING_PATH,
-        Some(KWIN_SCRIPTING_INTERFACE),
-        "start",
-        &(),
-    )?;
-    Ok(())
+impl Scripting for Connection {
+    fn load(&self, path: &str) -> zbus::Result<i32> {
+        call_scripting(self, "loadScript", &(path, SCRIPT_PLUGIN_NAME))?
+            .body()
+            .deserialize()
+    }
+
+    fn unload(&self) -> zbus::Result<()> {
+        call_scripting(self, "unloadScript", &(SCRIPT_PLUGIN_NAME,)).map(drop)
+    }
+
+    fn start(&self) -> zbus::Result<()> {
+        call_scripting(self, "start", &()).map(drop)
+    }
 }
 
-fn load_kwin_script(conn: &Connection, path: &Path) -> Result<(), String> {
+fn load_kwin_script(kwin: &impl Scripting, path: &Path) -> Result<(), String> {
     std::fs::write(path, SCRIPT_SOURCE)
         .map_err(|e| format!("cannot write KWin script {}: {e}", path.display()))?;
     let path_str = path
         .to_str()
         .ok_or_else(|| "KWin script path is not valid UTF-8".to_string())?;
 
-    let mut id =
-        call_load_script(conn, path_str).map_err(|e| format!("KWin rejected the script: {e}"))?;
+    let mut id = kwin
+        .load(path_str)
+        .map_err(|e| format!("KWin rejected the script: {e}"))?;
     if id == -1 {
-        let _ = call_unload_script(conn);
-        id = call_load_script(conn, path_str)
+        // A script of that name is still loaded, e.g. after a crash.
+        let _ = kwin.unload();
+        id = kwin
+            .load(path_str)
             .map_err(|e| format!("KWin rejected the reloaded script: {e}"))?;
     }
     if id == -1 {
@@ -250,14 +262,33 @@ fn load_kwin_script(conn: &Connection, path: &Path) -> Result<(), String> {
             "KWin returned -1 loading the mousecraft script even after unloading it".to_string(),
         );
     }
-    call_start_script(conn).map_err(|e| format!("KWin could not start the script: {e}"))?;
+    kwin.start()
+        .map_err(|e| format!("KWin could not start the script: {e}"))?;
     Ok(())
+}
+
+/// The warning to show for a state, `None` while it is fine or still unknown.
+fn state_warning(
+    name_owned: Option<bool>,
+    kwin_running: Option<bool>,
+    error: Option<&str>,
+) -> Option<String> {
+    let reason = if name_owned == Some(false) {
+        format!("another process owns {BUS_NAME}")
+    } else if kwin_running == Some(false) {
+        "KWin is not running".to_string()
+    } else {
+        error?.to_string()
+    };
+    Some(format!("{reason}; per-app profiles are disabled"))
 }
 
 /// Background handle for the session-bus service and the KWin script lifecycle.
 pub(crate) struct KWinBridge {
     core: Arc<KwinCore>,
     script_path: PathBuf,
+    /// Signalled by the coordinator once the script is unloaded.
+    unloaded: Receiver<()>,
 }
 
 impl KWinBridge {
@@ -269,16 +300,16 @@ impl KWinBridge {
             sink,
             stop: AtomicBool::new(false),
             owner: Mutex::new(None),
-            script_loaded: AtomicBool::new(false),
             tx,
             connections: Mutex::new(Vec::new()),
         });
 
         let coord_core = core.clone();
         let coord_path = script_path.clone();
+        let (unloaded_tx, unloaded) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("mousecraft-kwin-coord".into())
-            .spawn(move || coordinator_thread(coord_core, rx, coord_path))
+            .spawn(move || coordinator_thread(coord_core, rx, coord_path, unloaded_tx))
             .map_err(|e| format!("cannot start KWin coordinator thread: {e}"))?;
 
         let service_core = core.clone();
@@ -293,27 +324,40 @@ impl KWinBridge {
             .spawn(move || watcher_thread(watch_core))
             .map_err(|e| format!("cannot start KWin watcher thread: {e}"))?;
 
-        Ok(Self { core, script_path })
+        Ok(Self {
+            core,
+            script_path,
+            unloaded,
+        })
     }
 
-    /// Best-effort, non-blocking shutdown. The coordinator thread finishes the
-    /// unload/cleanup with the same 2 s call timeout.
+    /// Unload the script, waiting a bounded time for it.
     pub(crate) fn shutdown(self) {
         self.core.stop.store(true, Ordering::SeqCst);
         let _ = self.core.tx.send(CoordMsg::Stop);
+        let _ = self.unloaded.recv_timeout(SHUTDOWN_WAIT);
         let _ = std::fs::remove_file(&self.script_path);
     }
 }
 
-fn coordinator_thread(core: Arc<KwinCore>, rx: Receiver<CoordMsg>, script_path: PathBuf) {
+fn coordinator_thread(
+    core: Arc<KwinCore>,
+    rx: Receiver<CoordMsg>,
+    script_path: PathBuf,
+    unloaded: SyncSender<()>,
+) {
     let conn = match session_connection() {
         Ok(conn) => conn,
         Err(e) => {
             core.sink.app_detection(
                 false,
-                Some(format!(
-                    "cannot connect to the session bus for KWin scripting: {e}; per-app profiles are disabled"
-                )),
+                state_warning(
+                    None,
+                    None,
+                    Some(&format!(
+                        "cannot connect to the session bus for KWin scripting: {e}"
+                    )),
+                ),
             );
             return;
         }
@@ -321,192 +365,137 @@ fn coordinator_thread(core: Arc<KwinCore>, rx: Receiver<CoordMsg>, script_path: 
     core.register_connection(&conn);
 
     let mut owner: Option<String> = None;
-    let mut name_owned = false;
-    let mut loaded_for_owner: Option<String> = None;
-    let mut script_loaded = false;
-    let mut last_error: Option<String> = None;
-    let mut sent_enabled = false;
-    let mut sent_warning: Option<String> = None;
+    let mut kwin_running: Option<bool> = None;
+    let mut name_owned: Option<bool> = None;
+    let mut loaded = false;
+    let mut error: Option<String> = None;
+    let mut backoff = Backoff::new(LOAD_RETRY_FIRST, LOAD_RETRY_MAX);
+    let mut retry_at: Option<Instant> = None;
+    let mut sent: (bool, Option<String>) = (false, None);
 
     loop {
-        let mut stop = core.stopped();
-        let message = if stop {
+        // Block until something happens; only a failed load needs a timeout.
+        let message = match retry_at {
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match message {
+            Ok(CoordMsg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(CoordMsg::KwinOwner(new_owner)) => {
+                kwin_running = Some(new_owner.is_some());
+                if new_owner != owner {
+                    owner = new_owner;
+                    core.set_owner(owner.clone());
+                    loaded = false;
+                    error = None;
+                    retry_at = None;
+                    backoff.reset();
+                }
+            }
+            Ok(CoordMsg::NameOwned(owned)) => {
+                name_owned = Some(owned);
+                if !owned && loaded {
+                    let _ = conn.unload();
+                    loaded = false;
+                }
+                if !owned {
+                    retry_at = None;
+                }
+            }
+            Ok(CoordMsg::Error(message)) => error = Some(message),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        if name_owned == Some(true)
+            && owner.is_some()
+            && !loaded
+            && retry_at.is_none_or(|at| at <= Instant::now())
+        {
+            match load_kwin_script(&conn, &script_path) {
+                Ok(()) => {
+                    loaded = true;
+                    error = None;
+                    retry_at = None;
+                }
+                Err(message) => {
+                    error = Some(message);
+                    retry_at = Some(Instant::now() + backoff.next_delay());
+                }
+            }
+        }
+
+        let warning = if loaded {
             None
         } else {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(message) => Some(message),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => {
-                    stop = true;
-                    None
-                }
-            }
+            state_warning(name_owned, kwin_running, error.as_deref())
         };
-
-        if let Some(message) = message {
-            match message {
-                CoordMsg::Stop => stop = true,
-                CoordMsg::KwinOwner(new_owner) => {
-                    if new_owner != owner {
-                        owner = new_owner;
-                        core.set_owner(owner.clone());
-                        if owner.is_none() {
-                            loaded_for_owner = None;
-                            script_loaded = false;
-                            core.script_loaded.store(false, Ordering::SeqCst);
-                            last_error = None;
-                        }
-                    }
-                }
-                CoordMsg::NameOwned(owned) => name_owned = owned,
-                CoordMsg::Error(error) => last_error = Some(error),
-            }
+        if (loaded, &warning) != (sent.0, &sent.1) {
+            core.sink.app_detection(loaded, warning.clone());
+            sent = (loaded, warning);
         }
+    }
 
-        let mut enabled = false;
-        let mut warning = last_error.clone();
-        if !stop {
-            let should_load = name_owned && owner.is_some();
-            if should_load {
-                if loaded_for_owner == owner && script_loaded {
-                    enabled = true;
-                    warning = None;
-                } else {
-                    match load_kwin_script(&conn, &script_path) {
-                        Ok(()) => {
-                            loaded_for_owner = owner.clone();
-                            script_loaded = true;
-                            core.script_loaded.store(true, Ordering::SeqCst);
-                            last_error = None;
-                            warning = None;
-                            enabled = true;
-                        }
-                        Err(error) => {
-                            loaded_for_owner = None;
-                            script_loaded = false;
-                            core.script_loaded.store(false, Ordering::SeqCst);
-                            warning = Some(format!("{error}; per-app profiles are disabled"));
-                        }
-                    }
-                }
-            } else {
-                if script_loaded {
-                    if owner.is_some() && !name_owned {
-                        let _ = call_unload_script(&conn);
-                    }
-                    script_loaded = false;
-                    loaded_for_owner = None;
-                    core.script_loaded.store(false, Ordering::SeqCst);
-                }
-                if owner.is_some() && !name_owned {
-                    warning = None;
-                }
-            }
-        }
-
-        if enabled != sent_enabled || warning != sent_warning {
-            core.sink.app_detection(enabled, warning.clone());
-            sent_enabled = enabled;
-            sent_warning = warning;
-        }
-
-        if stop {
-            if script_loaded {
-                let _ = call_unload_script(&conn);
-            }
-            core.script_loaded.store(false, Ordering::SeqCst);
-            let _ = std::fs::remove_file(&script_path);
-            let connections =
-                std::mem::take(&mut *core.connections.lock().unwrap_or_else(|e| e.into_inner()));
-            for connection in connections {
-                let _ = connection.close();
-            }
-            break;
-        }
+    if loaded {
+        let _ = conn.unload();
+    }
+    let _ = std::fs::remove_file(&script_path);
+    let _ = unloaded.send(());
+    let connections =
+        std::mem::take(&mut *core.connections.lock().unwrap_or_else(|e| e.into_inner()));
+    for connection in connections {
+        let _ = connection.close();
     }
 }
 
 fn service_thread(core: Arc<KwinCore>) {
     while !core.stopped() {
-        let conn = match (|| -> zbus::Result<Connection> {
-            let builder = zbus::blocking::connection::Builder::session()?
-                .serve_at(OBJECT_PATH, ActiveWindowService { core: core.clone() })?;
-            builder.method_timeout(DBUS_TIMEOUT).build()
-        })() {
-            Ok(conn) => conn,
-            Err(e) => {
-                core.send(CoordMsg::Error(format!(
-                    "cannot connect to the session bus: {e}; per-app profiles are disabled"
-                )));
-                return;
-            }
-        };
-        core.register_connection(&conn);
-
-        let mut acquired = false;
-        while !core.stopped() && !conn.is_closed() {
-            match conn
-                .request_name_with_flags(BUS_NAME, zbus::fdo::RequestNameFlags::DoNotQueue.into())
-            {
-                Ok(RequestNameReply::PrimaryOwner) | Ok(RequestNameReply::AlreadyOwner) => {
-                    acquired = true;
-                    break;
-                }
-                Ok(_) => {
-                    let Ok(proxy) = DBusProxy::new(&conn) else {
-                        std::thread::sleep(Duration::from_millis(100));
-                        continue;
-                    };
-                    let Ok(mut changes) =
-                        proxy.receive_name_owner_changed_with_args(&[(0, BUS_NAME)])
-                    else {
-                        std::thread::sleep(Duration::from_millis(100));
-                        continue;
-                    };
-                    if matches!(
-                        conn.request_name_with_flags(
-                            BUS_NAME,
-                            zbus::fdo::RequestNameFlags::DoNotQueue.into()
-                        ),
-                        Ok(RequestNameReply::PrimaryOwner) | Ok(RequestNameReply::AlreadyOwner)
-                    ) {
-                        acquired = true;
-                        break;
-                    }
-                    while !core.stopped() && !conn.is_closed() {
-                        match changes.next() {
-                            Some(signal) => {
-                                if let Ok(args) = signal.args()
-                                    && args.new_owner().as_ref().is_none()
-                                {
-                                    break;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::warn!("cannot request {BUS_NAME}: {e}");
-                    std::thread::sleep(Duration::from_millis(200));
-                    break;
-                }
-            }
+        if let Err(e) = serve(&core) {
+            core.send(CoordMsg::Error(format!("session bus service failed: {e}")));
+            return;
         }
-
-        if acquired {
-            core.send(CoordMsg::NameOwned(true));
-            while !core.stopped() && !conn.is_closed() {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            core.send(CoordMsg::NameOwned(false));
-            if core.stopped() {
-                break;
-            }
-        } else if !core.stopped() {
-            std::thread::sleep(Duration::from_millis(100));
+        core.send(CoordMsg::NameOwned(false));
+        if !core.stopped() {
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
+}
+
+/// Own our bus name and serve until the connection closes. Blocks on signals.
+fn serve(core: &Arc<KwinCore>) -> zbus::Result<()> {
+    let conn = zbus::blocking::connection::Builder::session()?
+        .serve_at(OBJECT_PATH, ActiveWindowService { core: core.clone() })?
+        .method_timeout(DBUS_TIMEOUT)
+        .build()?;
+    core.register_connection(&conn);
+    let proxy = DBusProxy::new(&conn)?;
+    // Subscribe before asking, so a release in between is not missed.
+    let mut changes = proxy.receive_name_owner_changed_with_args(&[(0, BUS_NAME)])?;
+    let mut lost = proxy.receive_name_lost()?;
+    loop {
+        match conn.request_name_with_flags(BUS_NAME, zbus::fdo::RequestNameFlags::DoNotQueue.into())
+        {
+            Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => break,
+            Ok(_) | Err(zbus::Error::NameTaken) => {}
+            Err(e) => return Err(e),
+        }
+        core.send(CoordMsg::NameOwned(false));
+        loop {
+            let Some(signal) = changes.next() else {
+                return Ok(());
+            };
+            if signal.args()?.new_owner().is_none() {
+                break;
+            }
+        }
+    }
+    core.send(CoordMsg::NameOwned(true));
+    // Ends when the name is lost or the connection closes.
+    let _ = lost.find(|signal| {
+        signal
+            .args()
+            .is_ok_and(|args| args.name().as_str() == BUS_NAME)
+    });
+    Ok(())
 }
 
 fn watcher_thread(core: Arc<KwinCore>) {
@@ -585,6 +574,55 @@ mod tests {
     fn reads_own_process_comm() {
         let comm = read_process_comm(std::process::id() as i32);
         assert!(comm.is_some_and(|s| !s.is_empty()));
+    }
+
+    struct FakeScripting {
+        ids: std::cell::RefCell<Vec<i32>>,
+        calls: std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    impl Scripting for FakeScripting {
+        fn load(&self, _path: &str) -> zbus::Result<i32> {
+            self.calls.borrow_mut().push("load");
+            Ok(self.ids.borrow_mut().remove(0))
+        }
+        fn unload(&self) -> zbus::Result<()> {
+            self.calls.borrow_mut().push("unload");
+            Ok(())
+        }
+        fn start(&self) -> zbus::Result<()> {
+            self.calls.borrow_mut().push("start");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_minus_one_load_is_unloaded_and_retried_once() {
+        let path = std::env::temp_dir().join(format!("mousecraft-kwin-{}.js", std::process::id()));
+        let fake = |ids: &[i32]| FakeScripting {
+            ids: ids.to_vec().into(),
+            calls: Default::default(),
+        };
+        let ok = fake(&[-1, 3]);
+        assert!(load_kwin_script(&ok, &path).is_ok());
+        assert_eq!(*ok.calls.borrow(), ["load", "unload", "load", "start"]);
+        let bad = fake(&[-1, -1]);
+        assert!(load_kwin_script(&bad, &path).is_err());
+        assert_eq!(*bad.calls.borrow(), ["load", "unload", "load"]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn every_disabled_state_has_a_warning() {
+        assert_eq!(state_warning(None, None, None), None);
+        assert_eq!(state_warning(Some(true), Some(true), None), None);
+        for (name, kwin, error, part) in [
+            (Some(false), Some(true), None, "another process owns"),
+            (Some(true), Some(false), None, "KWin is not running"),
+            (Some(true), Some(true), Some("boom"), "boom"),
+        ] {
+            assert!(state_warning(name, kwin, error).unwrap().contains(part));
+        }
     }
 
     #[test]

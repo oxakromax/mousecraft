@@ -3,6 +3,8 @@
 //! Everything in this module is deterministic and free of file descriptors so it can be
 //! unit-tested without touching real input devices.
 
+use std::time::Duration;
+
 use evdev::{EventType, InputEvent, KeyCode, RelativeAxisCode, SynchronizationCode};
 use mousecraft_core::{Button, Key, WheelAxis};
 
@@ -152,6 +154,11 @@ impl FrameSplitter {
         Self::default()
     }
 
+    /// Drop a partial frame (after SYN_DROPPED).
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
     /// Add events read from one `read(2)` and return any frames that are now complete.
     /// The final SYN_REPORT is kept as the last event of each returned frame.
     pub fn push(&mut self, events: impl IntoIterator<Item = InputEvent>) -> Vec<Vec<InputEvent>> {
@@ -200,37 +207,96 @@ pub fn is_own_virtual_name(name: &str) -> bool {
     name.starts_with(VIRTUAL_PREFIX)
 }
 
-/// A keyboard-like capability set is one that reports letter keys. Mice sometimes
-/// expose media keys; those are not letter keys and do not make a keyboard.
-pub fn keys_look_like_keyboard(keys: impl IntoIterator<Item = u16>) -> bool {
-    keys.into_iter()
-        .any(|code| (KeyCode::KEY_A.0..=KeyCode::KEY_Z.0).contains(&code))
-}
-
 /// Synthetic capability/property set used by the eligibility rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeviceTraits {
     pub udev_mouse: bool,
-    pub keyboard: bool,
-    pub has_abs: bool,
+    /// udev `ID_INPUT_KEYBOARD=1`: a real keyboard or a combined mouse node.
+    pub udev_keyboard: bool,
+    /// udev `MOUSECRAFT_MOUSE=1`, set by our rule for known combined mice.
+    pub allowed_combined: bool,
+    /// REL_X, REL_Y and BTN_LEFT are all present.
+    pub relative_pointer: bool,
+    /// Any of ABS_X, ABS_Y or ABS_MT_*.
+    pub abs_position: bool,
     pub direct: bool,
     pub buttonpad: bool,
     pub semi_mt: bool,
     pub top_button_pad: bool,
 }
 
+/// Outcome of the eligibility rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eligibility {
+    Eligible,
+    /// A mouse that also reports as a keyboard and is not on the allow list.
+    CombinedNotAllowed,
+    NotAMouse,
+}
+
 /// Decide whether the backend may grab this device at all, before asking `wants_device`.
 ///
 /// Only relative pointing devices that udev classifies as mice are ever grabbed.
-/// Absolute pointers, touchpads, tablets and keyboards are left to the desktop.
-pub fn device_is_eligible(traits: DeviceTraits) -> bool {
-    traits.udev_mouse
-        && !traits.keyboard
-        && !traits.has_abs
+/// Absolute pointers, touchpads and tablets are left to the desktop. A node that is also
+/// a keyboard needs `MOUSECRAFT_MOUSE=1`, so keystrokes of real keyboards stay unreadable.
+pub fn device_eligibility(traits: DeviceTraits) -> Eligibility {
+    let mouse = traits.udev_mouse
+        && traits.relative_pointer
+        && !traits.abs_position
         && !traits.direct
         && !traits.buttonpad
         && !traits.semi_mt
-        && !traits.top_button_pad
+        && !traits.top_button_pad;
+    if !mouse {
+        Eligibility::NotAMouse
+    } else if traits.udev_keyboard && !traits.allowed_combined {
+        Eligibility::CombinedNotAllowed
+    } else {
+        Eligibility::Eligible
+    }
+}
+
+/// Longest device name evdev's uinput builder accepts without panicking.
+pub const MAX_UINPUT_NAME: usize = 78;
+
+/// Name of the clone of `source`, truncated at a char boundary to fit uinput.
+pub fn clone_name(source: &str) -> String {
+    let mut name = format!("{VIRTUAL_PREFIX} {source}");
+    let mut end = name.len().min(MAX_UINPUT_NAME);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
+    name
+}
+
+/// Exponential backoff: `initial`, doubling up to `max`.
+#[derive(Debug, Clone, Copy)]
+pub struct Backoff {
+    initial: Duration,
+    max: Duration,
+    next: Duration,
+}
+
+impl Backoff {
+    pub fn new(initial: Duration, max: Duration) -> Self {
+        Self {
+            initial,
+            max,
+            next: initial,
+        }
+    }
+
+    /// The delay to wait now; the following one is twice as long.
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = (delay * 2).min(self.max);
+        delay
+    }
+
+    pub fn reset(&mut self) {
+        self.next = self.initial;
+    }
 }
 
 /// Map a mousecraft [`Key`] to its Linux `KEY_*` code.
@@ -633,23 +699,23 @@ mod tests {
     fn eligibility_requires_relative_udev_mouse() {
         let mouse = DeviceTraits {
             udev_mouse: true,
+            relative_pointer: true,
             ..Default::default()
         };
-        assert!(device_is_eligible(mouse));
-
-        assert!(!device_is_eligible(DeviceTraits {
-            udev_mouse: false,
-            ..mouse
-        }));
-        assert!(!device_is_eligible(DeviceTraits {
-            keyboard: true,
-            ..mouse
-        }));
-        assert!(!device_is_eligible(DeviceTraits {
-            has_abs: true,
-            ..mouse
-        }));
+        assert_eq!(device_eligibility(mouse), Eligibility::Eligible);
         for excluded in [
+            DeviceTraits {
+                udev_mouse: false,
+                ..mouse
+            },
+            DeviceTraits {
+                relative_pointer: false,
+                ..mouse
+            },
+            DeviceTraits {
+                abs_position: true,
+                ..mouse
+            },
             DeviceTraits {
                 direct: true,
                 ..mouse
@@ -667,23 +733,42 @@ mod tests {
                 ..mouse
             },
         ] {
-            assert!(!device_is_eligible(excluded));
+            assert_eq!(device_eligibility(excluded), Eligibility::NotAMouse);
+        }
+        let combined = DeviceTraits {
+            udev_keyboard: true,
+            ..mouse
+        };
+        assert_eq!(
+            device_eligibility(combined),
+            Eligibility::CombinedNotAllowed
+        );
+        assert_eq!(
+            device_eligibility(DeviceTraits {
+                allowed_combined: true,
+                ..combined
+            }),
+            Eligibility::Eligible
+        );
+    }
+
+    #[test]
+    fn clone_name_is_truncated_at_a_char_boundary() {
+        assert_eq!(clone_name("Mouse"), "mousecraft: Mouse");
+        for source in ["x".repeat(200), "é".repeat(100), "€".repeat(100)] {
+            let name = clone_name(&source);
+            assert!(name.len() <= MAX_UINPUT_NAME && name.len() > MAX_UINPUT_NAME - 4);
+            assert!(is_own_virtual_name(&name));
         }
     }
 
     #[test]
-    fn virtual_and_keyboard_names_are_recognised() {
-        assert!(is_own_virtual_name("mousecraft: Logitech Mouse"));
-        assert!(!is_own_virtual_name("Logitech Mouse"));
-        assert!(keys_look_like_keyboard([
-            KeyCode::BTN_LEFT.0,
-            KeyCode::KEY_A.0
-        ]));
-        assert!(!keys_look_like_keyboard([
-            KeyCode::BTN_LEFT.0,
-            KeyCode::BTN_SIDE.0,
-            KeyCode::KEY_BACK.0,
-            KeyCode::KEY_VOLUMEUP.0,
-        ]));
+    fn backoff_doubles_up_to_the_maximum_and_resets() {
+        let secs = Duration::from_secs;
+        let mut backoff = Backoff::new(secs(1), secs(60));
+        let delays: Vec<u64> = (0..8).map(|_| backoff.next_delay().as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), secs(1));
     }
 }
