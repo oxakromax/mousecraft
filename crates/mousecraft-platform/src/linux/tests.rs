@@ -115,7 +115,12 @@ impl Source for FakeSource {
         Ok(fake.reads.pop_front().unwrap_or_default())
     }
     fn keys_down(&self) -> io::Result<Vec<u16>> {
-        Ok(self.fake.borrow().keys_down.clone())
+        let mut fake = self.fake.borrow_mut();
+        // Like EVIOCGKEY, which deletes the queued key events of this client.
+        for batch in &mut fake.reads {
+            batch.retain(|event| event.event_type() != EventType::KEY);
+        }
+        Ok(fake.keys_down.clone())
     }
     fn grab(&mut self) -> io::Result<()> {
         self.world.log(format!("{} grab", self.name));
@@ -618,6 +623,42 @@ fn syn_dropped_feeds_the_lost_releases() {
     );
 }
 
+#[test]
+fn resync_does_not_leave_a_button_stuck() {
+    let mut rig = Rig::new();
+    let fake = rig.add(1, HI);
+    let dropped = InputEvent::new(
+        EventType::SYNCHRONIZATION.0,
+        SynchronizationCode::SYN_DROPPED.0,
+        0,
+    );
+    // The press is already read when the gap ends; its release is still queued.
+    fake.borrow_mut().reads.extend([
+        vec![dropped, syn(), key(KeyCode::BTN_SIDE, 1), syn()],
+        vec![key(KeyCode::BTN_SIDE, 0), syn()],
+    ]);
+    rig.backend.handle_device_readable(0);
+    assert!(rig.state.lock().unwrap().seen.is_empty());
+    assert!(rig.clone_frames(1).is_empty());
+}
+
+#[test]
+fn autorepeat_is_dropped_for_buttons_and_kept_for_keys() {
+    let mut rig = Rig::new();
+    rig.add(1, HI);
+    rig.on_input(|event| match event {
+        McInput::ButtonDown(Button::Back) => consume(Vec::new()),
+        _ => (Disposition::Pass, Vec::new()),
+    });
+    for value in [1, 2] {
+        rig.frame(0, &[key(KeyCode::BTN_SIDE, value)]);
+        rig.frame(0, &[key(KeyCode::BTN_LEFT, value)]);
+        rig.frame(0, &[key(KeyCode::KEY_A, value)]);
+    }
+    let (left, a) = (KeyCode::BTN_LEFT.0, KeyCode::KEY_A.0);
+    assert_eq!(flat(&rig.clone_frames(1)), [(left, 1), (a, 1), (a, 2)]);
+}
+
 // Grabbing.
 
 #[test]
@@ -668,7 +709,10 @@ fn a_held_pointer_button_defers_the_grab_and_warns_later() {
         },
     );
     rig.reconcile();
-    assert_eq!(rig.count("event1 grab"), 0);
+    // Only a probe for another program's grab, given up at once.
+    assert_eq!(rig.count("event1 grab"), 1);
+    assert_eq!(rig.count("event1 ungrab"), 1);
+    assert_eq!(rig.count("event1 clone"), 0);
     assert!(rig.warnings().is_empty());
     rig.backend.pending_grabs[0].warn_at = 0;
     rig.backend.run_timers();
@@ -676,7 +720,36 @@ fn a_held_pointer_button_defers_the_grab_and_warns_later() {
 
     fake.borrow_mut().keys_down.clear();
     rig.backend.handle_pending_readable(1);
-    assert_eq!(rig.count("event1 grab"), 1);
+    assert_eq!(rig.count("event1 grab"), 2);
+    assert!(rig.warnings().is_empty());
+}
+
+#[test]
+fn a_busy_device_stays_busy_and_retried_during_a_click() {
+    let mut rig = Rig::new();
+    let fake = rig.plug(
+        1,
+        Fake {
+            grab_errno: Some(EBUSY),
+            keys_down: vec![KeyCode::BTN_LEFT.0],
+            ..Default::default()
+        },
+    );
+    let id = DeviceIdentity { rdev: 1, ino: 1 };
+    let busy = ["event1 is in use by another program"];
+    rig.reconcile();
+    assert_eq!(rig.warnings(), busy);
+    rig.backend.failed.get_mut(&id).unwrap().retry_at = 0;
+    rig.backend.run_timers();
+    assert!(rig.backend.pending_grabs.is_empty());
+    assert!(rig.backend.failed[&id].retry_at > now_micros());
+    assert_eq!(rig.warnings(), busy);
+
+    // Freed while still clicking: wait for the release as usual.
+    fake.borrow_mut().grab_errno = None;
+    rig.backend.failed.get_mut(&id).unwrap().retry_at = 0;
+    rig.backend.run_timers();
+    assert_eq!(rig.backend.pending_grabs.len(), 1);
     assert!(rig.warnings().is_empty());
 }
 

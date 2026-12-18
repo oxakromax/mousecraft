@@ -46,6 +46,9 @@ SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ATTRS{id/vendor}
 Only add devices that are mice: the rule makes every key of that node readable to your
 session, and all of its keys and axes pass through the clone.
 
+Over Bluetooth a mouse reports a different id than through its receiver or cable, so that id
+must be added separately.
+
 ## Other remappers and virtual devices
 
 Devices under `/sys/devices/virtual/input` (input-remapper and other remappers, and our own

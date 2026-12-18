@@ -676,7 +676,7 @@ impl Backend {
             desc,
             ..
         } = candidate;
-        let source = match self.host.open(&path) {
+        let mut source = match self.host.open(&path) {
             Ok(source) => source,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 // udev applies the ACL shortly after creating a node: wait for ATTRIB.
@@ -693,7 +693,10 @@ impl Backend {
                 return;
             }
         };
-        if pointer_button_down(source.as_ref()) {
+        // Try the grab even with a button down: a device held by another program sends us
+        // no events, so deferring it would wait forever and forget the retries.
+        if pointer_button_down(source.as_ref()) && source.grab().is_ok() {
+            let _ = source.ungrab();
             self.defer_grab(source, path, identity, desc);
         } else {
             self.finish_grab(source, path, identity, desc);
@@ -1185,7 +1188,9 @@ impl Backend {
                 Ok(events) if events.is_empty() => break,
                 Ok(events) => {
                     for event in events {
-                        self.process_event(idx, event);
+                        if self.process_event(idx, event) {
+                            break;
+                        }
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -1199,12 +1204,14 @@ impl Backend {
         }
     }
 
-    fn process_event(&mut self, idx: usize, event: InputEvent) {
+    /// Returns true after a resync: the rest of the batch is stale.
+    fn process_event(&mut self, idx: usize, event: InputEvent) -> bool {
         let device = &mut self.devices[idx];
         if device.dropping {
             if is_syn_report(&event) {
                 device.dropping = false;
                 self.resync(idx);
+                return true;
             }
         } else if event.event_type() == EventType::SYNCHRONIZATION
             && event.code() == SynchronizationCode::SYN_DROPPED.0
@@ -1216,10 +1223,15 @@ impl Backend {
                 self.process_frame(idx, frame);
             }
         }
+        false
     }
 
     /// The kernel dropped events: feed the releases that were lost.
     fn resync(&mut self, idx: usize) {
+        // EVIOCGKEY deletes queued key events, so empty the queue first.
+        if discard_input(self.devices[idx].source.as_mut()).is_err() {
+            return;
+        }
         let Ok(actual) = self.devices[idx].source.keys_down() else {
             return;
         };
@@ -1286,7 +1298,9 @@ impl Backend {
                                 };
                                 self.call_on_input(id, input, &[event]);
                             }
-                            _ => self.pass(id, event),
+                            // Autorepeat of a button: its press may have been consumed.
+                            Some(_) => {}
+                            None => self.pass(id, event),
                         }
                     }
                     _ => self.pass(id, event),
