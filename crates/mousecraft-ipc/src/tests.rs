@@ -768,7 +768,9 @@ fn pipe_has_restricted_dacl_and_peer_check_works() {
     let _env = SocketEnv::new("dacl");
     let _bus = serve(Arc::new(TestHandler)).unwrap();
     let client = Client::connect().unwrap();
-    let handle = match &*client.conn.stream {
+    let stream = client.conn.stream.lock().unwrap();
+    let stream = stream.as_ref().expect("client stream is open");
+    let handle = match &**stream {
         LocalSocketStream::NamedPipe(pipe) => pipe.as_handle().as_raw_handle(),
         #[allow(unreachable_patterns)]
         _ => panic!("expected a named pipe stream"),
