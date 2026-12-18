@@ -637,7 +637,7 @@ fn parse_request_line(line: &[u8]) -> ParsedRequest {
 
 /// Shared low-level connection used by [`Client`] and [`Subscription`].
 struct Connection {
-    stream: Arc<LocalSocketStream>,
+    stream: Mutex<Option<Arc<LocalSocketStream>>>,
     lines: mpsc::Receiver<io::Result<Vec<u8>>>,
     next_id: u64,
     timeout: Option<Duration>,
@@ -646,7 +646,7 @@ struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        shutdown_stream(&self.stream);
+        self.close();
     }
 }
 
@@ -662,7 +662,7 @@ impl Connection {
         }
         let lines = spawn_client_reader(stream.clone())?;
         Ok(Connection {
-            stream,
+            stream: Mutex::new(Some(stream)),
             lines,
             next_id: 1,
             timeout: Some(DEFAULT_CLIENT_TIMEOUT),
@@ -672,7 +672,14 @@ impl Connection {
 
     fn close(&mut self) {
         self.usable = false;
-        shutdown_stream(&self.stream);
+        let stream = self
+            .stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(stream) = stream {
+            shutdown_stream(&stream);
+        }
     }
 
     fn request(&mut self, body: RequestBody) -> io::Result<Result<ResponseBody, IpcError>> {
@@ -687,10 +694,20 @@ impl Connection {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        if let Err(error) = write_json_line(&mut &*self.stream, &Request { id, body }) {
+        let stream = self
+            .stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(stream) = stream else {
+            self.close();
+            return Err(not_connected());
+        };
+        if let Err(error) = write_json_line(&mut &*stream, &Request { id, body }) {
             self.close();
             return Err(error);
         }
+        drop(stream);
         let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
         let result = self.read_response(id, deadline);
         match result {
