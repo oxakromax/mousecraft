@@ -1,0 +1,74 @@
+name: GUI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "apps/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/gui.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: ubuntu (settings app)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: System deps
+        run: >-
+          sudo apt-get update && sudo apt-get install -y pkg-config libudev-dev
+          libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev
+          libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev
+      - run: cargo clippy -p mousecraft --all-targets -- -D warnings
+      - run: cargo test -p mousecraft
+
+  windows:
+    name: windows (settings app and artifact)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p mousecraft --all-targets -- -D warnings
+      # A static C runtime, so the zip runs without the Visual C++ package.
+      - run: cargo build --release -p mousecraft -p mousecraftd
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Check that the C runtime is linked in
+        shell: bash
+        run: |
+          for exe in target/release/mousecraft.exe target/release/mousecraftd.exe; do
+            test -f "$exe"
+            if grep -qai 'vcruntime140' "$exe"; then
+              echo "::error::$exe imports VCRUNTIME140.dll"
+              exit 1
+            fi
+          done
+      - name: Collect the files
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/mousecraft.exe target/release/mousecraftd.exe \
+            LICENSE-APACHE LICENSE-MIT dist/
+          cp apps/mousecraft/packaging/windows-README.txt dist/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mousecraft-windows-x64
+          path: dist/
+          if-no-files-found: error

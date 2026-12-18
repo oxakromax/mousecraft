@@ -392,6 +392,13 @@ fn list_devices_marks_grabbed_devices() {
                 product_id: 4,
                 is_pointer: true,
             },
+            DeviceDescriptor {
+                name: "Keyboard".into(),
+                path: "/dev/input/event2".into(),
+                vendor_id: 5,
+                product_id: 6,
+                is_pointer: false,
+            },
         ];
         state.status.grabbed_devices = vec!["/dev/input/event0".into()];
     }
