@@ -1,14 +1,48 @@
 //! Local IPC between the daemon (`mousecraftd`) and the settings app (`mousecraft`).
 //!
 //! Transport: a local socket from the `interprocess` crate — a Unix socket at
-//! `$XDG_RUNTIME_DIR/mousecraft.sock` on Linux, the named pipe
-//! `\\.\pipe\mousecraft-<username>` on Windows. Framing: one JSON object per line
-//! (UTF-8, `\n`-terminated). The client sends a [`Request`] and reads [`ServerMessage`]s
-//! until it gets the `Response` with the same `id`; `Event`s may arrive in between
-//! once the client sent `Subscribe`.
+//! `$XDG_RUNTIME_DIR/mousecraft.sock` on Linux (or `/tmp/mousecraft-<uid>/mousecraft.sock`
+//! when `XDG_RUNTIME_DIR` is unset, in a private 0700 directory owned by the current
+//! user), the named pipe `\\.\pipe\mousecraft-<username>` on Windows. The
+//! `MOUSECRAFT_SOCKET` environment variable overrides the path on both platforms.
+//! Framing: one JSON object per line (UTF-8, `\n`-terminated, at most 1 MiB per
+//! line). The client sends a [`Request`] and reads [`ServerMessage`]s until it gets
+//! the `Response` with the same `id`; `Event`s may arrive in between once the client
+//! sent `Subscribe`.
+//!
+//! Security: on Unix the socket is mode 0600, the server checks `SO_PEERCRED` and
+//! drops connections from other users, the client checks the server's uid, and an
+//! exclusive `flock` on `<socket>.lock` is held for the daemon's lifetime so two
+//! daemons cannot race stale-socket replacement. On Windows the named pipe gets a
+//! protected DACL granting only the current user's SID (and SYSTEM), and both sides
+//! verify that the peer process belongs to the current user.
+//!
+//! Client timeouts: a [`Client`] runs a reader thread feeding complete lines into a
+//! channel; each request has one deadline (default 10 s) rather than a per-read
+//! timeout, so this works identically on Unix sockets and Windows named pipes.
+//! A timed-out request returns an `io::Error` of kind `TimedOut`, the client closes
+//! the connection, and later requests fail fast with `NotConnected`. Use
+//! [`Client::subscribe`] to turn a client into a [`Subscription`] that receives
+//! `Event`s with [`Subscription::recv`]; `request()` keeps skipping `Event`s.
+//!
+//! Server: at most 32 concurrent connections are served (extra connections are
+//! dropped with a log line); each connection runs a reader, a worker that calls the
+//! [`RequestHandler`], and a writer so events can be sent while a request is being
+//! handled. A JSON line with a valid `id` but an unknown/invalid body receives a
+//! `BadRequest` response; a line that is not valid JSON (or has no usable `id`)
+//! closes the connection. On Windows an idle connection's reader thread stays
+//! blocked until the client disconnects or the connection is closed.
 
-use interprocess::local_socket::ToFsName as _;
-use interprocess::local_socket::traits::{ListenerExt as _, Stream as _};
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use interprocess::local_socket::traits::{ListenerExt as _, StreamCommon as _};
+use interprocess::local_socket::{
+    ConnectOptions, GenericFilePath, Listener, ListenerOptions, Stream as LocalSocketStream,
+    ToFsName as _,
+};
 use mousecraft_core::{AppInfo, Button, Config};
 use serde::{Deserialize, Serialize};
 
@@ -42,8 +76,9 @@ pub enum RequestBody {
     /// The next physical button press (wheel included) is reported in the response
     /// instead of being acted on. Times out after `timeout_ms` with `Captured(None)`.
     ///
-    /// The client's request timeout must be larger than `timeout_ms`: callers should
-    /// set it with [`Client::set_timeout`] to `timeout_ms + 2 s`.
+    /// `timeout_ms` is clamped to 30 000 ms by the daemon. The client's request
+    /// timeout must be larger than the effective `timeout_ms`: callers should set
+    /// it with [`Client::set_timeout`] to `timeout_ms + 2 s`.
     CaptureButton {
         timeout_ms: u32,
     },
@@ -115,7 +150,8 @@ pub struct Status {
     pub grabbed_devices: Vec<String>,
     /// Whether per-app profiles work in this session (e.g. false outside KDE on Linux).
     pub app_detection: bool,
-    /// Human-readable problems, e.g. missing permissions on /dev/uinput.
+    /// Human-readable problems, e.g. missing permissions on /dev/uinput. When
+    /// `config_error` is `Some`, the same message is also included here.
     pub warnings: Vec<String>,
     /// Set when the config file exists but could not be loaded or validated (the
     /// daemon is then running the default config). Cleared after a successful
@@ -142,6 +178,38 @@ pub enum Event {
     ConfigChanged,
 }
 
+/// Identifies one accepted IPC connection for a [`RequestHandler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConnectionId(pub u64);
+
+/// Maximum payload of one JSON line (not counting the trailing newline).
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+const READ_CHUNK_BYTES: usize = 8192;
+/// Capacity of the per-connection outbound queue (responses + events).
+const CONNECTION_QUEUE_CAPACITY: usize = 64;
+/// Bounded queue of pending requests per connection.
+const REQUEST_QUEUE_CAPACITY: usize = 16;
+/// Maximum number of concurrent connections.
+const MAX_CONNECTIONS: usize = 32;
+const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIENT_READER_QUEUE_CAPACITY: usize = 64;
+const WRITER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn line_too_long() -> io::Error {
+    invalid_data(format!("message line exceeds {MAX_LINE_BYTES} bytes"))
+}
+
+fn not_connected() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        "IPC connection is no longer usable after a timeout or I/O error",
+    )
+}
+
 /// Socket/pipe name for the current user.
 ///
 /// The `MOUSECRAFT_SOCKET` environment variable overrides the default path
@@ -154,12 +222,18 @@ pub fn socket_name() -> String {
     }
     #[cfg(unix)]
     {
-        let dir = std::env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        dir.join("mousecraft.sock").to_string_lossy().into_owned()
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !dir.is_empty()
+        {
+            return std::path::PathBuf::from(dir)
+                .join("mousecraft.sock")
+                .to_string_lossy()
+                .into_owned();
+        }
+        fallback_runtime_dir()
+            .join("mousecraft.sock")
+            .to_string_lossy()
+            .into_owned()
     }
     #[cfg(windows)]
     {
@@ -174,32 +248,325 @@ pub fn socket_name() -> String {
     }
 }
 
-/// Maximum payload of one JSON line (not counting the trailing newline).
-const MAX_LINE_BYTES: usize = 1024 * 1024;
-const READ_CHUNK_BYTES: usize = 8192;
-/// Capacity of the per-connection outbound queue (responses + events).
-const CONNECTION_QUEUE_CAPACITY: usize = 64;
-const CONNECTION_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
-const CONNECTION_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
-
-fn invalid_data(message: impl Into<String>) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+/// Resolve the socket path and, for the Unix fallback directory, make sure it is
+/// private. `create_dir` is true for the server (create it 0700) and false for the
+/// client (verify an existing directory, but do not create it).
+fn prepare_socket_path(create_dir: bool) -> io::Result<String> {
+    if let Ok(overridden) = std::env::var("MOUSECRAFT_SOCKET")
+        && !overridden.is_empty()
+    {
+        return Ok(overridden);
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !dir.is_empty()
+        {
+            return Ok(std::path::PathBuf::from(dir)
+                .join("mousecraft.sock")
+                .to_string_lossy()
+                .into_owned());
+        }
+        let uid = current_euid();
+        let dir = fallback_runtime_dir();
+        if create_dir {
+            ensure_user_dir(&dir, uid)?;
+        } else {
+            verify_user_dir_if_present(&dir, uid)?;
+        }
+        Ok(dir.join("mousecraft.sock").to_string_lossy().into_owned())
+    }
+    #[cfg(windows)]
+    {
+        let _ = create_dir;
+        Ok(socket_name())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = create_dir;
+        Ok(socket_name())
+    }
 }
 
-fn line_too_long() -> std::io::Error {
-    invalid_data(format!("message line exceeds {MAX_LINE_BYTES} bytes"))
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    // SAFETY: geteuid() has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn fallback_runtime_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/tmp/mousecraft-{}", current_euid()))
+}
+
+#[cfg(unix)]
+fn check_user_dir(path: &std::path::Path, meta: &std::fs::Metadata, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use IPC runtime path {}: not a directory",
+                path.display()
+            ),
+        ));
+    }
+    if meta.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use IPC runtime directory {}: owned by uid {}, expected {}",
+                path.display(),
+                meta.uid(),
+                uid
+            ),
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use IPC runtime directory {}: mode {:04o}, expected 0700",
+                path.display(),
+                meta.permissions().mode() & 0o777
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_user_dir(path: &std::path::Path, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => check_user_dir(path, &meta, uid),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            let created = match builder.create(path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(error),
+            };
+            if created {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let meta = std::fs::symlink_metadata(path)?;
+            check_user_dir(path, &meta, uid)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn verify_user_dir_if_present(path: &std::path::Path, uid: u32) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => check_user_dir(path, &meta, uid),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn fs_name(path: &str) -> io::Result<interprocess::local_socket::Name<'_>> {
+    path.to_fs_name::<GenericFilePath>()
+        .map_err(|e| invalid_data(format!("invalid socket name {path:?}: {e}")))
+}
+
+/// Interrupt blocked reads/writes on a stream. On Unix this shuts down the socket;
+/// on Windows it cancels pending named-pipe I/O and disconnects the pipe instance.
+fn shutdown_stream(stream: &LocalSocketStream) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+
+        let LocalSocketStream::UdSocket(socket) = stream;
+        let fd = socket.as_fd().as_raw_fd();
+        // SAFETY: fd is a valid open socket for the duration of the call.
+        unsafe {
+            libc::shutdown(fd, libc::SHUT_RDWR);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::System::IO::CancelIoEx;
+        use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
+
+        if let LocalSocketStream::NamedPipe(pipe) = stream {
+            let handle = pipe.as_raw_handle();
+            // SAFETY: handle is a valid open pipe handle; null overlapped cancels all.
+            unsafe {
+                CancelIoEx(handle, std::ptr::null());
+                DisconnectNamedPipe(handle);
+            }
+        }
+    }
+}
+
+fn verify_peer_credentials(stream: &LocalSocketStream) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let creds = stream.peer_creds()?;
+        let peer_uid = creds.euid().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot determine IPC peer uid",
+            )
+        })?;
+        let our_uid = current_euid();
+        if peer_uid != our_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("IPC peer uid {peer_uid} does not match current uid {our_uid}"),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let creds = stream.peer_creds()?;
+        let peer_pid = creds.pid().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot determine IPC peer process id",
+            )
+        })?;
+        let peer_sid = process_user_sid_string(peer_pid)?;
+        let our_sid = current_user_sid_string()?;
+        if peer_sid != our_sid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("IPC peer user {peer_sid} does not match current user {our_sid}"),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = stream;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn current_user_sid_string() -> io::Result<String> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: GetCurrentProcess returns a pseudo handle valid for the process.
+    token_user_sid_string(unsafe { GetCurrentProcess() })
+}
+
+#[cfg(windows)]
+fn process_user_sid_string(pid: u32) -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: OpenProcess with a query access right; no handle inheritance.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() || process == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let result = token_user_sid_string(process);
+    // SAFETY: process is an owned handle returned by OpenProcess.
+    unsafe {
+        CloseHandle(process);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn token_user_sid_string(process: windows_sys::Win32::Foundation::HANDLE) -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+
+    // SAFETY: all pointers are valid for the duration of the calls; handles owned
+    // here are closed before returning.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| -> io::Result<String> {
+            let mut needed: u32 = 0;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            if needed == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let token_user = &*(buffer.as_ptr().cast::<TOKEN_USER>());
+            let mut raw_sid: windows_sys::core::PWSTR = std::ptr::null_mut();
+            if ConvertSidToStringSidW(token_user.User.Sid, &mut raw_sid) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut len = 0usize;
+            while *raw_sid.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw_sid, len);
+            let sid = String::from_utf16_lossy(slice);
+            LocalFree(raw_sid as *mut core::ffi::c_void);
+            Ok(sid)
+        })();
+        CloseHandle(token);
+        result
+    }
+}
+
+#[cfg(windows)]
+fn pipe_security_descriptor()
+-> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    let sid = current_user_sid_string()?;
+    let sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
+    let wide = widestring::U16CString::from_str(&sddl).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "security descriptor string contains NUL",
+        )
+    })?;
+    interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(wide.as_ucstr())
+}
+
+fn listener_options() -> io::Result<ListenerOptions<'static>> {
+    let options = ListenerOptions::new().reclaim_name(true);
+    #[cfg(unix)]
+    {
+        use interprocess::os::unix::local_socket::ListenerOptionsExt as _;
+        Ok(options.mode(0o600))
+    }
+    #[cfg(windows)]
+    {
+        use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
+        Ok(options.security_descriptor(pipe_security_descriptor()?))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(options)
+    }
 }
 
 /// Read one newline-terminated line of at most [`MAX_LINE_BYTES`] bytes.
 ///
-/// `pending` keeps bytes read past the previous line across calls. When
-/// `closed` is `Some`, read timeouts are expected and the loop keeps waiting
-/// until either a full line arrives, the peer closes, or `closed` is set.
-fn read_line_limited<R: std::io::Read>(
+/// `pending` keeps bytes read past the previous line across calls. A blocking
+/// reader is expected; interruptions are retried. Timeouts for the client are
+/// enforced by `recv_timeout` on the reader thread's channel instead.
+fn read_line_limited<R: Read>(
     reader: &mut R,
     pending: &mut Vec<u8>,
-    closed: Option<&std::sync::atomic::AtomicBool>,
-) -> std::io::Result<Option<Vec<u8>>> {
+) -> io::Result<Option<Vec<u8>>> {
     let mut chunk = [0u8; READ_CHUNK_BYTES];
     loop {
         if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
@@ -221,32 +588,19 @@ fn read_line_limited<R: std::io::Read>(
                 if pending.is_empty() {
                     return Ok(None);
                 }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
                     "connection closed in the middle of a line",
                 ));
             }
             Ok(n) => pending.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) && closed.is_some() =>
-            {
-                if closed.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-                    return Ok(None);
-                }
-            }
-            Err(e) => return Err(e),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
 }
 
-fn write_json_line<W: std::io::Write, T: serde::Serialize>(
-    writer: &mut W,
-    value: &T,
-) -> std::io::Result<()> {
+fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(value)
         .map_err(|e| invalid_data(format!("cannot serialize message: {e}")))?;
     bytes.push(b'\n');
@@ -254,123 +608,155 @@ fn write_json_line<W: std::io::Write, T: serde::Serialize>(
     writer.flush()
 }
 
-fn parse_server_message(line: &[u8]) -> std::io::Result<ServerMessage> {
+fn parse_server_message(line: &[u8]) -> io::Result<ServerMessage> {
     serde_json::from_slice(line).map_err(|e| invalid_data(format!("invalid server message: {e}")))
 }
 
-const DEFAULT_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+enum ParsedRequest {
+    Request(Request),
+    BadRequest { id: u64, message: String },
+    Close,
+}
 
-/// Blocking client used by the settings app (it runs these on a background thread).
-pub struct Client {
-    stream: interprocess::local_socket::Stream,
+fn parse_request_line(line: &[u8]) -> ParsedRequest {
+    let value: serde_json::Value = match serde_json::from_slice(line) {
+        Ok(value) => value,
+        Err(_) => return ParsedRequest::Close,
+    };
+    let id = value.get("id").and_then(serde_json::Value::as_u64);
+    match serde_json::from_value::<Request>(value) {
+        Ok(request) => ParsedRequest::Request(request),
+        Err(error) => match id {
+            Some(id) => ParsedRequest::BadRequest {
+                id,
+                message: error.to_string(),
+            },
+            None => ParsedRequest::Close,
+        },
+    }
+}
+
+/// Shared low-level connection used by [`Client`] and [`Subscription`].
+struct Connection {
+    stream: Arc<LocalSocketStream>,
+    lines: mpsc::Receiver<io::Result<Vec<u8>>>,
     next_id: u64,
-    pending: Vec<u8>,
-    timeout: Option<std::time::Duration>,
+    timeout: Option<Duration>,
     usable: bool,
 }
 
-impl Client {
-    /// Connect and exchange `Hello`. Errors if the daemon is not running or speaks
-    /// another protocol version.
-    pub fn connect() -> std::io::Result<Self> {
-        let socket = socket_name();
-        let name = socket
-            .as_str()
-            .to_fs_name::<interprocess::local_socket::GenericFilePath>()
-            .map_err(|e| invalid_data(format!("invalid socket name {socket:?}: {e}")))?;
-        let stream = interprocess::local_socket::ConnectOptions::new()
-            .name(name)
-            .connect_sync()?;
-        let mut client = Client {
-            stream,
-            next_id: 1,
-            pending: Vec::new(),
-            timeout: Some(DEFAULT_CLIENT_TIMEOUT),
-            usable: true,
-        };
-        client.apply_timeouts()?;
-        match client.request(RequestBody::Hello {
-            protocol: PROTOCOL_VERSION,
-        })? {
-            Ok(ResponseBody::Hello { protocol, .. }) if protocol == PROTOCOL_VERSION => Ok(client),
-            Ok(ResponseBody::Hello { protocol, .. }) => Err(invalid_data(format!(
-                "protocol version mismatch: daemon speaks {protocol}, client speaks {PROTOCOL_VERSION}"
-            ))),
-            Ok(other) => Err(invalid_data(format!(
-                "unexpected response to Hello: {other:?}"
-            ))),
-            Err(error) => Err(std::io::Error::other(format!(
-                "daemon rejected Hello: {}",
-                error.message
-            ))),
-        }
+impl Drop for Connection {
+    fn drop(&mut self) {
+        shutdown_stream(&self.stream);
     }
+}
 
-    /// Set the read/write timeout used for each request. The default is `Some(10 s)`.
-    /// `None` disables the timeout.
-    ///
-    /// For a long-running request such as `CaptureButton { timeout_ms }` the timeout
-    /// must be larger than `timeout_ms`; callers should set it to `timeout_ms + 2 s`.
-    pub fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        self.timeout = timeout;
-        if self.usable {
-            let _ = self.apply_timeouts();
-        }
-    }
-
-    fn apply_timeouts(&self) -> std::io::Result<()> {
-        self.stream.set_recv_timeout(self.timeout)?;
-        self.stream.set_send_timeout(self.timeout)
-    }
-
-    pub fn request(
-        &mut self,
-        body: RequestBody,
-    ) -> std::io::Result<Result<ResponseBody, IpcError>> {
-        if !self.usable {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "IPC connection is no longer usable after a timeout",
-            ));
-        }
-        if let Err(error) = self.apply_timeouts() {
-            self.usable = false;
+impl Connection {
+    fn connect() -> io::Result<Self> {
+        let socket = prepare_socket_path(false)?;
+        let name = fs_name(&socket)?;
+        let stream = ConnectOptions::new().name(name).connect_sync()?;
+        let stream = Arc::new(stream);
+        if let Err(error) = verify_peer_credentials(&stream) {
+            shutdown_stream(&stream);
             return Err(error);
         }
-        match self.request_inner(body) {
-            Ok(result) => Ok(result),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                self.usable = false;
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("IPC request timed out: {error}"),
-                ))
-            }
+        let lines = spawn_client_reader(stream.clone())?;
+        Ok(Connection {
+            stream,
+            lines,
+            next_id: 1,
+            timeout: Some(DEFAULT_CLIENT_TIMEOUT),
+            usable: true,
+        })
+    }
+
+    fn close(&mut self) {
+        self.usable = false;
+        shutdown_stream(&self.stream);
+    }
+
+    fn request(&mut self, body: RequestBody) -> io::Result<Result<ResponseBody, IpcError>> {
+        if !self.usable {
+            return Err(not_connected());
+        }
+        if self.timeout == Some(Duration::ZERO) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "request timeout must be greater than zero",
+            ));
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        if let Err(error) = write_json_line(&mut &*self.stream, &Request { id, body }) {
+            self.close();
+            return Err(error);
+        }
+        let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
+        let result = self.read_response(id, deadline);
+        match result {
+            Ok(response) => Ok(response),
             Err(error) => {
-                self.usable = false;
-                Err(error)
+                let timed_out = matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                );
+                self.close();
+                if timed_out {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("IPC request timed out: {error}"),
+                    ))
+                } else {
+                    Err(error)
+                }
             }
         }
     }
 
-    fn request_inner(
+    fn read_response(
         &mut self,
-        body: RequestBody,
-    ) -> std::io::Result<Result<ResponseBody, IpcError>> {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        write_json_line(&mut self.stream, &Request { id, body })?;
+        id: u64,
+        deadline: Option<Instant>,
+    ) -> io::Result<Result<ResponseBody, IpcError>> {
         loop {
-            let Some(line) = read_line_limited(&mut self.stream, &mut self.pending, None)? else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "daemon closed the connection",
-                ));
+            let line = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "IPC request timed out",
+                        ));
+                    }
+                    match self
+                        .lines
+                        .recv_timeout(deadline.saturating_duration_since(now))
+                    {
+                        Ok(item) => item?,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "IPC request timed out",
+                            ));
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "daemon closed the connection",
+                            ));
+                        }
+                    }
+                }
+                None => match self.lines.recv() {
+                    Ok(item) => item?,
+                    Err(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "daemon closed the connection",
+                        ));
+                    }
+                },
             };
             match parse_server_message(&line)? {
                 ServerMessage::Event { .. } => continue,
@@ -390,53 +776,209 @@ impl Client {
     }
 }
 
-/// Daemon side. `handler` is called for every request, from the connection's thread.
-/// Events pushed through the returned [`EventBus`] go to every subscribed connection.
+fn spawn_client_reader(
+    stream: Arc<LocalSocketStream>,
+) -> io::Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
+    let (tx, rx) = mpsc::sync_channel(CLIENT_READER_QUEUE_CAPACITY);
+    std::thread::Builder::new()
+        .name("mousecraft-ipc-client-reader".to_string())
+        .spawn(move || {
+            let mut pending = Vec::new();
+            loop {
+                let item = match read_line_limited(&mut &*stream, &mut pending) {
+                    Ok(Some(line)) => Ok(line),
+                    Ok(None) => Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "daemon closed the connection",
+                    )),
+                    Err(error) => Err(error),
+                };
+                let failed = item.is_err();
+                if tx.send(item).is_err() || failed {
+                    break;
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
+/// Blocking client used by the settings app (it runs these on a background thread).
+///
+/// Requests have a read/write deadline (default `Some(10 s)`). A timed-out request
+/// returns `ErrorKind::TimedOut`, closes the connection, and later requests fail
+/// fast with `ErrorKind::NotConnected`.
+pub struct Client {
+    conn: Connection,
+}
+
+impl Client {
+    /// Connect and exchange `Hello`. Errors if the daemon is not running or speaks
+    /// another protocol version.
+    pub fn connect() -> io::Result<Self> {
+        let mut client = Client {
+            conn: Connection::connect()?,
+        };
+        match client.request(RequestBody::Hello {
+            protocol: PROTOCOL_VERSION,
+        })? {
+            Ok(ResponseBody::Hello { protocol, .. }) if protocol == PROTOCOL_VERSION => Ok(client),
+            Ok(ResponseBody::Hello { protocol, .. }) => Err(invalid_data(format!(
+                "protocol version mismatch: daemon speaks {protocol}, client speaks {PROTOCOL_VERSION}"
+            ))),
+            Ok(other) => Err(invalid_data(format!(
+                "unexpected response to Hello: {other:?}"
+            ))),
+            Err(error) => Err(io::Error::other(format!(
+                "daemon rejected Hello: {}",
+                error.message
+            ))),
+        }
+    }
+
+    /// Set the deadline used for each request. The default is `Some(10 s)`;
+    /// `None` disables the timeout.
+    ///
+    /// A zero duration is rejected: requests return `ErrorKind::InvalidInput`
+    /// until a non-zero timeout (or `None`) is set. For a long-running request such
+    /// as `CaptureButton { timeout_ms }` the timeout must be larger than
+    /// `timeout_ms`; callers should set it to `timeout_ms + 2 s`.
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.conn.timeout = timeout;
+    }
+
+    pub fn request(&mut self, body: RequestBody) -> io::Result<Result<ResponseBody, IpcError>> {
+        self.conn.request(body)
+    }
+
+    /// Send `Subscribe` and turn this client into an event [`Subscription`].
+    pub fn subscribe(mut self) -> io::Result<Subscription> {
+        match self.conn.request(RequestBody::Subscribe)? {
+            Ok(ResponseBody::Ok) => Ok(Subscription { conn: self.conn }),
+            Ok(other) => Err(invalid_data(format!(
+                "unexpected response to Subscribe: {other:?}"
+            ))),
+            Err(error) => Err(io::Error::other(format!(
+                "daemon rejected Subscribe: {}",
+                error.message
+            ))),
+        }
+    }
+}
+
+/// Event stream returned by [`Client::subscribe`].
+pub struct Subscription {
+    conn: Connection,
+}
+
+impl Subscription {
+    /// Wait for the next event. Returns `Ok(None)` if `timeout` elapses without an
+    /// event; the subscription remains usable in that case.
+    pub fn recv(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+        if !self.conn.usable {
+            return Err(not_connected());
+        }
+        match self.conn.lines.recv_timeout(timeout) {
+            Ok(Ok(line)) => match parse_server_message(&line) {
+                Ok(ServerMessage::Event { event }) => Ok(Some(event)),
+                Ok(ServerMessage::Response { .. }) => {
+                    self.conn.close();
+                    Err(invalid_data("unexpected response on a subscription"))
+                }
+                Err(error) => {
+                    self.conn.close();
+                    Err(error)
+                }
+            },
+            Ok(Err(error)) => {
+                self.conn.close();
+                Err(error)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.conn.close();
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "daemon closed the connection",
+                ))
+            }
+        }
+    }
+}
+
+/// Daemon side. `handler` is called for every request from the connection's worker
+/// thread. Events pushed through the returned [`EventBus`] go to every subscribed
+/// connection. [`RequestHandler::disconnected`] is called when a connection ends.
 pub trait RequestHandler: Send + Sync + 'static {
-    fn handle(&self, body: RequestBody) -> Result<ResponseBody, IpcError>;
+    fn handle(&self, conn: ConnectionId, body: RequestBody) -> Result<ResponseBody, IpcError>;
+    fn disconnected(&self, _conn: ConnectionId) {}
+}
+
+struct DropNotice {
+    id: u64,
+    closed: Arc<AtomicBool>,
+    on_drop: Arc<dyn Fn() + Send + Sync>,
 }
 
 struct Subscriber {
     id: u64,
-    tx: std::sync::mpsc::SyncSender<ServerMessage>,
-    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: mpsc::SyncSender<ServerMessage>,
+    closed: Arc<AtomicBool>,
+    on_drop: Arc<dyn Fn() + Send + Sync>,
 }
 
 struct EventBusInner {
-    subscribers: std::sync::Mutex<Vec<Subscriber>>,
-    next_id: std::sync::atomic::AtomicU64,
+    subscribers: Mutex<Vec<Subscriber>>,
+    next_id: AtomicU64,
+    dropped_tx: mpsc::Sender<DropNotice>,
 }
 
 #[derive(Clone)]
 pub struct EventBus {
-    inner: std::sync::Arc<EventBusInner>,
+    inner: Arc<EventBusInner>,
 }
 
 impl EventBus {
     fn new() -> Self {
+        let (dropped_tx, dropped_rx) = mpsc::channel::<DropNotice>();
+        let _ = std::thread::Builder::new()
+            .name("mousecraft-ipc-reaper".to_string())
+            .spawn(move || {
+                while let Ok(notice) = dropped_rx.recv() {
+                    log::warn!(
+                        "dropping slow IPC subscriber {} because its event queue is full",
+                        notice.id
+                    );
+                    notice.closed.store(true, Ordering::Release);
+                    (notice.on_drop)();
+                }
+            });
         EventBus {
-            inner: std::sync::Arc::new(EventBusInner {
-                subscribers: std::sync::Mutex::new(Vec::new()),
-                next_id: std::sync::atomic::AtomicU64::new(1),
+            inner: Arc::new(EventBusInner {
+                subscribers: Mutex::new(Vec::new()),
+                next_id: AtomicU64::new(1),
+                dropped_tx,
             }),
         }
     }
 
     fn subscribe(
         &self,
-        tx: std::sync::mpsc::SyncSender<ServerMessage>,
-        closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tx: mpsc::SyncSender<ServerMessage>,
+        closed: Arc<AtomicBool>,
+        on_drop: Arc<dyn Fn() + Send + Sync>,
     ) -> u64 {
-        let id = self
-            .inner
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let mut subscribers = self
             .inner
             .subscribers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        subscribers.push(Subscriber { id, tx, closed });
+        subscribers.push(Subscriber {
+            id,
+            tx,
+            closed,
+            on_drop,
+        });
         id
     }
 
@@ -449,58 +991,94 @@ impl EventBus {
         subscribers.retain(|subscriber| subscriber.id != id);
     }
 
+    /// Fan out `event` to every subscriber without blocking. This is called from the
+    /// input hook path under the daemon's Hooks lock, so it only does `try_send` and
+    /// never logs or performs blocking calls while holding the subscribers lock.
     pub fn publish(&self, event: Event) {
-        use std::sync::atomic::Ordering;
-        use std::sync::mpsc::TrySendError;
-
-        let mut subscribers = self
-            .inner
-            .subscribers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        subscribers.retain(|subscriber| {
-            match subscriber.tx.try_send(ServerMessage::Event {
-                event: event.clone(),
-            }) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_)) => {
-                    log::warn!(
-                        "dropping slow IPC subscriber {} because its event queue is full",
-                        subscriber.id
-                    );
-                    subscriber.closed.store(true, Ordering::Release);
-                    false
+        let dropped = {
+            let mut subscribers = self
+                .inner
+                .subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut dropped = Vec::new();
+            subscribers.retain(|subscriber| {
+                match subscriber.tx.try_send(ServerMessage::Event {
+                    event: event.clone(),
+                }) {
+                    Ok(()) => true,
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        subscriber.closed.store(true, Ordering::Release);
+                        dropped.push(DropNotice {
+                            id: subscriber.id,
+                            closed: subscriber.closed.clone(),
+                            on_drop: subscriber.on_drop.clone(),
+                        });
+                        false
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => false,
                 }
-                Err(TrySendError::Disconnected(_)) => false,
-            }
-        });
+            });
+            dropped
+        };
+        for notice in dropped {
+            let _ = self.inner.dropped_tx.send(notice);
+        }
+    }
+}
+
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// Bind the socket and serve on background threads. Fails if another daemon is
 /// already listening (a stale Unix socket file with no listener is replaced).
-pub fn serve(handler: std::sync::Arc<dyn RequestHandler>) -> std::io::Result<EventBus> {
-    let listener = create_listener()?;
+pub fn serve(handler: Arc<dyn RequestHandler>) -> io::Result<EventBus> {
+    let (listener, lock_file) = create_listener()?;
     let bus = EventBus::new();
+    let accept_handler = handler.clone();
     let accept_bus = bus.clone();
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let next_connection_id = Arc::new(AtomicU64::new(1));
     std::thread::Builder::new()
         .name("mousecraft-ipc-accept".to_string())
         .spawn(move || {
+            let _lock_file = lock_file;
             for connection in listener.incoming() {
                 match connection {
                     Ok(stream) => {
-                        let handler = handler.clone();
+                        let current = active_connections.fetch_add(1, Ordering::SeqCst);
+                        if current >= MAX_CONNECTIONS {
+                            active_connections.fetch_sub(1, Ordering::SeqCst);
+                            log::warn!(
+                                "refusing IPC connection: limit of {MAX_CONNECTIONS} active connections reached"
+                            );
+                            shutdown_stream(&stream);
+                            continue;
+                        }
+                        let guard = ActiveConnectionGuard(active_connections.clone());
+                        let connection_id = ConnectionId(
+                            next_connection_id.fetch_add(1, Ordering::Relaxed),
+                        );
+                        let handler = accept_handler.clone();
                         let bus = accept_bus.clone();
                         let spawned = std::thread::Builder::new()
                             .name("mousecraft-ipc-connection".to_string())
-                            .spawn(move || handle_connection(stream, handler, bus));
+                            .spawn(move || {
+                                let _guard = guard;
+                                handle_connection(stream, handler, bus, connection_id);
+                            });
                         if let Err(error) = spawned {
                             log::error!("cannot spawn IPC connection thread: {error}");
                         }
                     }
                     Err(error) => {
                         log::warn!("IPC accept failed: {error}");
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
@@ -508,44 +1086,50 @@ pub fn serve(handler: std::sync::Arc<dyn RequestHandler>) -> std::io::Result<Eve
     Ok(bus)
 }
 
-fn listener_options() -> interprocess::local_socket::ListenerOptions<'static> {
-    let options = interprocess::local_socket::ListenerOptions::new().reclaim_name(true);
+fn create_listener() -> io::Result<(Listener, Option<std::fs::File>)> {
+    let socket = prepare_socket_path(true)?;
     #[cfg(unix)]
-    let options = {
-        use interprocess::os::unix::local_socket::ListenerOptionsExt as _;
-        options.mode(0o600)
-    };
-    options
-}
+    let lock_file = Some(acquire_socket_lock(&socket)?);
+    #[cfg(not(unix))]
+    let lock_file = None;
 
-fn fs_name(path: &str) -> std::io::Result<interprocess::local_socket::Name<'_>> {
-    path.to_fs_name::<interprocess::local_socket::GenericFilePath>()
-        .map_err(|e| invalid_data(format!("invalid socket name {path:?}: {e}")))
-}
-
-fn create_listener() -> std::io::Result<interprocess::local_socket::Listener> {
-    let socket = socket_name();
     let name = fs_name(&socket)?;
-    let listener = match listener_options().name(name).create_sync() {
+    let listener = match listener_options()?.name(name).create_sync() {
         Ok(listener) => listener,
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
             #[cfg(unix)]
             {
-                if !stale_socket_can_be_replaced(&socket) {
-                    return Err(error);
+                match classify_socket_path(&socket) {
+                    SocketPathState::Stale => {
+                        match std::fs::remove_file(&socket) {
+                            Ok(()) => {}
+                            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {
+                            }
+                            Err(remove_error) => return Err(remove_error),
+                        }
+                        let name = fs_name(&socket)?;
+                        listener_options()?.name(name).create_sync()?
+                    }
+                    SocketPathState::NotSocket => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("IPC socket path {socket} exists and is not a socket"),
+                        ));
+                    }
+                    SocketPathState::Live => return Err(error),
                 }
-                match std::fs::remove_file(&socket) {
-                    Ok(()) => {}
-                    Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(remove_error) => return Err(remove_error),
-                }
-                let name = fs_name(&socket)?;
-                listener_options().name(name).create_sync()?
             }
             #[cfg(not(unix))]
             {
                 return Err(error);
             }
+        }
+        #[cfg(windows)]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("another mousecraftd is already listening on {socket}"),
+            ));
         }
         Err(error) => return Err(error),
     };
@@ -554,40 +1138,81 @@ fn create_listener() -> std::io::Result<interprocess::local_socket::Listener> {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     }
-    Ok(listener)
+    Ok((listener, lock_file))
 }
 
 #[cfg(unix)]
-fn stale_socket_can_be_replaced(path: &str) -> bool {
+fn acquire_socket_lock(socket: &str) -> io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let lock_path = format!("{socket}.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    loop {
+        // SAFETY: file owns a valid open file descriptor for the call.
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result == 0 {
+            return Ok(file);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() == io::ErrorKind::WouldBlock
+            || error.raw_os_error() == Some(libc::EAGAIN)
+            || error.raw_os_error() == Some(libc::EWOULDBLOCK)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("another mousecraftd is already running (lock {lock_path} is held)"),
+            ));
+        }
+        return Err(error);
+    }
+}
+
+#[cfg(unix)]
+enum SocketPathState {
+    Stale,
+    Live,
+    NotSocket,
+}
+
+#[cfg(unix)]
+fn classify_socket_path(path: &str) -> SocketPathState {
     use std::os::unix::fs::FileTypeExt as _;
 
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return SocketPathState::Stale,
+        Err(_) => return SocketPathState::Live,
     };
     if !metadata.file_type().is_socket() {
-        return false;
+        return SocketPathState::NotSocket;
     }
-    socket_accepts_connection(path) == Some(false)
+    match socket_accepts_connection(path) {
+        Some(false) => SocketPathState::Stale,
+        _ => SocketPathState::Live,
+    }
 }
 
 #[cfg(unix)]
 fn socket_accepts_connection(path: &str) -> Option<bool> {
-    use interprocess::local_socket::GenericFilePath;
-
-    let name = path.to_fs_name::<GenericFilePath>().ok()?;
-    match interprocess::local_socket::ConnectOptions::new()
-        .name(name)
-        .connect_sync()
-    {
+    let name = fs_name(path).ok()?;
+    match ConnectOptions::new().name(name).connect_sync() {
         Ok(_stream) => Some(true),
         Err(error)
             if matches!(
                 error.kind(),
-                std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::TimedOut
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::TimedOut
             ) =>
         {
             Some(false)
@@ -597,19 +1222,23 @@ fn socket_accepts_connection(path: &str) -> Option<bool> {
 }
 
 fn handle_connection(
-    stream: interprocess::local_socket::Stream,
-    handler: std::sync::Arc<dyn RequestHandler>,
+    stream: LocalSocketStream,
+    handler: Arc<dyn RequestHandler>,
     bus: EventBus,
+    conn_id: ConnectionId,
 ) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
-
     let stream = Arc::new(stream);
-    let _ = stream.set_recv_timeout(Some(CONNECTION_READ_TIMEOUT));
-    let _ = stream.set_send_timeout(Some(CONNECTION_WRITE_TIMEOUT));
+    if let Err(error) = verify_peer_credentials(&stream) {
+        log::warn!("dropping IPC connection {conn_id:?}: {error}");
+        shutdown_stream(&stream);
+        handler.disconnected(conn_id);
+        return;
+    }
 
-    let (tx, rx) = mpsc::sync_channel::<ServerMessage>(CONNECTION_QUEUE_CAPACITY);
     let closed = Arc::new(AtomicBool::new(false));
+    let (out_tx, out_rx) = mpsc::sync_channel::<ServerMessage>(CONNECTION_QUEUE_CAPACITY);
+    let (req_tx, req_rx) = mpsc::sync_channel::<Request>(REQUEST_QUEUE_CAPACITY);
+    let subscription: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
 
     let writer_stream = stream.clone();
     let writer_closed = closed.clone();
@@ -617,14 +1246,15 @@ fn handle_connection(
         .name("mousecraft-ipc-writer".to_string())
         .spawn(move || {
             while !writer_closed.load(Ordering::Acquire) {
-                match rx.recv_timeout(CONNECTION_READ_TIMEOUT) {
+                match out_rx.recv_timeout(WRITER_POLL_INTERVAL) {
                     Ok(message) => {
                         if writer_closed.load(Ordering::Acquire) {
                             break;
                         }
                         if let Err(error) = write_json_line(&mut &*writer_stream, &message) {
-                            log::debug!("IPC write failed: {error}");
+                            log::debug!("IPC write to {conn_id:?} failed: {error}");
                             writer_closed.store(true, Ordering::Release);
+                            shutdown_stream(&writer_stream);
                             break;
                         }
                     }
@@ -635,538 +1265,120 @@ fn handle_connection(
         })
         .ok();
 
+    let worker_handler = handler.clone();
+    let worker_bus = bus.clone();
+    let worker_out = out_tx.clone();
+    let worker_closed = closed.clone();
+    let worker_stream = stream.clone();
+    let worker_subscription = subscription.clone();
+    let worker = std::thread::Builder::new()
+        .name("mousecraft-ipc-worker".to_string())
+        .spawn(move || {
+            for request in req_rx {
+                let is_subscribe = matches!(&request.body, RequestBody::Subscribe);
+                let result = worker_handler.handle(conn_id, request.body);
+                if is_subscribe && result.is_ok() && !worker_closed.load(Ordering::Acquire) {
+                    let drop_stream = worker_stream.clone();
+                    let on_drop: Arc<dyn Fn() + Send + Sync> =
+                        Arc::new(move || shutdown_stream(&drop_stream));
+                    let mut guard = worker_subscription
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.is_none() {
+                        let sub_id = worker_bus.subscribe(
+                            worker_out.clone(),
+                            worker_closed.clone(),
+                            on_drop,
+                        );
+                        if worker_closed.load(Ordering::Acquire) {
+                            worker_bus.unsubscribe(sub_id);
+                        } else {
+                            *guard = Some(sub_id);
+                        }
+                    }
+                }
+                let response = ServerMessage::Response {
+                    id: request.id,
+                    result,
+                };
+                match worker_out.try_send(response) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        log::warn!(
+                            "dropping IPC connection {conn_id:?} whose outbound queue is full"
+                        );
+                        worker_closed.store(true, Ordering::Release);
+                        shutdown_stream(&worker_stream);
+                        break;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
+                }
+            }
+        })
+        .ok();
+
     let mut pending = Vec::new();
-    let mut subscription: Option<u64> = None;
     loop {
         if closed.load(Ordering::Acquire) {
             break;
         }
-        let line = match read_line_limited(&mut &*stream, &mut pending, Some(&closed)) {
+        let line = match read_line_limited(&mut &*stream, &mut pending) {
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(error) => {
-                log::debug!("IPC read failed: {error}");
+                log::debug!("IPC read on {conn_id:?} failed: {error}");
                 break;
             }
         };
-        let request: Request = match serde_json::from_slice(&line) {
-            Ok(request) => request,
-            Err(error) => {
-                log::warn!("invalid IPC request: {error}");
+        match parse_request_line(&line) {
+            ParsedRequest::Request(request) => match req_tx.try_send(request) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    log::warn!(
+                        "dropping IPC connection {conn_id:?} with too many pipelined requests"
+                    );
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => break,
+            },
+            ParsedRequest::BadRequest { id, message } => {
+                let response = ServerMessage::Response {
+                    id,
+                    result: Err(IpcError {
+                        code: ErrorCode::BadRequest,
+                        message,
+                    }),
+                };
+                match out_tx.try_send(response) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => break,
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
+                }
+            }
+            ParsedRequest::Close => {
+                log::debug!("closing IPC connection {conn_id:?}: unparseable request line");
                 break;
             }
-        };
-        let is_subscribe = matches!(request.body, RequestBody::Subscribe);
-        let result = handler.handle(request.body);
-        if is_subscribe && result.is_ok() && subscription.is_none() {
-            subscription = Some(bus.subscribe(tx.clone(), closed.clone()));
-        }
-        let response = ServerMessage::Response {
-            id: request.id,
-            result,
-        };
-        match tx.try_send(response) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => {
-                log::warn!("dropping IPC connection whose outbound queue is full");
-                closed.store(true, Ordering::Release);
-                break;
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => break,
         }
     }
+
     closed.store(true, Ordering::Release);
-    if let Some(id) = subscription {
+    shutdown_stream(&stream);
+    handler.disconnected(conn_id);
+    if let Some(id) = subscription
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
         bus.unsubscribe(id);
     }
-    drop(tx);
+    drop(req_tx);
+    drop(out_tx);
     if let Some(writer) = writer {
         let _ = writer.join();
     }
+    let _ = worker;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-    static UNIQUE: AtomicU64 = AtomicU64::new(0);
-
-    fn sample_config() -> Config {
-        let mut config = Config::default();
-        config.profiles[0].layers[0]
-            .bindings
-            .insert(Button::Back, mousecraft_core::Action::Disabled);
-        config.validate().unwrap();
-        config
-    }
-
-    fn sample_status() -> Status {
-        Status {
-            daemon_version: "0.1.0".into(),
-            paused: false,
-            active_profile: "Default".into(),
-            active_layer: 1,
-            active_app: Some(AppInfo {
-                process_name: "firefox".into(),
-                window_class: Some("firefox".into()),
-                title: Some("Example".into()),
-            }),
-            grabbed_devices: vec!["Mouse".into()],
-            app_detection: true,
-            warnings: vec!["warning".into()],
-            config_error: Some("bad config".into()),
-        }
-    }
-
-    fn sample_request_bodies() -> Vec<RequestBody> {
-        vec![
-            RequestBody::Hello {
-                protocol: PROTOCOL_VERSION,
-            },
-            RequestBody::GetStatus,
-            RequestBody::GetConfig,
-            RequestBody::SetConfig {
-                config: sample_config(),
-            },
-            RequestBody::SetPaused { paused: true },
-            RequestBody::ListDevices,
-            RequestBody::RecentApps,
-            RequestBody::CaptureButton { timeout_ms: 500 },
-            RequestBody::Subscribe,
-        ]
-    }
-
-    fn sample_response_bodies() -> Vec<ResponseBody> {
-        vec![
-            ResponseBody::Hello {
-                protocol: PROTOCOL_VERSION,
-                daemon_version: "0.1.0".into(),
-            },
-            ResponseBody::Status(sample_status()),
-            ResponseBody::Config {
-                config: sample_config(),
-            },
-            ResponseBody::Ok,
-            ResponseBody::Devices {
-                devices: vec![DeviceInfo {
-                    name: "Mouse".into(),
-                    path: "/dev/input/event0".into(),
-                    vendor_id: 0x1234,
-                    product_id: 0x5678,
-                    grabbed: true,
-                }],
-            },
-            ResponseBody::RecentApps {
-                apps: vec![AppInfo {
-                    process_name: "firefox".into(),
-                    window_class: None,
-                    title: None,
-                }],
-            },
-            ResponseBody::Captured {
-                button: Some(Button::Back),
-            },
-            ResponseBody::Captured { button: None },
-        ]
-    }
-
-    #[test]
-    fn request_and_response_bodies_roundtrip_json() {
-        for body in sample_request_bodies() {
-            let text = serde_json::to_string(&body).unwrap();
-            let parsed: RequestBody = serde_json::from_str(&text).unwrap();
-            assert_eq!(parsed, body, "round-trip failed for {text}");
-        }
-        for body in sample_response_bodies() {
-            let text = serde_json::to_string(&body).unwrap();
-            let parsed: ResponseBody = serde_json::from_str(&text).unwrap();
-            assert_eq!(parsed, body, "round-trip failed for {text}");
-        }
-        for code in [
-            ErrorCode::InvalidConfig,
-            ErrorCode::Io,
-            ErrorCode::Unsupported,
-            ErrorCode::BadRequest,
-            ErrorCode::Busy,
-            ErrorCode::Internal,
-        ] {
-            let error = IpcError {
-                code,
-                message: "failure".into(),
-            };
-            let text = serde_json::to_string(&error).unwrap();
-            let parsed: IpcError = serde_json::from_str(&text).unwrap();
-            assert_eq!(parsed, error);
-        }
-        let mut value = serde_json::to_value(sample_status()).unwrap();
-        value.as_object_mut().unwrap().remove("config_error");
-        let old_status: Status = serde_json::from_value(value).unwrap();
-        assert_eq!(old_status.config_error, None);
-    }
-
-    #[test]
-    fn events_and_messages_roundtrip_json() {
-        let events = [
-            Event::Status(sample_status()),
-            Event::ActiveApp {
-                app: AppInfo {
-                    process_name: "kitty".into(),
-                    window_class: Some("kitty".into()),
-                    title: Some("shell".into()),
-                },
-            },
-            Event::ConfigChanged,
-        ];
-        for event in events {
-            let text = serde_json::to_string(&event).unwrap();
-            let parsed: Event = serde_json::from_str(&text).unwrap();
-            assert_eq!(parsed, event);
-        }
-        let request = Request {
-            id: 42,
-            body: RequestBody::GetStatus,
-        };
-        let text = serde_json::to_string(&request).unwrap();
-        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
-        for message in [
-            ServerMessage::Response {
-                id: 42,
-                result: Ok(ResponseBody::Ok),
-            },
-            ServerMessage::Response {
-                id: 42,
-                result: Err(IpcError {
-                    code: ErrorCode::BadRequest,
-                    message: "bad".into(),
-                }),
-            },
-            ServerMessage::Event {
-                event: Event::ConfigChanged,
-            },
-        ] {
-            let text = serde_json::to_string(&message).unwrap();
-            assert_eq!(
-                serde_json::from_str::<ServerMessage>(&text).unwrap(),
-                message
-            );
-        }
-    }
-
-    fn unique_socket_path(tag: &str) -> String {
-        let n = UNIQUE.fetch_add(1, Ordering::Relaxed);
-        #[cfg(unix)]
-        {
-            let dir = std::env::temp_dir().join(format!(
-                "mousecraft-ipc-test-{}-{tag}-{n}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            dir.join("mousecraft.sock").to_string_lossy().into_owned()
-        }
-        #[cfg(windows)]
-        {
-            format!(r"\\.\pipe\mousecraft-test-{}-{tag}-{n}", std::process::id())
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = tag;
-            format!("mousecraft-test-{}-{n}.sock", std::process::id())
-        }
-    }
-
-    struct SocketEnv {
-        _guard: std::sync::MutexGuard<'static, ()>,
-        path: String,
-    }
-
-    impl SocketEnv {
-        fn new(tag: &str) -> Self {
-            let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let path = unique_socket_path(tag);
-            // SAFETY: all tests that touch environment variables hold TEST_LOCK.
-            unsafe {
-                std::env::set_var("MOUSECRAFT_SOCKET", &path);
-            }
-            SocketEnv {
-                _guard: guard,
-                path,
-            }
-        }
-    }
-
-    impl Drop for SocketEnv {
-        fn drop(&mut self) {
-            // SAFETY: the TEST_LOCK guard is still held until after this drop body.
-            unsafe {
-                std::env::remove_var("MOUSECRAFT_SOCKET");
-            }
-            #[cfg(unix)]
-            if let Some(parent) = std::path::Path::new(&self.path).parent() {
-                let _ = std::fs::remove_dir_all(parent);
-            }
-        }
-    }
-
-    struct TestHandler;
-
-    impl RequestHandler for TestHandler {
-        fn handle(&self, body: RequestBody) -> Result<ResponseBody, IpcError> {
-            match body {
-                RequestBody::Hello { protocol } => {
-                    if protocol == PROTOCOL_VERSION {
-                        Ok(ResponseBody::Hello {
-                            protocol: PROTOCOL_VERSION,
-                            daemon_version: "test".into(),
-                        })
-                    } else {
-                        Err(IpcError {
-                            code: ErrorCode::Unsupported,
-                            message: format!("unsupported protocol {protocol}"),
-                        })
-                    }
-                }
-                RequestBody::GetStatus => Ok(ResponseBody::Status(sample_status())),
-                RequestBody::GetConfig => Ok(ResponseBody::Config {
-                    config: sample_config(),
-                }),
-                RequestBody::SetConfig { config } => {
-                    config.validate().map_err(|e| IpcError {
-                        code: ErrorCode::InvalidConfig,
-                        message: e.to_string(),
-                    })?;
-                    Ok(ResponseBody::Ok)
-                }
-                RequestBody::SetPaused { paused } => {
-                    let mut status = sample_status();
-                    status.paused = paused;
-                    Ok(ResponseBody::Status(status))
-                }
-                RequestBody::ListDevices => Ok(ResponseBody::Devices { devices: vec![] }),
-                RequestBody::RecentApps => Ok(ResponseBody::RecentApps { apps: vec![] }),
-                RequestBody::CaptureButton { timeout_ms } => Ok(ResponseBody::Captured {
-                    button: (timeout_ms > 0).then_some(Button::Forward),
-                }),
-                RequestBody::Subscribe => Ok(ResponseBody::Ok),
-            }
-        }
-    }
-
-    struct SlowStatusHandler {
-        delay: std::time::Duration,
-    }
-
-    impl RequestHandler for SlowStatusHandler {
-        fn handle(&self, body: RequestBody) -> Result<ResponseBody, IpcError> {
-            if matches!(&body, RequestBody::GetStatus) {
-                std::thread::sleep(self.delay);
-            }
-            RequestHandler::handle(&TestHandler, body)
-        }
-    }
-
-    #[test]
-    fn client_timeout_returns_timed_out_and_disables_connection() {
-        let _env = SocketEnv::new("timeout");
-        let _bus = serve(Arc::new(SlowStatusHandler {
-            delay: std::time::Duration::from_millis(700),
-        }))
-        .unwrap();
-        let mut client = Client::connect().unwrap();
-        client.set_timeout(Some(std::time::Duration::from_millis(50)));
-        let start = std::time::Instant::now();
-        let error = client.request(RequestBody::GetStatus).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(start.elapsed() < std::time::Duration::from_millis(600));
-        let start = std::time::Instant::now();
-        let error = client.request(RequestBody::GetStatus).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
-        assert!(start.elapsed() < std::time::Duration::from_millis(200));
-    }
-
-    #[test]
-    fn client_server_roundtrip_over_real_socket() {
-        let env = SocketEnv::new("roundtrip");
-        let _bus = serve(Arc::new(TestHandler)).expect("serve should bind");
-        let mut client = Client::connect().expect("client should connect");
-        let result = client.request(RequestBody::GetStatus).unwrap().unwrap();
-        assert_eq!(result, ResponseBody::Status(sample_status()));
-        let result = client
-            .request(RequestBody::SetPaused { paused: true })
-            .unwrap()
-            .unwrap();
-        match result {
-            ResponseBody::Status(status) => assert!(status.paused),
-            other => panic!("unexpected response {other:?}"),
-        }
-        let timeout_ms = 10;
-        client.set_timeout(Some(std::time::Duration::from_millis(
-            u64::from(timeout_ms) + 2_000,
-        )));
-        let result = client
-            .request(RequestBody::CaptureButton { timeout_ms })
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            result,
-            ResponseBody::Captured {
-                button: Some(Button::Forward)
-            }
-        );
-        assert_eq!(env.path, socket_name());
-    }
-
-    #[test]
-    fn stale_socket_is_replaced() {
-        #[cfg(unix)]
-        {
-            use interprocess::local_socket::GenericFilePath;
-
-            let env = SocketEnv::new("stale");
-            let name = env.path.as_str().to_fs_name::<GenericFilePath>().unwrap();
-            drop(
-                interprocess::local_socket::ListenerOptions::new()
-                    .name(name)
-                    .reclaim_name(false)
-                    .create_sync()
-                    .unwrap(),
-            );
-            assert!(std::path::Path::new(&env.path).exists());
-            let _bus = serve(Arc::new(TestHandler)).expect("stale socket should be replaced");
-            let mut client = Client::connect().expect("client should connect");
-            let result = client.request(RequestBody::GetStatus).unwrap().unwrap();
-            assert_eq!(result, ResponseBody::Status(sample_status()));
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&env.path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-    }
-
-    #[test]
-    fn second_serve_fails_while_first_is_running() {
-        let _env = SocketEnv::new("second");
-        let _first = serve(Arc::new(TestHandler)).expect("first serve should bind");
-        let error = match serve(Arc::new(TestHandler)) {
-            Ok(_) => panic!("second serve must fail"),
-            Err(error) => error,
-        };
-        #[cfg(unix)]
-        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
-        let _ = error;
-    }
-
-    #[test]
-    fn subscribe_receives_published_events() {
-        let env = SocketEnv::new("subscribe");
-        let bus = serve(Arc::new(TestHandler)).unwrap();
-        let name = env
-            .path
-            .as_str()
-            .to_fs_name::<interprocess::local_socket::GenericFilePath>()
-            .unwrap();
-        let mut stream = interprocess::local_socket::ConnectOptions::new()
-            .name(name)
-            .connect_sync()
-            .unwrap();
-        write_json_line(
-            &mut stream,
-            &Request {
-                id: 7,
-                body: RequestBody::Subscribe,
-            },
-        )
-        .unwrap();
-        let mut pending = Vec::new();
-        let line = read_line_limited(&mut stream, &mut pending, None)
-            .unwrap()
-            .unwrap();
-        match parse_server_message(&line).unwrap() {
-            ServerMessage::Response { id, result } => {
-                assert_eq!(id, 7);
-                assert_eq!(result, Ok(ResponseBody::Ok));
-            }
-            other => panic!("unexpected message {other:?}"),
-        }
-        bus.publish(Event::ConfigChanged);
-        let line = read_line_limited(&mut stream, &mut pending, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            parse_server_message(&line).unwrap(),
-            ServerMessage::Event {
-                event: Event::ConfigChanged
-            }
-        );
-    }
-
-    #[test]
-    fn slow_subscriber_is_dropped_without_blocking_others() {
-        let bus = EventBus::new();
-        let (slow_tx, slow_rx) = mpsc::sync_channel(2);
-        let slow_closed = Arc::new(AtomicBool::new(false));
-        let slow_id = bus.subscribe(slow_tx, slow_closed.clone());
-        let (fast_tx, fast_rx) = mpsc::sync_channel(16);
-        let fast_closed = Arc::new(AtomicBool::new(false));
-        let _fast_id = bus.subscribe(fast_tx, fast_closed.clone());
-
-        bus.publish(Event::ConfigChanged);
-        bus.publish(Event::ConfigChanged);
-        bus.publish(Event::ConfigChanged);
-
-        assert!(slow_closed.load(Ordering::Acquire));
-        assert!(!fast_closed.load(Ordering::Acquire));
-        assert_eq!(
-            {
-                let subscribers = bus.inner.subscribers.lock().unwrap();
-                subscribers.iter().map(|s| s.id).collect::<Vec<_>>()
-            },
-            vec![_fast_id]
-        );
-        assert_ne!(slow_id, _fast_id);
-        // Slow queue holds the first two events; the third dropped the subscriber.
-        assert_eq!(
-            slow_rx.try_recv().unwrap(),
-            ServerMessage::Event {
-                event: Event::ConfigChanged
-            }
-        );
-        assert_eq!(
-            slow_rx.try_recv().unwrap(),
-            ServerMessage::Event {
-                event: Event::ConfigChanged
-            }
-        );
-        assert!(slow_rx.try_iter().next().is_none());
-        // Fast subscriber got all three.
-        let received: Vec<_> = fast_rx.try_iter().collect();
-        assert_eq!(received.len(), 3);
-    }
-
-    #[test]
-    fn oversized_line_is_rejected() {
-        let env = SocketEnv::new("oversize");
-        let _bus = serve(Arc::new(TestHandler)).unwrap();
-        let name = env
-            .path
-            .as_str()
-            .to_fs_name::<interprocess::local_socket::GenericFilePath>()
-            .unwrap();
-        let mut stream = interprocess::local_socket::ConnectOptions::new()
-            .name(name)
-            .connect_sync()
-            .unwrap();
-        let mut huge = vec![b'x'; MAX_LINE_BYTES + 1];
-        huge.push(b'\n');
-        let _ = stream.write_all(&huge);
-        let mut pending = Vec::new();
-        // Pin a read timeout so a broken server cannot hang the test.
-        stream
-            .set_recv_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
-        let result = read_line_limited(&mut stream, &mut pending, None);
-        assert!(result.is_err() || matches!(result, Ok(None)));
-    }
-}
+mod tests;

@@ -1,6 +1,7 @@
 //! Shared daemon state: the engine, capture slot, recent apps, backend handle and
 //! the `Hooks` implementation used by the platform backend.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -9,16 +10,22 @@ use std::time::{Duration, Instant};
 use mousecraft_core::{
     AppInfo, Button, Disposition, Engine, InputEvent, OutputEvent, Timestamp, WheelAxis,
 };
-use mousecraft_ipc::{Event, EventBus, Status};
+use mousecraft_ipc::{ConnectionId, Event, EventBus, Status};
 use mousecraft_platform::{Control, DeviceDescriptor, Hooks};
 
 pub const MAX_RECENT_APPS: usize = 30;
+pub const MAX_CAPTURE_TIMEOUT_MS: u32 = 30_000;
+
+pub fn clamp_capture_timeout(timeout_ms: u32) -> u32 {
+    timeout_ms.min(MAX_CAPTURE_TIMEOUT_MS)
+}
 
 /// One in-flight `CaptureButton` request.
 #[derive(Debug, Default)]
 struct CaptureState {
-    active: bool,
+    active: Option<ConnectionId>,
     completed: bool,
+    cancelled: bool,
     button: Option<Button>,
 }
 
@@ -46,7 +53,7 @@ impl Capture {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.active && !state.completed {
+        if state.active.is_some() && !state.completed && !state.cancelled {
             state.button = Some(button);
             state.completed = true;
             self.changed.notify_all();
@@ -62,32 +69,47 @@ impl Capture {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .active
+            .is_some()
     }
 
-    /// Wait for the next press, or `None` after `timeout_ms`.
-    pub fn wait(&self, timeout_ms: u32) -> Result<Option<Button>, CaptureError> {
+    /// Wait for the next press, or `None` after the clamped `timeout_ms` or when
+    /// the owning connection disconnects.
+    pub fn wait(
+        &self,
+        conn: ConnectionId,
+        timeout_ms: u32,
+    ) -> Result<Option<Button>, CaptureError> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.active {
+        if state.active.is_some() {
             return Err(CaptureError::Busy);
         }
-        state.active = true;
+        state.active = Some(conn);
         state.completed = false;
+        state.cancelled = false;
         state.button = None;
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let timeout_ms = clamp_capture_timeout(timeout_ms);
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         loop {
             if state.completed {
                 let button = state.button.take();
-                state.active = false;
+                state.active = None;
                 state.completed = false;
+                state.cancelled = false;
                 return Ok(button);
+            }
+            if state.cancelled {
+                state.active = None;
+                state.completed = false;
+                state.cancelled = false;
+                return Ok(None);
             }
             let now = Instant::now();
             if now >= deadline {
-                state.active = false;
+                state.active = None;
                 return Ok(None);
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -96,6 +118,21 @@ impl Capture {
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = guard;
+        }
+    }
+
+    /// Cancel a capture owned by `conn`, returning whether one was cancelled.
+    pub fn cancel_for_connection(&self, conn: ConnectionId) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.active == Some(conn) {
+            state.cancelled = true;
+            self.changed.notify_all();
+            true
+        } else {
+            false
         }
     }
 }
@@ -112,6 +149,7 @@ pub struct Shared {
     control: Mutex<Option<Arc<dyn Control>>>,
     started: Instant,
     pub shutdown_started: AtomicBool,
+    shutdown_done: AtomicBool,
 }
 
 impl Shared {
@@ -127,6 +165,7 @@ impl Shared {
             control: Mutex::new(None),
             started: Instant::now(),
             shutdown_started: AtomicBool::new(false),
+            shutdown_done: AtomicBool::new(false),
         })
     }
 
@@ -247,24 +286,72 @@ fn app_key(app: &AppInfo) -> (String, Option<String>) {
     )
 }
 
-/// Ask the backend to shut down, at most once.
-pub fn request_shutdown(shared: &Shared) {
+/// Ask the backend to shut down, at most once. Under the Hooks lock this pauses
+/// the engine, injects the release events, and then shuts the backend down.
+pub fn request_shutdown(shared: &Shared, hooks: &Mutex<DaemonHooks>) {
     if shared.shutdown_started.swap(true, Ordering::SeqCst) {
         return;
     }
     if let Some(control) = shared.control() {
-        control.shutdown();
+        shutdown_with_control(shared, hooks, &control);
     }
+}
+
+/// Release everything the engine holds under the Hooks lock, inject the releases,
+/// and ask the backend to stop. Used by `request_shutdown` and by the `on_ready`
+/// path when a signal arrived before the backend control existed.
+pub fn shutdown_with_control(
+    shared: &Shared,
+    hooks: &Mutex<DaemonHooks>,
+    control: &Arc<dyn Control>,
+) {
+    if shared.shutdown_done.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut hooks = hooks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let releases = hooks.set_paused(true, shared.now());
+    control.inject(releases);
+    control.shutdown();
 }
 
 /// `Hooks` implementation wrapping the engine plus capture and app tracking.
 pub struct DaemonHooks {
     shared: Arc<Shared>,
+    swallow_up: BTreeSet<Button>,
 }
 
 impl DaemonHooks {
     pub fn new(shared: Arc<Shared>) -> Self {
-        DaemonHooks { shared }
+        DaemonHooks {
+            shared,
+            swallow_up: BTreeSet::new(),
+        }
+    }
+
+    /// Replace the config while the caller holds the Hooks lock.
+    pub fn set_config(
+        &mut self,
+        config: mousecraft_core::Config,
+        now: Timestamp,
+    ) -> Vec<OutputEvent> {
+        let mut engine = self
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.set_config(config, now)
+    }
+
+    /// Pause/unpause while the caller holds the Hooks lock.
+    pub fn set_paused(&mut self, paused: bool, now: Timestamp) -> Vec<OutputEvent> {
+        let mut engine = self
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.set_paused(paused, now)
     }
 }
 
@@ -279,6 +366,11 @@ fn wheel_button(axis: WheelAxis, delta: i32) -> Button {
 
 impl Hooks for DaemonHooks {
     fn on_input(&mut self, event: InputEvent, now: Timestamp) -> (Disposition, Vec<OutputEvent>) {
+        if let InputEvent::ButtonUp(button) = event
+            && self.swallow_up.remove(&button)
+        {
+            return (Disposition::Consume, Vec::new());
+        }
         let captured = match event {
             InputEvent::ButtonDown(button) => self.shared.capture.try_capture(button),
             InputEvent::Wheel { axis, delta } if delta != 0 => {
@@ -287,6 +379,10 @@ impl Hooks for DaemonHooks {
             _ => false,
         };
         if captured {
+            if let InputEvent::ButtonDown(button) = event {
+                // The press was swallowed by the capture; also swallow its release.
+                self.swallow_up.insert(button);
+            }
             return (Disposition::Consume, Vec::new());
         }
         let mut engine = self
@@ -379,6 +475,7 @@ mod tests {
         injected: Vec<Vec<OutputEvent>>,
         wake_count: usize,
         shutdown_count: usize,
+        calls: Vec<&'static str>,
         status: BackendStatus,
         devices: Vec<DeviceDescriptor>,
     }
@@ -404,7 +501,9 @@ mod tests {
         }
 
         fn inject(&self, events: Vec<OutputEvent>) {
-            self.snapshot().injected.push(events);
+            let mut state = self.snapshot();
+            state.injected.push(events);
+            state.calls.push("inject");
         }
 
         fn wake(&self) {
@@ -420,7 +519,9 @@ mod tests {
         }
 
         fn shutdown(&self) {
-            self.snapshot().shutdown_count += 1;
+            let mut state = self.snapshot();
+            state.shutdown_count += 1;
+            state.calls.push("shutdown");
         }
     }
 
@@ -531,10 +632,38 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_is_requested_at_most_once() {
-        let (shared, control) = shared_with(Config::default());
-        request_shutdown(&shared);
-        request_shutdown(&shared);
-        assert_eq!(control.snapshot().shutdown_count, 1);
+    fn shutdown_releases_held_outputs_then_shuts_down_once() {
+        let (shared, control) = shared_with(config_with_back_button());
+        let hooks = Arc::new(Mutex::new(DaemonHooks::new(shared.clone())));
+        let (_, press) = hooks.lock().unwrap().on_input(
+            InputEvent::ButtonDown(Button::Back),
+            Timestamp::from_micros(1),
+        );
+        control.inject(press);
+        {
+            let mut state = control.snapshot();
+            state.injected.clear();
+            state.calls.clear();
+        }
+        request_shutdown(&shared, &hooks);
+        request_shutdown(&shared, &hooks);
+        let state = control.snapshot();
+        assert_eq!(
+            state.injected,
+            vec![vec![OutputEvent::Button {
+                button: Button::Right,
+                pressed: false
+            }]]
+        );
+        assert_eq!(state.calls, vec!["inject", "shutdown"]);
+        assert_eq!(state.shutdown_count, 1);
+    }
+
+    #[test]
+    fn capture_timeout_is_clamped_to_30_seconds() {
+        assert_eq!(clamp_capture_timeout(0), 0);
+        assert_eq!(clamp_capture_timeout(1_000), 1_000);
+        assert_eq!(clamp_capture_timeout(MAX_CAPTURE_TIMEOUT_MS), 30_000);
+        assert_eq!(clamp_capture_timeout(u32::MAX), 30_000);
     }
 }

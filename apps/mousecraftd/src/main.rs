@@ -1,5 +1,9 @@
 //! mousecraft daemon: loads the config, runs the platform backend with the engine,
 //! serves IPC for the settings app. See docs/ARCHITECTURE.md, "Daemon".
+//!
+//! Signal handling covers SIGINT/SIGTERM/SIGHUP on Unix and Ctrl+C/Ctrl+Break on
+//! Windows. On Windows logoff/shutdown the OS may kill the process without running
+//! the signal handler, so session-end release handling is best effort.
 
 mod handler;
 mod load;
@@ -46,6 +50,10 @@ fn handle_cli(args: &[String]) -> Option<u8> {
             eprintln!("{USAGE}");
             return Some(2);
         }
+        if path.is_empty() {
+            eprintln!("mousecraftd: --check-config requires a non-empty path");
+            return Some(1);
+        }
         return Some(run_check_config(Some(PathBuf::from(path))));
     }
     match first {
@@ -65,6 +73,12 @@ fn handle_cli(args: &[String]) -> Option<u8> {
             if args.len() > 2 {
                 eprintln!("{USAGE}");
                 return Some(2);
+            }
+            if let Some(arg) = args.get(1)
+                && arg.is_empty()
+            {
+                eprintln!("mousecraftd: --check-config requires a non-empty path");
+                return Some(1);
             }
             Some(run_check_config(args.get(1).map(PathBuf::from)))
         }
@@ -130,9 +144,9 @@ fn run_daemon() -> Result<(), DaemonError> {
     let (config, warning) = load::load_config(&config_path);
     let shared = Shared::new(Engine::new(config), config_path, warning);
 
-    let hooks_concrete = Arc::new(Mutex::new(DaemonHooks::new(shared.clone())));
-    let hooks: Arc<Mutex<dyn Hooks>> = hooks_concrete;
-    let handler = Arc::new(DaemonHandler::new(shared.clone()));
+    let hooks: Arc<Mutex<DaemonHooks>> = Arc::new(Mutex::new(DaemonHooks::new(shared.clone())));
+    let backend_hooks: Arc<Mutex<dyn Hooks>> = hooks.clone();
+    let handler = Arc::new(DaemonHandler::new(shared.clone(), hooks.clone()));
     let event_bus = match serve(handler) {
         Ok(event_bus) => event_bus,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
@@ -151,24 +165,26 @@ fn run_daemon() -> Result<(), DaemonError> {
     shared.set_event_bus(event_bus);
 
     let signal_shared = shared.clone();
+    let signal_hooks = hooks.clone();
     ctrlc::set_handler(move || {
         log::info!("received termination signal; shutting down");
-        state::request_shutdown(&signal_shared);
+        state::request_shutdown(&signal_shared, &signal_hooks);
     })
     .context("installing signal handler")
     .map_err(DaemonError::Other)?;
 
     let ready_shared = shared.clone();
+    let ready_hooks = hooks.clone();
     let backend_result = mousecraft_platform::run(
-        hooks,
+        backend_hooks,
         Box::new(move |control: Arc<dyn Control>| {
             ready_shared.set_control(control.clone());
             if ready_shared.shutdown_started.load(Ordering::SeqCst) {
-                control.shutdown();
+                state::shutdown_with_control(&ready_shared, &ready_hooks, &control);
             }
         }),
     );
-    state::request_shutdown(&shared);
+    state::request_shutdown(&shared, &hooks);
 
     match backend_result {
         Ok(()) => Ok(()),
@@ -187,6 +203,15 @@ mod tests {
         assert_eq!(handle_cli(&["--version".to_string()]), Some(0));
         assert_eq!(handle_cli(&["--bogus".to_string()]), Some(2));
         assert_eq!(handle_cli(&[]), None);
+    }
+
+    #[test]
+    fn cli_check_config_rejects_empty_path() {
+        assert_eq!(handle_cli(&["--check-config=".to_string()]), Some(1));
+        assert_eq!(
+            handle_cli(&["--check-config".to_string(), String::new()]),
+            Some(1)
+        );
     }
 
     #[test]
