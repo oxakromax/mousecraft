@@ -1,4 +1,6 @@
-//! Temporary diagnostic: does the hook lose events while the backend injects?
+//! Regression test: input arriving while the backend injects must still reach
+//! `Hooks`. It failed when `SendInput` ran on the hook thread. Ignored by default
+//! because it injects input into the desktop session.
 #![cfg(windows)]
 
 use std::sync::mpsc;
@@ -15,7 +17,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::XBUTTON1;
 struct Fake {
     buttons: usize,
     echo: bool,
-    slowest_call: Duration,
 }
 
 impl Hooks for Fake {
@@ -57,12 +58,8 @@ fn send(flags: MOUSE_EVENT_FLAGS) {
             },
         },
     };
-    let start = Instant::now();
-    unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
-    let took = start.elapsed();
-    if took > Duration::from_millis(50) {
-        println!("slow SendInput: {took:?}");
-    }
+    let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+    assert_eq!(sent, 1, "{}", std::io::Error::last_os_error());
 }
 
 #[test]
@@ -82,7 +79,10 @@ fn no_events_are_lost() {
             fake.buttons = 0;
             fake.echo = echo;
         }
+        // A skipped hook costs its whole timeout per event: stop early then.
+        let start = Instant::now();
         for _ in 0..500 {
+            assert!(start.elapsed() < Duration::from_secs(30), "the hook stalls");
             send(MOUSEEVENTF_XDOWN);
             send(MOUSEEVENTF_XUP);
             thread::sleep(Duration::from_millis(2));
@@ -92,7 +92,6 @@ fn no_events_are_lost() {
         println!("backend injecting: {echo}; received {got} of 1000");
         lost.push(1000 - got);
     }
-    let _ = fake.lock().unwrap().slowest_call;
     control.shutdown();
     backend.join().unwrap().unwrap();
     assert_eq!(lost, [0, 0]);

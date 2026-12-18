@@ -2,6 +2,8 @@
 
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
 
 use mousecraft_core::OutputEvent;
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
@@ -9,16 +11,59 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
 
 use super::map;
 
+/// Events to deliver, in order; `None` ends the injector thread.
+pub(super) type Batch = Option<Vec<OutputEvent>>;
+
+/// The thread that calls `SendInput`.
+///
+/// It must not be the hook thread: a thread blocked in `SendInput` cannot answer
+/// the low-level hook, so while it injects, Windows would stall every other event
+/// for the hook timeout and then deliver it without asking us (lost releases).
+pub(super) struct InjectorThread {
+    sender: Sender<Batch>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl InjectorThread {
+    pub fn start() -> std::io::Result<(Self, Sender<Batch>)> {
+        let (sender, batches) = mpsc::channel::<Batch>();
+        let thread = thread::Builder::new()
+            .name("mousecraft-inject".into())
+            .spawn(move || {
+                let mut injector = Injector::default();
+                while let Ok(Some(events)) = batches.recv() {
+                    injector.inject(events);
+                }
+            })?;
+        let handle = Self {
+            sender: sender.clone(),
+            thread: Some(thread),
+        };
+        Ok((handle, sender))
+    }
+}
+
+/// Delivers what is queued, releases what is held and stops. Drop this only after
+/// the hooks are removed: nothing would answer them while this waits.
+impl Drop for InjectorThread {
+    fn drop(&mut self) {
+        let _ = self.sender.send(None);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Injects output and remembers what it holds down, so that nothing stays stuck
 /// when the backend stops.
 #[derive(Default)]
-pub(super) struct Injector {
+struct Injector {
     /// Release events for everything currently held, in press order.
     held: Vec<OutputEvent>,
 }
 
 impl Injector {
-    pub fn inject(&mut self, events: impl IntoIterator<Item = OutputEvent>) {
+    fn inject(&mut self, events: impl IntoIterator<Item = OutputEvent>) {
         let mut batch = Vec::new();
         for event in events {
             if let OutputEvent::Spawn { argv } = event {

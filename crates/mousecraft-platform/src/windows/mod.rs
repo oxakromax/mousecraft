@@ -6,9 +6,9 @@
 //! `Hooks::on_tick` runs between pumps, woken by a high-resolution waitable timer.
 //!
 //! The hook callback only asks `Hooks` what to do and queues the output; `SendInput`
-//! and process creation happen in the loop, after the callback has returned. That
-//! keeps the callback short (Windows silently drops slow hooks), and an original
-//! event that passes is delivered before anything it produced.
+//! and process creation happen on an injector thread. That keeps the callback short
+//! (Windows silently drops slow hooks) and leaves the hook thread free to answer
+//! the hook while input is being injected.
 //!
 //! Limits:
 //! - Without admin rights the hook does not see input aimed at elevated windows, and
@@ -22,12 +22,12 @@ mod inject;
 mod map;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -53,8 +53,8 @@ pub const MOUSECRAFT_SIGNATURE: usize = 0x6D63_7261;
 
 /// State shared with other threads through [`Control`].
 struct Shared {
-    /// Output waiting to be injected by the hook thread, in order.
-    queue: Mutex<VecDeque<OutputEvent>>,
+    /// Output for the injector thread.
+    output: Sender<inject::Batch>,
     /// Auto-reset event that wakes the hook thread.
     wake: OwnedHandle,
     stop: AtomicBool,
@@ -63,11 +63,10 @@ struct Shared {
 
 impl Shared {
     fn push(&self, events: Vec<OutputEvent>) {
-        lock(&self.queue).extend(events);
-    }
-
-    fn take(&self) -> VecDeque<OutputEvent> {
-        std::mem::take(&mut *lock(&self.queue))
+        // Fails only once `run` has returned, when there is nothing to inject into.
+        if !events.is_empty() {
+            let _ = self.output.send(Some(events));
+        }
     }
 
     fn signal(&self) {
@@ -81,7 +80,6 @@ impl Control for Shared {
 
     fn inject(&self, events: Vec<OutputEvent>) {
         self.push(events);
-        self.signal();
     }
 
     fn wake(&self) {
@@ -292,15 +290,10 @@ fn pump_messages() {
     }
 }
 
-fn event_loop(
-    state: &State,
-    timer: &OwnedHandle,
-    injector: &mut inject::Injector,
-) -> Result<(), PlatformError> {
+fn event_loop(state: &State, timer: &OwnedHandle) -> Result<(), PlatformError> {
     let handles: [HANDLE; 2] = [state.shared.wake.as_raw_handle(), timer.as_raw_handle()];
     loop {
         pump_messages();
-        injector.inject(state.shared.take());
         if state.shared.stop.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -360,8 +353,11 @@ pub fn run(
             .warnings
             .push("high-resolution timer unavailable; smooth scrolling may stutter".into());
     }
+    // Declared before the hooks so that it is dropped (delivering queued output and
+    // releasing held output) after they are removed.
+    let (_injector, output) = inject::InjectorThread::start()?;
     let shared = Arc::new(Shared {
-        queue: Mutex::default(),
+        output,
         wake,
         stop: AtomicBool::new(false),
         status: Mutex::new(status),
@@ -372,9 +368,6 @@ pub fn run(
         epoch: Instant::now(),
     });
 
-    // Declared before the hooks so that it is dropped (releasing held output) after
-    // they are removed.
-    let mut injector = inject::Injector::default();
     let _state = StateGuard::set(state.clone())?;
     let focus_hook = FocusHook::install();
     {
@@ -399,10 +392,7 @@ pub fn run(
         }
     }
 
-    let result = event_loop(&state, &timer, &mut injector);
-    // Output queued right before `shutdown` (e.g. releases) still goes out.
-    injector.inject(shared.take());
-    result
+    event_loop(&state, &timer)
 }
 
 #[cfg(test)]
