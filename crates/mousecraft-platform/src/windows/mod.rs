@@ -275,10 +275,8 @@ fn event_loop(
 
         let now = Instant::now();
         health.run(now, recover);
-        if health.sample_due(now)
-            && let Some(sample) = sample(state)
-        {
-            health.observe(now, sample, recover);
+        if health.sample_due(now) {
+            health.observe(now, sample(state), recover);
         }
         let pid = state.title_pid.get();
         if pid != titles.0 {

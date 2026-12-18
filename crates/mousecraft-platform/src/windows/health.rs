@@ -72,10 +72,13 @@ impl Health {
     /// The cursor moved and there was input, yet the hook was not called since the
     /// last sample: it was probably removed. Reinstalling a live hook is harmless,
     /// so buttons are not released (an elevated window looks the same).
-    pub fn observe(&mut self, now: Instant, sample: Sample, os: &mut impl Recovery) {
-        let previous = self.sample.replace(sample);
+    ///
+    /// `sample` is `None` when it cannot be read, as on the lock screen; the next one
+    /// is due a period later all the same.
+    pub fn observe(&mut self, now: Instant, sample: Option<Sample>, os: &mut impl Recovery) {
         self.next_sample = now + SAMPLE_EVERY;
-        let dead = previous.is_some_and(|previous| {
+        let previous = std::mem::replace(&mut self.sample, sample);
+        let dead = previous.zip(sample).is_some_and(|(previous, sample)| {
             sample.callbacks == previous.callbacks
                 && sample.cursor != previous.cursor
                 && sample.input_tick != previous.input_tick

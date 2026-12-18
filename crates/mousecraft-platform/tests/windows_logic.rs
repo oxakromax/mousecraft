@@ -243,6 +243,17 @@ fn a_discarded_release_waits_for_a_reachable_window() {
 }
 
 #[test]
+fn a_sent_release_that_still_reads_as_down_is_owed() {
+    let mut injector = Injector::new(System::default());
+    injector.os.down = vec![ctrl(false)];
+    injector.inject([ctrl(true), ctrl(false)]);
+    assert!(injector.has_pending());
+    sent(&mut injector);
+    injector.retry();
+    assert_eq!(sent(&mut injector), [ctrl(false)]);
+}
+
+#[test]
 fn a_new_press_cancels_the_owed_release() {
     let mut injector = Injector::new(System::default());
     injector.os.blocked = true;
@@ -378,29 +389,43 @@ fn a_hook_that_misses_the_cursor_is_reinstalled() {
         cursor: (n as i32, 0),
         callbacks,
     };
-    health.observe(start, sample(1, 1), &mut os);
-    health.observe(start + seconds(1), sample(2, 2), &mut os);
+    health.observe(start, Some(sample(1, 1)), &mut os);
+    health.observe(start + seconds(1), Some(sample(2, 2)), &mut os);
     assert_eq!(os.installs, 0, "the hook was called");
     // Moved without input (`SetCursorPos`), then input without movement.
     let moved = Sample {
         cursor: (9, 9),
         ..sample(2, 2)
     };
-    health.observe(start + seconds(2), moved, &mut os);
+    health.observe(start + seconds(2), Some(moved), &mut os);
     health.observe(
         start + seconds(3),
-        Sample {
+        Some(Sample {
             input_tick: 3,
             ..moved
-        },
+        }),
         &mut os,
     );
     assert_eq!(os.installs, 0);
     for second in 4..10 {
-        health.observe(start + seconds(second), sample(second as u32, 2), &mut os);
+        health.observe(
+            start + seconds(second),
+            Some(sample(second as u32, 2)),
+            &mut os,
+        );
     }
     assert_eq!(os.installs, 2, "at most once per five seconds");
     assert_eq!(os.releases, 0);
+}
+
+#[test]
+fn a_sample_that_cannot_be_read_still_waits_a_period() {
+    let start = Instant::now();
+    let (mut health, mut os) = (Health::new(start), Recorder::default());
+    health.run(start, &mut os);
+    health.observe(start, None, &mut os);
+    assert!(!health.sample_due(start));
+    assert_eq!(health.idle(start), seconds(1));
 }
 
 #[test]
