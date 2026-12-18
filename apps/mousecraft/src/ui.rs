@@ -9,16 +9,16 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{AppContext, Context, FocusHandle, Keystroke, Subscription, Window};
-use mousecraft_core::config::{Action, AppMatch, SequenceStep, default_path};
+use mousecraft_core::config::{Action, AppMatch, Config, SequenceStep, default_path};
 use mousecraft_core::{Button, Key};
 use mousecraft_ipc::Status;
 
 use crate::Options;
 use crate::backend::{
-    Backend, BackendError, BackendKind, Link, Result, Session, Snapshot, backup,
+    Backend, BackendError, BackendKind, Link, Result, Risk, SaveRequest, Saved, Session, Snapshot,
     connect_for_capture, guard, lock, monitor,
 };
-use crate::model::{Editor, recorded_key};
+use crate::model::{Editor, left_still_clicks, recorded_key};
 use crate::service;
 use crate::strings::Lang;
 
@@ -30,6 +30,8 @@ use widgets::{NewProfileForm, Widgets};
 const CAPTURE_MS: u32 = 5000;
 /// A call still unanswered after this shows "daemon not responding".
 const SLOW: Duration = Duration::from_secs(2);
+/// Starting the daemon waits for it to answer, so it may take longer.
+const STARTING: Duration = Duration::from_secs(8);
 
 /// Where a recorded or picked key goes: a binding, or one of its sequence steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,6 +50,14 @@ enum CallState {
 /// Follows one backend call, to notice when it takes too long.
 struct Watch(Rc<Cell<CallState>>);
 
+/// The Left button of a Default layer stopped left-clicking, and the user has
+/// not agreed to it yet.
+pub struct LeftChange {
+    /// 0-based.
+    pub layer: usize,
+    previous: Option<Action>,
+}
+
 pub struct Message {
     pub text: String,
     pub error: bool,
@@ -65,10 +75,16 @@ pub struct SettingsView {
     refresh_again: bool,
     /// The last request to the daemon timed out.
     unresponsive: bool,
-    /// Waiting for the user to confirm overwriting an invalid config file.
-    confirm_overwrite: bool,
-    /// The file backed up before overwriting it.
-    config_path: PathBuf,
+    /// Waiting for the user to confirm overwriting the config file.
+    confirm_overwrite: Option<Risk>,
+    /// The config file, checked and backed up before overwriting it. `None` in
+    /// the demo.
+    config_path: Option<PathBuf>,
+    left_change: Option<LeftChange>,
+    /// Waiting for a started daemon to answer.
+    starting: bool,
+    /// Makes [`monitor`] try to reach the daemon now.
+    wake: Option<std::sync::mpsc::Sender<()>>,
     /// Whether the daemon starts at login; `None` hides the switch.
     autostart: Option<bool>,
     /// A failure to start the daemon or to change `autostart`.
@@ -141,9 +157,10 @@ impl SettingsView {
             }
         });
 
+        let mut wake = None;
         if !options.demo {
             let (sender, mut events) = mpsc::unbounded();
-            monitor(sender);
+            wake = Some(monitor(sender));
             cx.spawn_in(window, async move |this, cx| {
                 while let Some(link) = events.next().await {
                     let handled =
@@ -165,8 +182,11 @@ impl SettingsView {
             refreshing: false,
             refresh_again: false,
             unresponsive: false,
-            confirm_overwrite: false,
-            config_path: default_path(),
+            confirm_overwrite: None,
+            config_path: (!options.demo).then(default_path),
+            left_change: None,
+            starting: false,
+            wake,
             // The demo never touches the system.
             autostart: options.demo.then_some(false),
             service_error: None,
@@ -344,10 +364,11 @@ impl SettingsView {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        let was_rejected = self.config_error().is_some();
         self.kind = Some(snapshot.kind);
         self.status = snapshot.status;
-        if self.config_error().is_none() {
-            self.confirm_overwrite = false;
+        if was_rejected && self.config_error().is_none() {
+            self.confirm_overwrite = None;
         }
         match snapshot.config {
             Ok(config) => {
@@ -363,6 +384,7 @@ impl SettingsView {
                         let before = editor.draft.clone();
                         self.conflict |= editor.external_change(config);
                         if editor.draft != before {
+                            self.left_change = None;
                             self.reset_widgets();
                         }
                     }
@@ -392,13 +414,68 @@ impl SettingsView {
     /// Change the draft. Clears the "Saved." note.
     pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Editor)) {
         if let Some(editor) = &mut self.editor {
+            let before = default_left(editor);
+            let selected = editor.layer_index();
             change(editor);
+            let after = default_left(editor);
+            self.track_left(&before, &after, selected);
             self.message = None;
             self.notice = None;
             self.confirm_remove_layer = false;
-            self.confirm_overwrite = false;
+            self.confirm_overwrite = None;
             cx.notify();
         }
+    }
+
+    /// Ask about a Left button of Default that an edit took the click from.
+    /// `selected` is the layer that was selected, which is the removed one when
+    /// there are fewer layers now.
+    fn track_left(&mut self, before: &[Option<Action>], after: &[Option<Action>], selected: usize) {
+        if after.len() < before.len()
+            && let Some(change) = &mut self.left_change
+            && change.layer > selected
+        {
+            change.layer -= 1;
+        }
+        if before.len() == after.len()
+            && self.left_change.is_none()
+            && let Some(layer) = (0..after.len()).find(|&i| {
+                left_still_clicks(before[i].as_ref()) && !left_still_clicks(after[i].as_ref())
+            })
+        {
+            self.left_change = Some(LeftChange {
+                layer,
+                previous: before[layer].clone(),
+            });
+        }
+        if let Some(change) = &self.left_change
+            && after
+                .get(change.layer)
+                .is_none_or(|action| left_still_clicks(action.as_ref()))
+        {
+            self.left_change = None;
+        }
+    }
+
+    fn keep_left(&mut self, cx: &mut Context<Self>) {
+        self.left_change = None;
+        cx.notify();
+    }
+
+    fn undo_left(&mut self, cx: &mut Context<Self>) {
+        let Some(change) = self.left_change.take() else {
+            return;
+        };
+        self.edit(cx, |editor| {
+            let Some(layer) = editor.draft.profiles[0].layers.get_mut(change.layer) else {
+                return;
+            };
+            match change.previous {
+                Some(action) => layer.bindings.insert(Button::Left, action),
+                None => layer.bindings.remove(&Button::Left),
+            };
+        });
+        self.reset_widgets();
     }
 
     /// Recreate every input widget from the draft on the next frame.
@@ -410,6 +487,7 @@ impl SettingsView {
 
     fn can_apply(&self) -> bool {
         !self.applying
+            && self.left_change.is_none()
             && self.load_error.is_none()
             && self.widgets.invalid.is_empty()
             && self
@@ -423,69 +501,95 @@ impl SettingsView {
         self.status.as_ref()?.config_error.as_deref()
     }
 
-    /// The Apply button. Overwriting an invalid file asks first.
+    /// The Apply button. Losing something in the config file asks first.
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_apply() {
-            return;
+        if self.can_apply() {
+            self.write(false, window, cx);
         }
-        if self.config_error().is_some() {
-            self.confirm_overwrite = true;
-            cx.notify();
-            return;
-        }
-        self.write(false, window, cx);
     }
 
     fn overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm_overwrite && self.can_apply() {
-            self.confirm_overwrite = false;
+        if self.confirm_overwrite.is_some() && self.can_apply() {
+            self.confirm_overwrite = None;
             self.write(true, window, cx);
         }
     }
 
-    fn write(&mut self, keep_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn write(&mut self, confirmed: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = &self.editor else { return };
         let config = editor.draft.clone();
+        let request = SaveRequest {
+            config: config.clone(),
+            known: editor.saved().clone(),
+            file: self.config_path.clone(),
+            daemon_rejects_file: self.config_error().is_some(),
+            confirmed,
+        };
         self.applying = true;
         self.message = None;
         self.epoch += 1;
-        let sent = config.clone();
-        let path = keep_copy.then(|| self.config_path.clone());
-        self.request(
+        self.call(
+            SLOW,
             window,
             cx,
-            move |backend| {
-                let copy = path.as_deref().map(backup).transpose()?.flatten();
-                backend.save(&sent)?;
-                Ok(copy)
-            },
-            move |this, saved, window, cx| {
+            move |session| lock(session).save_checked(&request),
+            move |this, result, window, cx| {
                 this.applying = false;
                 this.epoch += 1;
-                let Some(copy) = saved else { return };
-                if let Some(editor) = &mut this.editor {
-                    editor.mark_saved(config);
+                match result.and_then(|result| result) {
+                    Ok(Saved::Ask(risk)) => this.confirm_overwrite = Some(risk),
+                    Ok(Saved::Done { kind, copy }) => this.saved(config, kind, copy, window, cx),
+                    Err(error) => this.fail_with(&error),
                 }
-                if let Some(status) = &mut this.status
-                    && let Some(error) = status.config_error.take()
-                {
-                    status.warnings.retain(|warning| *warning != error);
-                }
-                this.conflict = false;
-                this.message = Some(Message {
-                    text: match copy {
-                        Some(path) => this.lang.saved_with_backup(&path),
-                        None => this.lang.applied().into(),
-                    },
-                    error: false,
-                });
-                this.refresh(window, cx);
             },
-        );
+        )
+        .detach();
+    }
+
+    fn saved(
+        &mut self,
+        config: Config,
+        kind: BackendKind,
+        copy: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = &mut self.editor {
+            editor.mark_saved(config);
+        }
+        if let Some(status) = &mut self.status
+            && let Some(error) = status.config_error.take()
+        {
+            status.warnings.retain(|warning| *warning != error);
+        }
+        self.conflict = false;
+        self.message = Some(Message {
+            text: match copy {
+                Some(path) => self.lang.saved_with_backup(&path),
+                None => self.lang.applied().into(),
+            },
+            error: false,
+        });
+        // A daemon took it before the monitor noticed one: stay with it, or the
+        // refresh would go back to the file.
+        if kind == BackendKind::Ipc && !self.link_up {
+            self.link_up = true;
+            self.wake_monitor();
+        }
+        self.refresh(window, cx);
+    }
+
+    fn wake_monitor(&self) {
+        if let Some(wake) = &self.wake {
+            // It only fails once the monitor is gone.
+            let _ = wake.send(());
+        }
     }
 
     fn revert(&mut self, cx: &mut Context<Self>) {
+        self.left_change = None;
         self.edit(cx, Editor::revert);
+        self.left_change = None;
         self.conflict = false;
         self.reset_widgets();
     }
@@ -533,22 +637,28 @@ impl SettingsView {
     }
 
     fn start_daemon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.starting {
+            return;
+        }
+        self.starting = true;
         self.service_error = None;
         self.call(
-            SLOW,
+            STARTING,
             window,
             cx,
             |_| service::start(),
             |this, result, _, _| {
-                if let Err(error) = result
-                    .map_err(|e| this.lang.backend_error(&e))
-                    .and_then(|r| r)
-                {
-                    this.service_error = Some(format!("{} {error}", this.lang.start_failed()));
+                this.starting = false;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => this.service_error = Some(this.lang.start_error(&error)),
+                    Err(error) => this.fail_with(&error),
                 }
+                this.wake_monitor();
             },
         )
         .detach();
+        cx.notify();
     }
 
     fn query_autostart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -740,6 +850,15 @@ impl SettingsView {
         self.recording = None;
         self.edit_keys(target, cx, |keys| *keys = chord);
     }
+}
+
+/// What the Left button does in each layer of Default.
+fn default_left(editor: &Editor) -> Vec<Option<Action>> {
+    editor.draft.profiles[0]
+        .layers
+        .iter()
+        .map(|layer| layer.bindings.get(&Button::Left).cloned())
+        .collect()
 }
 
 /// Keyboard layout names as XKB and Windows give them.

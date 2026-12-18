@@ -4,7 +4,7 @@ After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
-Type=simple
+Type=exec
 ExecStart=%h/.cargo/bin/mousecraftd
 Restart=on-failure
 

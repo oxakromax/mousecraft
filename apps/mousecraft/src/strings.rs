@@ -1,13 +1,14 @@
 //! Every user-facing string, in English and Spanish.
 //!
-//! The language comes from `LC_ALL`, then `LC_MESSAGES`, then `LANG`; anything
-//! that does not start with `es` is English.
+//! The language comes from `LC_ALL`, then `LC_MESSAGES`, then `LANG`, then, on
+//! Windows, the user's locale; anything that does not start with `es` is English.
 
 use mousecraft_core::config::{KeyMode, ScrollDirection, ScrollMode};
 use mousecraft_core::{Button, Key};
 
 use crate::backend::BackendError;
 use crate::model::{ActionKind, Invalid, Place, StepKind};
+use crate::service::StartError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -17,13 +18,17 @@ pub enum Lang {
 
 impl Lang {
     pub fn from_env() -> Self {
-        Self::from_vars(|name| std::env::var(name).ok())
+        Self::from_vars(|name| std::env::var(name).ok(), system_locale)
     }
 
-    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
+    fn from_vars(
+        var: impl Fn(&str) -> Option<String>,
+        system: impl FnOnce() -> Option<String>,
+    ) -> Self {
         let value = ["LC_ALL", "LC_MESSAGES", "LANG"]
             .into_iter()
             .find_map(|name| var(name).filter(|v| !v.is_empty()))
+            .or_else(system)
             .unwrap_or_default();
         if value.to_ascii_lowercase().starts_with("es") {
             Lang::Es
@@ -31,6 +36,27 @@ impl Lang {
             Lang::En
         }
     }
+}
+
+/// The user's locale, such as `es-CL`. Windows does not set `LANG`.
+#[cfg(windows)]
+fn system_locale() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(name: *mut u16, capacity: i32) -> i32;
+    }
+    // LOCALE_NAME_MAX_LENGTH
+    let mut name = [0u16; 85];
+    // SAFETY: the buffer is valid for the capacity passed.
+    let length = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
+    // The length counts the terminating zero; 0 means failure.
+    let length = usize::try_from(length).ok()?.checked_sub(1)?;
+    name.get(..length).map(String::from_utf16_lossy)
+}
+
+#[cfg(not(windows))]
+fn system_locale() -> Option<String> {
+    None
 }
 
 macro_rules! strings {
@@ -127,6 +153,13 @@ strings! {
     confirm_overwrite: "Replace the invalid file? A copy is saved next to it first.",
         "¿Reemplazar el archivo no válido? Antes se guarda una copia junto a él.";
     overwrite: "Back up and overwrite", "Copiar y sobrescribir";
+    confirm_changed: "The config file was changed outside this window. Replace it? A copy is saved next to it first.",
+        "El archivo de configuración se cambió fuera de esta ventana. ¿Reemplazarlo? Antes se guarda una copia junto a él.";
+    keep_change: "Keep the change", "Mantener el cambio";
+    undo: "Undo", "Deshacer";
+    needs_match: "Fill in the process name, window class or title.",
+        "Completa el nombre del proceso, la clase de ventana o el título.";
+    starting: "Starting…", "Iniciando…";
     warnings: "Daemon warnings", "Avisos del daemon";
     start_at_login: "Start at login", "Iniciar con la sesión";
     start_failed: "Could not start the daemon:", "No se pudo iniciar el daemon:";
@@ -314,6 +347,50 @@ impl Lang {
             BackendError::Panicked(e) if es => format!("Error interno: {e}"),
             BackendError::Panicked(e) => format!("Internal error: {e}"),
             BackendError::Message(message) => message.clone(),
+            BackendError::NoBackup(path) if es => format!(
+                "No se guardó: no se pudo hacer una copia porque {} no existe. Puede que el daemon use otro archivo.",
+                path.display()
+            ),
+            BackendError::NoBackup(path) => format!(
+                "Not saved: no copy could be made because {} does not exist. The daemon may be using another file.",
+                path.display()
+            ),
+        }
+    }
+
+    /// Why starting the daemon did not leave one running.
+    pub fn start_error(self, error: &StartError) -> String {
+        let es = self == Lang::Es;
+        let detail = match error {
+            StartError::Exited { status, line } if line.is_empty() => status.clone(),
+            StartError::Exited { status, line } => format!("{status}: {line}"),
+            StartError::NotAnswering if es => "sigue sin responder".into(),
+            StartError::NotAnswering => "it is not answering yet".into(),
+            StartError::Unit(text) | StartError::Other(text) => text.clone(),
+        };
+        format!("{} {detail}", self.start_failed())
+    }
+
+    pub fn left_warning(self, layer: usize) -> String {
+        let layer = self.layer_number(layer, "");
+        match self {
+            Lang::En => format!(
+                "The Left button in Default, {layer}, will no longer left-click. You may not be able to undo this with the mouse."
+            ),
+            Lang::Es => format!(
+                "El botón izquierdo en Default, {layer}, dejará de hacer clic izquierdo. Puede que no puedas deshacerlo con el ratón."
+            ),
+        }
+    }
+
+    pub fn shadowed_by(self, winner: &str) -> String {
+        match self {
+            Lang::En => format!(
+                "Never applies: “{winner}”, above, already matches the same apps and the first match wins."
+            ),
+            Lang::Es => format!(
+                "Nunca se aplica: “{winner}”, más arriba, ya coincide con las mismas apps y gana la primera."
+            ),
         }
     }
 
@@ -369,11 +446,18 @@ mod tests {
     use super::*;
 
     fn lang(vars: &[(&str, &str)]) -> Lang {
-        Lang::from_vars(|name| {
-            vars.iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| v.to_string())
-        })
+        with_system(vars, None)
+    }
+
+    fn with_system(vars: &[(&str, &str)], system: Option<&str>) -> Lang {
+        Lang::from_vars(
+            |name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            },
+            || system.map(str::to_string),
+        )
     }
 
     #[test]
@@ -382,6 +466,12 @@ mod tests {
         assert_eq!(lang(&[("LANG", "es_CL.UTF-8")]), Lang::Es);
         assert_eq!(lang(&[("LANG", "es_CL.UTF-8"), ("LC_ALL", "C")]), Lang::En);
         assert_eq!(lang(&[("LANG", "en_US.UTF-8"), ("LC_ALL", "")]), Lang::En);
+    }
+
+    #[test]
+    fn system_locale_is_the_last_resort() {
+        assert_eq!(with_system(&[], Some("es-CL")), Lang::Es);
+        assert_eq!(with_system(&[("LANG", "en_US")], Some("es-CL")), Lang::En);
     }
 
     #[test]

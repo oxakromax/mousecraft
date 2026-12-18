@@ -4,6 +4,7 @@
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -11,6 +12,8 @@ use futures::channel::mpsc::UnboundedSender;
 use mousecraft_core::config::{ConfigError, default_path};
 use mousecraft_core::{AppInfo, Button, Config};
 use mousecraft_ipc::{Client, IpcError, RequestBody, ResponseBody, Status};
+
+use crate::model::normalize;
 
 pub mod demo;
 
@@ -24,6 +27,8 @@ pub enum BackendError {
     Unexpected(String),
     /// A bug: the call panicked.
     Panicked(String),
+    /// Not overwritten: there is no file at this path to copy first.
+    NoBackup(PathBuf),
     /// A message from the daemon or `mousecraft-core`, shown as it is.
     Message(String),
 }
@@ -199,14 +204,6 @@ pub struct FileBackend {
     path: PathBuf,
 }
 
-impl FileBackend {
-    pub fn new() -> Self {
-        Self {
-            path: default_path(),
-        }
-    }
-}
-
 impl Backend for FileBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::File
@@ -254,28 +251,50 @@ pub struct Snapshot {
     pub config: Result<Config>,
 }
 
+/// Reaches a running daemon.
+pub type Dial = Box<dyn Fn() -> io::Result<Box<dyn Backend>> + Send>;
+
+fn dial_daemon() -> io::Result<Box<dyn Backend>> {
+    let client = Some(Client::connect()?);
+    Ok(Box::new(IpcBackend { client }))
+}
+
 /// The backend in use: the daemon while [`monitor`] is connected to it, the
 /// config file otherwise.
 pub struct Session {
     backend: Box<dyn Backend>,
+    path: PathBuf,
+    dial: Dial,
 }
 
 impl Session {
     pub fn demo() -> Self {
         Self {
             backend: Box::new(demo::DemoBackend::new()),
+            path: default_path(),
+            dial: Box::new(dial_daemon),
         }
     }
 
     pub fn auto() -> Self {
+        Self::file(default_path(), Box::new(dial_daemon))
+    }
+
+    /// Edits the config file at `path` until `dial` finds a daemon.
+    pub fn file(path: PathBuf, dial: Dial) -> Self {
         Self {
-            backend: Box::new(FileBackend::new()),
+            backend: Box::new(FileBackend { path: path.clone() }),
+            path,
+            dial,
         }
     }
 
     #[cfg(test)]
     pub fn with(backend: Box<dyn Backend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            ..Self::file(default_path(), Box::new(dial_daemon))
+        }
     }
 
     pub fn backend(&mut self) -> &mut dyn Backend {
@@ -284,10 +303,59 @@ impl Session {
 
     pub fn set_link(&mut self, up: bool) {
         match (up, self.backend.kind()) {
-            (true, BackendKind::File) => self.backend = Box::new(IpcBackend::default()),
-            (false, BackendKind::Ipc) => self.backend = Box::new(FileBackend::new()),
+            (true, BackendKind::File) => {
+                self.backend = (self.dial)().unwrap_or_else(|_| Box::new(IpcBackend::default()));
+            }
+            (false, BackendKind::Ipc) => {
+                let path = self.path.clone();
+                self.backend = Box::new(FileBackend { path });
+            }
             _ => {}
         }
+    }
+
+    /// Save, and say where it went. A daemon may be up before [`monitor`] has
+    /// noticed, and it never reads the file again, so it is asked first: the
+    /// file is only written when nothing is listening.
+    fn save(&mut self, config: &Config) -> Result<BackendKind> {
+        if self.backend.kind() == BackendKind::File {
+            match (self.dial)() {
+                Ok(daemon) => self.backend = daemon,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        self.backend.save(config)?;
+        Ok(self.backend.kind())
+    }
+
+    /// [`Self::save`], unless that would lose something on disk the user has not
+    /// agreed to lose.
+    pub fn save_checked(&mut self, request: &SaveRequest) -> Result<Saved> {
+        let risk = if request.daemon_rejects_file {
+            Some(Risk::Invalid)
+        } else {
+            request
+                .file
+                .as_deref()
+                .and_then(|path| file_risk(path, &request.known))
+        };
+        let mut copy = None;
+        if let Some(risk) = risk {
+            if !request.confirmed {
+                return Ok(Saved::Ask(risk));
+            }
+            if let Some(path) = &request.file {
+                // Nothing to copy means the daemon reads some other file.
+                copy = Some(backup(path)?.ok_or_else(|| BackendError::NoBackup(path.clone()))?);
+            }
+        }
+        let kind = self.save(&request.config)?;
+        Ok(Saved::Done { kind, copy })
     }
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
@@ -296,6 +364,48 @@ impl Session {
             status: self.backend.status()?,
             config: self.backend.load(),
         })
+    }
+}
+
+pub struct SaveRequest {
+    pub config: Config,
+    /// The last stored config the window knows of.
+    pub known: Config,
+    /// The config file, if there is one to look after.
+    pub file: Option<PathBuf>,
+    /// The daemon says its config file is invalid.
+    pub daemon_rejects_file: bool,
+    /// The user agreed to replace the file after a copy is made.
+    pub confirmed: bool,
+}
+
+/// What saving would lose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Risk {
+    /// The file is not a valid config.
+    Invalid,
+    /// The file changed behind the window's back.
+    Changed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saved {
+    /// Nothing was written: the user has to agree first.
+    Ask(Risk),
+    Done {
+        kind: BackendKind,
+        copy: Option<PathBuf>,
+    },
+}
+
+fn file_risk(path: &Path, known: &Config) -> Option<Risk> {
+    match Config::load(path) {
+        Ok(mut config) => {
+            normalize(&mut config);
+            (config != *known).then_some(Risk::Changed)
+        }
+        Err(ConfigError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(Risk::Invalid),
     }
 }
 
@@ -327,8 +437,10 @@ const RESYNC_SECS: u32 = 10;
 const MAX_BACKOFF: Duration = Duration::from_secs(8);
 
 /// Follow the daemon on a thread of its own, reconnecting with backoff, until
-/// the receiver is dropped.
-pub fn monitor(events: UnboundedSender<Link>) {
+/// the receiver is dropped. Sending on the returned channel makes it try again
+/// right away.
+pub fn monitor(events: UnboundedSender<Link>) -> mpsc::Sender<()> {
+    let (wake, woken) = mpsc::channel();
     std::thread::spawn(move || {
         let first = Duration::from_millis(500);
         let mut backoff = first;
@@ -362,10 +474,16 @@ pub fn monitor(events: UnboundedSender<Link>) {
             if events.unbounded_send(Link::Down).is_err() {
                 return;
             }
-            std::thread::sleep(backoff);
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+            // Wake-ups from while it was connected mean nothing now.
+            while woken.try_recv().is_ok() {}
+            match woken.recv_timeout(backoff) {
+                Ok(()) => backoff = first,
+                Err(RecvTimeoutError::Timeout) => backoff = (backoff * 2).min(MAX_BACKOFF),
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
     });
+    wake
 }
 
 #[cfg(test)]

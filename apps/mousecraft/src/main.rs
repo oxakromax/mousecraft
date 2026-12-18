@@ -58,7 +58,8 @@ fn main() -> anyhow::Result<()> {
         }
     };
     if options.start_daemon {
-        return service::start().map_err(anyhow::Error::msg);
+        let lang = strings::Lang::from_env();
+        return service::start().map_err(|e| anyhow::anyhow!(lang.start_error(&e)));
     }
     let lang = strings::Lang::from_env();
 

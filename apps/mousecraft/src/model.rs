@@ -120,7 +120,22 @@ pub enum ScrollField {
 }
 
 impl ScrollField {
-    /// (min, max, step) of the sliders; the number fields accept the same range.
+    /// (min, max, step) of the slider: the useful part of [`Self::range`], so
+    /// that everyday values are not crammed into its left end. A larger value
+    /// leaves the slider at its end and is kept as it is.
+    pub fn slider_range(self) -> (f32, f32, f32) {
+        let (min, max, step) = self.range();
+        let max = match self {
+            Self::Speed => 200.0,
+            Self::MaxSpeed => 300.0,
+            Self::Acceleration => 1000.0,
+            Self::Inertia => 2000.0,
+            Self::Rate | Self::Steps | Self::Repeat => max,
+        };
+        (min, max, step)
+    }
+
+    /// (min, max, step) of the values the number fields accept.
     pub fn range(self) -> (f32, f32, f32) {
         match self {
             Self::Speed => (1.0, 1000.0, 1.0),
@@ -393,6 +408,11 @@ impl Editor {
         }
     }
 
+    /// The stored config, as last seen.
+    pub fn saved(&self) -> &Config {
+        &self.saved
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.draft != self.saved
     }
@@ -613,6 +633,25 @@ impl Editor {
         self.select_profile(at.min(self.draft.profiles.len() - 1));
     }
 
+    /// The earlier profile that wins for everything the selected one matches,
+    /// so that the selected one never applies.
+    pub fn shadowed_by(&self) -> Option<&str> {
+        let profiles = &self.draft.profiles;
+        let selected = &profiles[self.profile];
+        if self.profile == 0 || !selected.enabled {
+            return None;
+        }
+        // The first match wins, and Default is not matched at all.
+        let earlier = &profiles[1..self.profile];
+        let winner = |entry: &AppMatch| {
+            earlier
+                .iter()
+                .find(|p| p.enabled && p.matches.iter().any(|m| covers(m, entry)))
+        };
+        let winners: Option<Vec<&Profile>> = selected.matches.iter().map(winner).collect();
+        winners?.first().map(|p| p.name.as_str())
+    }
+
     /// The first thing `mousecraft-core` rejects in the draft.
     pub fn invalid(&self) -> Option<Invalid> {
         let error = self.draft.validate().err()?;
@@ -628,6 +667,38 @@ impl Editor {
     }
 }
 
+/// Whether every app `later` matches is matched by `earlier` too: it asks for
+/// nothing that `later` does not ask for. Case is ignored, as when matching.
+fn covers(earlier: &AppMatch, later: &AppMatch) -> bool {
+    let filled = |text: &Option<String>| {
+        text.as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_lowercase)
+    };
+    let fields = [
+        (&earlier.process, &later.process),
+        (&earlier.class, &later.class),
+        (&earlier.title_contains, &later.title_contains),
+    ];
+    fields.iter().any(|(a, _)| filled(a).is_some())
+        && fields
+            .iter()
+            .all(|(a, b)| a.is_none() || (filled(a).is_some() && filled(a) == filled(b)))
+}
+
+/// Whether the Left button still left-clicks, or is left to do so.
+pub fn left_still_clicks(action: Option<&Action>) -> bool {
+    matches!(
+        action,
+        None | Some(
+            Action::Default
+                | Action::Button {
+                    button: Button::Left
+                }
+        )
+    )
+}
+
 fn empty_layer() -> Layer {
     // An empty name is shown as the translated "Layer N".
     Layer {
@@ -639,7 +710,7 @@ fn empty_layer() -> Layer {
 /// The UI indexes `profiles[0]` and `layers[0]`, so make sure they exist. Also
 /// drop layer names that only repeat the position, so they are translated and
 /// follow the layer when an earlier one is removed.
-fn normalize(config: &mut Config) {
+pub(crate) fn normalize(config: &mut Config) {
     if config.profiles.is_empty() {
         config.profiles = Config::default().profiles;
     }
@@ -1296,5 +1367,30 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), ALL_KEYS.len());
+    }
+
+    #[test]
+    fn a_shadowed_profile_is_pointed_out() {
+        let mut editor = Editor::new(Config::default());
+        let firefox = |title: Option<&str>| AppMatch {
+            process: Some("Firefox".into()),
+            title_contains: title.map(str::to_string),
+            ..Default::default()
+        };
+        editor.add_profile("a", firefox(None));
+        assert_eq!(editor.shadowed_by(), None);
+        editor.add_profile("b", firefox(Some("docs")));
+        assert_eq!(editor.shadowed_by(), Some("a"));
+        // Another way in that nothing earlier takes.
+        editor.profile_mut().matches.push(AppMatch {
+            process: Some("code".into()),
+            ..Default::default()
+        });
+        assert_eq!(editor.shadowed_by(), None);
+        // The more general one still applies after the specific one.
+        editor.draft.profiles.swap(1, 2);
+        editor.profile_mut().matches.truncate(1);
+        editor.select_profile(2);
+        assert_eq!(editor.shadowed_by(), None);
     }
 }

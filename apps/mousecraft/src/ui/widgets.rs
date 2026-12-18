@@ -106,6 +106,11 @@ impl Widgets {
         self.invalid.retain(keep);
     }
 
+    #[cfg(test)]
+    pub fn has_slider(&self, id: WidgetId) -> bool {
+        self.sliders.contains_key(&id)
+    }
+
     pub fn forget_add_key(&mut self, target: KeyTarget) {
         self.dropdowns.remove(&WidgetId::AddKey(target));
     }
@@ -249,6 +254,8 @@ pub struct NewProfileForm {
     pub class: Entity<InputState>,
     pub title: Entity<InputState>,
     pub focus: FocusHandle,
+    /// Create was pressed with every match field empty.
+    pub no_match: bool,
 }
 
 impl NewProfileForm {
@@ -269,6 +276,7 @@ impl NewProfileForm {
             class,
             title,
             focus,
+            no_match: false,
         }
     }
 }

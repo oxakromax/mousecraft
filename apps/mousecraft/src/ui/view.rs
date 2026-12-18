@@ -18,7 +18,7 @@ use mousecraft_core::{Button, Key};
 
 use super::widgets::WidgetId;
 use super::{KeyTarget, SettingsView};
-use crate::backend::BackendKind;
+use crate::backend::{BackendKind, Risk};
 use crate::model::{
     ALL_KEYS, ActionKind, Invalid, MAX_STEPS, Place, ScrollField, StepKind, join_command,
     parse_delay, recent_entry, split_command,
@@ -94,10 +94,14 @@ impl SettingsView {
                 .border_color(color)
                 .text_sm()
         };
-        let confirm = self.confirm_overwrite.then(|| {
+        let confirm = self.confirm_overwrite.map(|risk| {
+            let question = match risk {
+                Risk::Invalid => lang.confirm_overwrite(),
+                Risk::Changed => lang.confirm_changed(),
+            };
             row()
                 .flex_wrap()
-                .child(div().child(lang.confirm_overwrite()))
+                .child(div().child(question))
                 .child(
                     Btn::new("overwrite")
                         .small()
@@ -111,21 +115,50 @@ impl SettingsView {
                         .ghost()
                         .label(lang.cancel())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm_overwrite = false;
+                            this.confirm_overwrite = None;
                             cx.notify();
                         })),
                 )
+        });
+        let left = self.left_change.as_ref().map(|change| {
+            banner(danger)
+                .child(
+                    div()
+                        .text_color(danger)
+                        .child(lang.left_warning(change.layer + 1)),
+                )
+                .child(
+                    row()
+                        .child(
+                            Btn::new("keep-left")
+                                .small()
+                                .danger()
+                                .label(lang.keep_change())
+                                .on_click(cx.listener(|this, _, _, cx| this.keep_left(cx))),
+                        )
+                        .child(
+                            Btn::new("undo-left")
+                                .small()
+                                .label(lang.undo())
+                                .on_click(cx.listener(|this, _, _, cx| this.undo_left(cx))),
+                        ),
+                )
+        });
+        // Under the reason the daemon gives, when there is one.
+        let mut confirm = confirm;
+        let rejected = config_error.map(|error| {
+            banner(danger)
+                .child(div().text_color(danger).child(lang.config_error()))
+                .child(div().child(error))
+                .children(confirm.take())
         });
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .children(config_error.map(|error| {
-                banner(danger)
-                    .child(div().text_color(danger).child(lang.config_error()))
-                    .child(div().child(error))
-                    .children(confirm)
-            }))
+            .children(rejected)
+            .children(confirm.map(|confirm| banner(warning).child(confirm)))
+            .children(left)
             .when(!warnings.is_empty(), |this| {
                 this.child(
                     banner(warning).child(
@@ -182,7 +215,12 @@ impl SettingsView {
                         this.child(
                             Btn::new("start-daemon")
                                 .small()
-                                .label(lang.start_daemon())
+                                .label(if self.starting {
+                                    lang.starting()
+                                } else {
+                                    lang.start_daemon()
+                                })
+                                .disabled(self.starting)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| {
                                         this.start_daemon(window, cx)
@@ -336,6 +374,7 @@ impl SettingsView {
         if editor.profile_index() == 0 {
             return None;
         }
+        let shadowed = editor.shadowed_by().map(str::to_string);
         let profile = editor.profile();
         let name = profile.name.clone();
         let inherit = profile.inherit_default;
@@ -465,7 +504,10 @@ impl SettingsView {
                         .child(lang.applies_to()),
                 )
                 .children(entries)
-                .children(at(Place::Matches)),
+                .children(at(Place::Matches))
+                .children(
+                    shadowed.map(|winner| problem(lang.shadowed_by(&winner), cx.theme().warning)),
+                ),
         )
     }
 
@@ -798,7 +840,7 @@ impl SettingsView {
                     let number_id = WidgetId::ScrollNumber(button, field);
                     let state = self.slider(
                         WidgetId::Scroll(button, field),
-                        field.range(),
+                        field.slider_range(),
                         value,
                         window,
                         cx,
@@ -1389,6 +1431,10 @@ impl SettingsView {
                         .small()
                         .aria_label(lang.title_contains()),
                 )
+                .children(
+                    form.no_match
+                        .then(|| problem(lang.needs_match().into(), theme.danger)),
+                )
                 .child(
                     row()
                         .justify_end()
@@ -1416,6 +1462,13 @@ impl SettingsView {
                                         class: text(&form.class),
                                         title_contains: text(&form.title),
                                     };
+                                    if entry == AppMatch::default() {
+                                        if let Some(form) = &mut this.new_profile {
+                                            form.no_match = true;
+                                        }
+                                        cx.notify();
+                                        return;
+                                    }
                                     let name = text(&form.name).unwrap_or_default();
                                     this.add_profile(&name, entry, window, cx);
                                 })),

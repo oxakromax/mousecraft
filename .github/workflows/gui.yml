@@ -6,8 +6,14 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - "apps/mousecraft/**"
+      - "apps/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/gui.yml"
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,7 +46,20 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -p mousecraft --all-targets -- -D warnings
+      # A static C runtime, so the zip runs without the Visual C++ package.
       - run: cargo build --release -p mousecraft -p mousecraftd
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Check that the C runtime is linked in
+        shell: bash
+        run: |
+          for exe in target/release/mousecraft.exe target/release/mousecraftd.exe; do
+            test -f "$exe"
+            if grep -qai 'vcruntime140' "$exe"; then
+              echo "::error::$exe imports VCRUNTIME140.dll"
+              exit 1
+            fi
+          done
       - name: Collect the files
         shell: bash
         run: |

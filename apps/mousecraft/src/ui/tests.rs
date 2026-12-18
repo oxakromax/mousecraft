@@ -1,13 +1,16 @@
 //! Keyboard navigation, driven through a headless window on the demo backend.
 
 use std::cell::RefCell;
+use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{AppContext, Entity, Focusable, Keystroke, TestAppContext, VisualTestContext};
 use gpui_component::Root;
-use mousecraft_core::config::Action;
+use mousecraft_core::config::{Action, ScrollDirection};
 use mousecraft_core::{AppInfo, Button, Config, Key};
 use mousecraft_ipc::Status;
 
@@ -15,8 +18,8 @@ use super::widgets::WidgetId;
 use super::{KeyTarget, SLOW, SettingsView};
 use crate::Options;
 use crate::backend::demo::DemoBackend;
-use crate::backend::{Backend, BackendError, BackendKind, Result, Session, lock};
-use crate::model::ScrollField;
+use crate::backend::{Backend, BackendError, BackendKind, Link, Result, Risk, Session, lock};
+use crate::model::{ActionKind, ScrollField, default_scroll};
 use crate::strings::Lang;
 
 /// The demo backend, with calls that can be made to fail.
@@ -330,14 +333,17 @@ fn overwriting_an_invalid_file_asks_and_keeps_a_copy(cx: &mut TestAppContext) {
 
     let (view, cx) = open(cx);
     view.update(cx, |view, _| {
-        view.config_path = path.clone();
+        view.config_path = Some(path.clone());
         view.status.as_mut().expect("status").config_error = Some("broken".into());
     });
     rename_layer(&view, cx, "Changed");
 
     cx.update(|window, cx| view.update(cx, |view, cx| view.apply(window, cx)));
     cx.run_until_parked();
-    assert!(view.read_with(cx, |view, _| view.confirm_overwrite));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.confirm_overwrite),
+        Some(Risk::Invalid)
+    );
     assert_ne!(saved_name(&view, cx), "Changed");
     assert!(!path.with_extension("toml.bak").exists());
 
@@ -358,4 +364,253 @@ fn an_invalid_draft_cannot_be_applied(cx: &mut TestAppContext) {
         view.edit(cx, |e| e.profile_mut().name = String::new());
     });
     assert!(!view.read_with(cx, |view, _| view.can_apply()));
+}
+
+/// A daemon that loaded `path` when it started and never reads it again.
+#[derive(Clone)]
+struct FakeDaemon {
+    path: PathBuf,
+    config: Arc<Mutex<Config>>,
+}
+
+impl Backend for FakeDaemon {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Ipc
+    }
+    fn load(&mut self) -> Result<Config> {
+        Ok(self.config.lock().expect("lock").clone())
+    }
+    fn save(&mut self, config: &Config) -> Result<()> {
+        config.save(&self.path).expect("save");
+        *self.config.lock().expect("lock") = config.clone();
+        Ok(())
+    }
+    fn status(&mut self) -> Result<Option<Status>> {
+        DemoBackend::new().status()
+    }
+    fn set_paused(&mut self, _: bool) -> Result<()> {
+        Ok(())
+    }
+    fn recent_apps(&mut self) -> Result<Vec<AppInfo>> {
+        Ok(Vec::new())
+    }
+    fn capture_button(&mut self, _: u32) -> Result<Option<Button>> {
+        Ok(None)
+    }
+}
+
+/// A directory of its own with a default config file in it.
+fn config_dir(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("mousecraft-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("config.toml");
+    Config::default().save(&path).expect("save");
+    (dir, path)
+}
+
+/// Point the window at the file at `path`, as when it starts with no daemon.
+fn use_file(
+    view: &Entity<SettingsView>,
+    cx: &mut VisualTestContext,
+    path: &std::path::Path,
+    dial: impl Fn() -> io::Result<Box<dyn Backend>> + Send + 'static,
+) {
+    let session = Session::file(path.to_path_buf(), Box::new(dial));
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.session = Arc::new(Mutex::new(session));
+            view.config_path = Some(path.to_path_buf());
+            view.editor = None;
+            view.status = None;
+            view.reset_widgets();
+            view.refresh(window, cx);
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn no_daemon() -> io::Result<Box<dyn Backend>> {
+    Err(io::ErrorKind::NotFound.into())
+}
+
+fn apply(view: &Entity<SettingsView>, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| view.update(cx, |view, cx| view.apply(window, cx)));
+    cx.run_until_parked();
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    let config = Config::load(path).expect("config");
+    config.profiles[0].layers[0].name.clone()
+}
+
+#[gpui::test]
+fn a_daemon_that_came_up_unnoticed_gets_the_change(cx: &mut TestAppContext) {
+    let (dir, path) = config_dir("came-up");
+    let daemon = FakeDaemon {
+        path: path.clone(),
+        config: Arc::new(Mutex::new(Config::load(&path).expect("config"))),
+    };
+    let up = Arc::new(AtomicBool::new(false));
+
+    let (view, cx) = open(cx);
+    let (dialed, listening) = (daemon.clone(), up.clone());
+    use_file(&view, cx, &path, move || {
+        if listening.load(Ordering::SeqCst) {
+            Ok(Box::new(dialed.clone()))
+        } else {
+            no_daemon()
+        }
+    });
+    rename_layer(&view, cx, "Edited");
+    // It starts now, before the monitor notices.
+    up.store(true, Ordering::SeqCst);
+    apply(&view, cx);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.on_link(Link::Up, window, cx)));
+    cx.run_until_parked();
+
+    view.read_with(cx, |v, _| {
+        let editor = v.editor.as_ref().expect("editor");
+        assert_eq!(editor.draft.profiles[0].layers[0].name, "Edited");
+        assert!(!editor.is_dirty() && !v.conflict);
+        assert_eq!(v.kind, Some(BackendKind::Ipc));
+    });
+    let held = daemon.config.lock().expect("lock").clone();
+    assert_eq!(held.profiles[0].layers[0].name, "Edited");
+    assert_eq!(file_name(&path), "Edited");
+    std::fs::remove_dir_all(dir).expect("clean up");
+}
+
+#[gpui::test]
+fn nothing_is_written_behind_a_daemon_that_does_not_answer(cx: &mut TestAppContext) {
+    let (dir, path) = config_dir("hung");
+    let (view, cx) = open(cx);
+    use_file(&view, cx, &path, || Err(io::ErrorKind::TimedOut.into()));
+    rename_layer(&view, cx, "Edited");
+    apply(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.message.as_ref().is_some_and(|m| m.error));
+        assert!(v.editor.as_ref().expect("editor").is_dirty());
+    });
+    assert_eq!(file_name(&path), "Layer 1");
+    std::fs::remove_dir_all(dir).expect("clean up");
+}
+
+#[gpui::test]
+fn a_hand_edit_is_not_overwritten_silently(cx: &mut TestAppContext) {
+    let (dir, path) = config_dir("hand-edit");
+    let (view, cx) = open(cx);
+    use_file(&view, cx, &path, no_daemon);
+    rename_layer(&view, cx, "Mine");
+    let mut theirs = Config::default();
+    theirs.profiles[0].layers[0].name = "Theirs".into();
+    theirs.save(&path).expect("save");
+
+    apply(&view, cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.confirm_overwrite),
+        Some(Risk::Changed)
+    );
+    assert_eq!(file_name(&path), "Theirs");
+
+    cx.update(|window, cx| view.update(cx, |view, cx| view.overwrite(window, cx)));
+    cx.run_until_parked();
+    assert_eq!(file_name(&path), "Mine");
+    assert_eq!(file_name(&path.with_extension("toml.bak")), "Theirs");
+    std::fs::remove_dir_all(dir).expect("clean up");
+}
+
+#[gpui::test]
+fn an_invalid_file_that_cannot_be_copied_is_not_overwritten(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    // The daemon rejects its file, and there is none where the window looks.
+    let path = std::env::temp_dir().join("mousecraft-no-such-dir/config.toml");
+    view.update(cx, |view, _| {
+        view.config_path = Some(path);
+        view.status.as_mut().expect("status").config_error = Some("broken".into());
+    });
+    rename_layer(&view, cx, "Changed");
+    apply(&view, cx);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.overwrite(window, cx)));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        let message = v.message.as_ref().expect("message");
+        assert!(message.error && message.text.contains("no copy"));
+    });
+    assert_eq!(saved_name(&view, cx), "");
+}
+
+#[gpui::test]
+fn taking_the_left_click_away_asks_first(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let set = |cx: &mut VisualTestContext, kind| {
+        view.update(cx, |view, cx| {
+            view.edit(cx, |e| e.set_action_kind(Button::Left, kind));
+        });
+    };
+    let state = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            let editor = v.editor.as_ref().expect("editor");
+            (
+                v.left_change.is_some(),
+                v.can_apply(),
+                editor.action(Button::Left).cloned(),
+            )
+        })
+    };
+    let original = state(cx).2;
+
+    set(cx, ActionKind::PassThrough);
+    assert!(!state(cx).0);
+    set(cx, ActionKind::Disabled);
+    assert_eq!(state(cx), (true, false, Some(Action::Disabled)));
+    view.update(cx, |view, cx| view.undo_left(cx));
+    assert_eq!(state(cx).2, Some(Action::Default));
+    assert!(!state(cx).0 && original != Some(Action::Disabled));
+
+    set(cx, ActionKind::Disabled);
+    view.update(cx, |view, cx| view.keep_left(cx));
+    assert_eq!(state(cx), (false, true, Some(Action::Disabled)));
+}
+
+#[gpui::test]
+fn values_beyond_the_sliders_are_kept(cx: &mut TestAppContext) {
+    let (dir, path) = config_dir("sliders");
+    let mut config = Config::default();
+    let mut scroll = default_scroll(ScrollDirection::Down);
+    let beyond = [
+        (ScrollField::Speed, 850.0),
+        (ScrollField::MaxSpeed, 990.0),
+        (ScrollField::Acceleration, 9999.0),
+        (ScrollField::Inertia, 4999.0),
+    ];
+    for (field, value) in beyond {
+        assert!(value > f64::from(field.slider_range().1));
+        field.set_typed(&mut scroll, value);
+    }
+    config.profiles[0].layers[0]
+        .bindings
+        .insert(Button::Back, scroll);
+    config.save(&path).expect("save");
+
+    let (view, cx) = open(cx);
+    use_file(&view, cx, &path, no_daemon);
+    // Frames create the sliders and then keep them in step.
+    for _ in 0..2 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.widgets
+                .has_slider(WidgetId::Scroll(Button::Back, ScrollField::Speed))
+        );
+        assert!(!v.editor.as_ref().expect("editor").is_dirty());
+    });
+    rename_layer(&view, cx, "Edited");
+    apply(&view, cx);
+    let mut saved = Config::load(&path).expect("config");
+    saved.profiles[0].layers[0].name.clear();
+    config.profiles[0].layers[0].name.clear();
+    assert_eq!(saved, config);
+    std::fs::remove_dir_all(dir).expect("clean up");
 }
