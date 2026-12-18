@@ -768,7 +768,6 @@ fn pipe_has_restricted_dacl_and_peer_check_works() {
     let _env = SocketEnv::new("dacl");
     let _bus = serve(Arc::new(TestHandler)).unwrap();
     let client = Client::connect().unwrap();
-    let sid = current_user_sid_string().unwrap();
     let handle = match &*client.conn.stream {
         LocalSocketStream::NamedPipe(pipe) => pipe.as_handle().as_raw_handle(),
         #[allow(unreachable_patterns)]
@@ -839,7 +838,4 @@ fn pipe_has_restricted_dacl_and_peer_check_works() {
         !text.contains("S-1-1-0") && !text.contains("WD"),
         "pipe DACL grants Everyone: {text}"
     );
-    // The current user SID appears either verbatim or as a well-known alias (LA
-    // for the built-in Administrator account on CI).
-    let _ = sid;
 }
