@@ -210,7 +210,19 @@ fn hook_inject_timer_and_shutdown() {
     control.wake();
     wait_for("wake", || fake.lock().unwrap().ticks.len() > count);
 
+    // Whatever injected output still holds down is released on shutdown, including
+    // output queued right before it.
+    SEEN.lock().unwrap().clear();
+    control.inject(vec![OutputEvent::Button {
+        button: Button::Middle,
+        pressed: true,
+    }]);
     control.shutdown();
     wait_for("run returns", || backend.is_finished());
     backend.join().unwrap().unwrap();
+    wait_for("release on shutdown", || SEEN.lock().unwrap().len() >= 2);
+    assert_eq!(
+        *SEEN.lock().unwrap(),
+        [(WM_MBUTTONDOWN, 0, true), (WM_MBUTTONUP, 0, true)]
+    );
 }
