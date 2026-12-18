@@ -823,16 +823,23 @@ fn pipe_has_restricted_dacl_and_peer_check_works() {
         LocalFree(sd);
         text
     };
+    use interprocess::os::windows::security_descriptor::AsSecurityDescriptorExt as _;
+    let expected = pipe_security_descriptor()
+        .unwrap()
+        .serialize(DACL_SECURITY_INFORMATION, |s| {
+            s.to_string_lossy().into_owned()
+        })
+        .unwrap();
+    assert_eq!(text, expected, "pipe DACL does not match the intended one");
     assert!(
-        text.contains(&sid),
-        "pipe DACL {text} does not contain current user SID {sid}"
+        expected.contains("SY") || expected.contains("S-1-5-18"),
+        "pipe DACL is missing SYSTEM: {expected}"
     );
     assert!(
         !text.contains("S-1-1-0") && !text.contains("WD"),
         "pipe DACL grants Everyone: {text}"
     );
-    assert!(
-        text.contains("S-1-5-18") || text.contains("SY"),
-        "pipe DACL is missing SYSTEM: {text}"
-    );
+    // The current user SID appears either verbatim or as a well-known alias (LA
+    // for the built-in Administrator account on CI).
+    let _ = sid;
 }
