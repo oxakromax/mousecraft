@@ -40,6 +40,7 @@ impl Backend for DemoBackend {
 
     fn status(&mut self) -> Result<Option<Status>> {
         Ok(Some(Status {
+            config_error: None,
             daemon_version: env!("CARGO_PKG_VERSION").into(),
             paused: self.paused,
             active_profile: "Firefox".into(),
@@ -65,10 +66,6 @@ impl Backend for DemoBackend {
             timeout_ms.min(1200),
         )));
         Ok(Some(Button::Back))
-    }
-
-    fn start_daemon(&mut self) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -230,7 +227,7 @@ mod tests {
     #[test]
     fn sample_uses_every_action_type_and_is_complete() {
         let editor = Editor::new(sample_config());
-        assert!(editor.problems().is_empty());
+        assert!(editor.invalid().is_none());
         for kind in ActionKind::ALL {
             if kind == ActionKind::Unset {
                 continue;

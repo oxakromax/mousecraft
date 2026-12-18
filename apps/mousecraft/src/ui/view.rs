@@ -2,8 +2,8 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, ClickEvent, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::button::{Button as Btn, ButtonVariants};
 use gpui_component::input::{Escape, Input};
@@ -20,8 +20,8 @@ use super::widgets::WidgetId;
 use super::{KeyTarget, SettingsView};
 use crate::backend::BackendKind;
 use crate::model::{
-    ALL_KEYS, ActionKind, MAX_STEPS, ScrollField, StepKind, join_command, parse_delay,
-    split_command,
+    ALL_KEYS, ActionKind, Invalid, MAX_STEPS, Place, ScrollField, StepKind, join_command,
+    parse_delay, recent_entry, split_command,
 };
 
 const DIRECTIONS: [ScrollDirection; 4] = [
@@ -54,12 +54,98 @@ fn id(name: &str, button: Button, index: usize) -> SharedString {
     format!("{name}-{button:?}-{index}").into()
 }
 
+/// An inline validation message.
+fn problem(text: String, color: Hsla) -> Div {
+    div().text_xs().text_color(color).child(text)
+}
+
 impl SettingsView {
+    /// What the draft has wrong in the selected profile.
+    fn invalid_here(&self) -> Option<Invalid> {
+        let editor = self.editor.as_ref()?;
+        editor
+            .invalid()
+            .filter(|i| i.profile == Some(editor.profile_index()))
+    }
+
+    /// The invalid-file and warning boxes under the header.
+    fn banners(&mut self, cx: &mut Context<Self>) -> Div {
+        let lang = self.lang;
+        let theme = cx.theme();
+        let (danger, warning) = (theme.danger, theme.warning);
+        let status = self.status.as_ref();
+        let config_error = status.and_then(|s| s.config_error.clone());
+        // The daemon lists the config error among the warnings too.
+        let warnings: Vec<String> = status
+            .map(|s| s.warnings.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|w| Some(*w) != config_error.as_ref())
+            .cloned()
+            .collect();
+        let banner = |color: Hsla| {
+            column()
+                .mx_4()
+                .mt_3()
+                .p_3()
+                .gap_1()
+                .border_2()
+                .rounded_md()
+                .border_color(color)
+                .text_sm()
+        };
+        let confirm = self.confirm_overwrite.then(|| {
+            row()
+                .flex_wrap()
+                .child(div().child(lang.confirm_overwrite()))
+                .child(
+                    Btn::new("overwrite")
+                        .small()
+                        .danger()
+                        .label(lang.overwrite())
+                        .on_click(cx.listener(|this, _, window, cx| this.overwrite(window, cx))),
+                )
+                .child(
+                    Btn::new("keep-file")
+                        .small()
+                        .ghost()
+                        .label(lang.cancel())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_overwrite = false;
+                            cx.notify();
+                        })),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .children(config_error.map(|error| {
+                banner(danger)
+                    .child(div().text_color(danger).child(lang.config_error()))
+                    .child(div().child(error))
+                    .children(confirm)
+            }))
+            .when(!warnings.is_empty(), |this| {
+                this.child(
+                    banner(warning).child(
+                        column()
+                            .id("warnings")
+                            .max_h(px(140.))
+                            .overflow_y_scroll()
+                            .gap_1()
+                            .child(div().text_color(warning).child(lang.warnings()))
+                            .children(warnings.into_iter().map(|text| div().child(text))),
+                    ),
+                )
+            })
+    }
+
     fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let lang = self.lang;
         let theme = cx.theme();
         let (dot, state) = match self.kind {
-            _ if self.overdue > 0 => (theme.warning, lang.not_responding()),
+            _ if self.overdue > 0 || self.unresponsive => (theme.warning, lang.not_responding()),
             None => (theme.muted_foreground, lang.loading()),
             Some(BackendKind::Ipc) => (theme.success, lang.connected()),
             Some(BackendKind::File) => (theme.danger, lang.not_running()),
@@ -67,7 +153,7 @@ impl SettingsView {
         };
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let warning = theme.warning;
+        let danger = theme.danger;
         let active = self.status.as_ref().map(|status| {
             let app = status
                 .active_app
@@ -80,11 +166,6 @@ impl SettingsView {
                 lang.layer_number(status.active_layer, "")
             )
         });
-        let warnings = self
-            .status
-            .as_ref()
-            .map(|status| status.warnings.clone())
-            .unwrap_or_default();
         column()
             .px_4()
             .py_3()
@@ -121,12 +202,20 @@ impl SettingsView {
                             .on_click(cx.listener(|this, paused: &bool, window, cx| {
                                 this.set_paused(*paused, window, cx)
                             }))
+                    }))
+                    .children(self.autostart.map(|on| {
+                        Switch::new("autostart")
+                            .label(lang.start_at_login())
+                            .checked(on)
+                            .on_click(cx.listener(|this, on: &bool, window, cx| {
+                                this.set_autostart(*on, window, cx)
+                            }))
                     })),
             )
             .children(
-                warnings
-                    .into_iter()
-                    .map(|text| div().text_sm().text_color(warning).child(text)),
+                self.service_error
+                    .clone()
+                    .map(|text| div().text_sm().text_color(danger).child(text)),
             )
     }
 
@@ -135,6 +224,8 @@ impl SettingsView {
         let Some(editor) = &self.editor else {
             return div();
         };
+        let broken = editor.invalid().and_then(|i| i.profile);
+        let danger = cx.theme().danger;
         let rows: Vec<AnyElement> = editor
             .draft
             .profiles
@@ -152,6 +243,9 @@ impl SettingsView {
                             .truncate()
                             .child(profile.name.clone()),
                     )
+                    .when(broken == Some(index), |this| {
+                        this.child(div().text_color(danger).child("⚠"))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.edit(cx, |editor| editor.select_profile(index));
                         this.reset_widgets();
@@ -246,6 +340,14 @@ impl SettingsView {
         let name = profile.name.clone();
         let inherit = profile.inherit_default;
         let matches = profile.matches.clone();
+        let invalid = self.invalid_here();
+        let danger = cx.theme().danger;
+        let at = |place: Place| {
+            invalid
+                .as_ref()
+                .filter(|i| i.place == place)
+                .map(|i| problem(i.message.clone(), danger))
+        };
 
         let name_input = self.input(
             WidgetId::ProfileName,
@@ -325,7 +427,13 @@ impl SettingsView {
                 .child(
                     row()
                         .gap_3()
-                        .child(div().w(px(260.)).child(Input::new(&name_input).small()))
+                        .child(
+                            column()
+                                .gap_1()
+                                .w(px(260.))
+                                .child(Input::new(&name_input).small())
+                                .children(at(Place::Name)),
+                        )
                         .child(
                             Switch::new("inherit")
                                 .label(lang.inherit_default())
@@ -356,7 +464,8 @@ impl SettingsView {
                         .text_color(cx.theme().muted_foreground)
                         .child(lang.applies_to()),
                 )
-                .children(entries),
+                .children(entries)
+                .children(at(Place::Matches)),
         )
     }
 
@@ -373,6 +482,10 @@ impl SettingsView {
         let can_add = editor.can_add_layer();
         let can_remove = editor.can_remove_layer();
         let name = names[selected].clone();
+        let broken = match self.invalid_here().map(|i| i.place) {
+            Some(Place::Binding { layer, .. }) => Some(layer),
+            _ => None,
+        };
 
         let name_input = self.input(
             WidgetId::LayerName,
@@ -391,7 +504,11 @@ impl SettingsView {
                 .small()
                 .when(index != selected, |this| this.ghost())
                 .when(index == selected, |this| this.primary())
-                .label(lang.layer_number(index + 1, name))
+                .label(if broken == Some(index) {
+                    format!("⚠ {}", lang.layer_number(index + 1, name))
+                } else {
+                    lang.layer_number(index + 1, name)
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.edit(cx, |editor| editor.select_layer(index));
                     this.reset_widgets();
@@ -513,6 +630,15 @@ impl SettingsView {
         );
         let parameters = action.map(|action| self.parameters(button, &action, window, cx));
 
+        let layer = self.editor.as_ref().map(|e| e.layer_index());
+        let rejected = self
+            .invalid_here()
+            .filter(|i| {
+                matches!(i.place, Place::Binding { layer: at, button: b }
+                    if Some(at) == layer && b == button)
+            })
+            .map(|i| problem(i.message, cx.theme().danger));
+
         let theme = cx.theme();
         let identified = self.identified == Some(button);
         row()
@@ -542,7 +668,14 @@ impl SettingsView {
                         .accessibility_label(lang.button(button)),
                 ),
             )
-            .child(div().flex_1().min_w_0().children(parameters))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .children(parameters)
+                    .children(rejected),
+            )
     }
 
     /// The inline editor for the parameters of `action`.
@@ -1123,10 +1256,11 @@ impl SettingsView {
         );
         let dirty = self.editor.as_ref().is_some_and(|e| e.is_dirty());
         let invalid = !self.widgets.invalid.is_empty();
-        let problem = self
-            .editor
-            .as_ref()
-            .and_then(|e| e.problems().first().map(|p| lang.problem(p)));
+        let rejected = self.editor.as_ref().and_then(|e| {
+            let invalid = e.invalid()?;
+            let profile = invalid.profile.and_then(|i| e.draft.profiles.get(i));
+            Some(lang.invalid(&invalid, profile.map(|p| p.name.as_str())))
+        });
 
         // Most urgent first.
         let (text, color) = if let Some(error) = &self.load_error {
@@ -1136,8 +1270,8 @@ impl SettingsView {
             (message.text.clone(), danger)
         } else if invalid {
             (lang.invalid_number().into(), danger)
-        } else if let Some(problem) = problem {
-            (problem, warning)
+        } else if let Some(rejected) = rejected {
+            (rejected, danger)
         } else if self.conflict {
             (lang.changed_outside().into(), warning)
         } else if self.applying {
@@ -1203,23 +1337,17 @@ impl SettingsView {
         let recent: Vec<_> = form
             .recent
             .iter()
+            .filter_map(|app| Some((recent_entry(app)?, app.title.clone().unwrap_or_default())))
             .enumerate()
-            .map(|(index, app)| {
-                let title = app.title.clone().unwrap_or_default();
-                let app = app.clone();
+            .map(|(index, ((name, entry), title))| {
+                let label = format!("{name}  —  {title}");
                 Btn::new(("recent", index))
                     .small()
                     .ghost()
-                    .accessibility_label(format!("{}  —  {title}", app.process_name))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("{}  —  {title}", app.process_name)),
-                    )
+                    .accessibility_label(label.clone())
+                    .child(div().flex_1().min_w_0().truncate().child(label))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.add_recent_profile(&app, window, cx)
+                        this.add_profile(&name, entry.clone(), window, cx)
                     }))
             })
             .collect();
@@ -1323,6 +1451,7 @@ impl SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = self.header(cx);
+        let banners = self.banners(cx);
         let profiles = self.profile_list(cx);
         let settings = self.profile_settings(window, cx);
         let layers = self.layer_bar(window, cx);
@@ -1345,6 +1474,7 @@ impl Render for SettingsView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(header)
+            .child(banners)
             .child(
                 div()
                     .flex_1()

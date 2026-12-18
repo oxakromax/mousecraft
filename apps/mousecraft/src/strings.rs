@@ -7,7 +7,7 @@ use mousecraft_core::config::{KeyMode, ScrollDirection, ScrollMode};
 use mousecraft_core::{Button, Key};
 
 use crate::backend::BackendError;
-use crate::model::{ActionKind, Problem, StepKind};
+use crate::model::{ActionKind, Invalid, Place, StepKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -122,6 +122,15 @@ strings! {
     inherited_shift: "App profiles inherit Default's layers by number, so removing this one changes what they get.",
         "Los perfiles de app heredan las capas de Default por número, así que quitar esta cambia lo que reciben.";
     confirm_remove: "Remove anyway", "Quitar de todos modos";
+    config_error: "The config file is invalid, so the daemon is running on the default settings. Applying would overwrite your file.",
+        "El archivo de configuración no es válido, así que el daemon usa los ajustes por defecto. Aplicar sobrescribiría tu archivo.";
+    confirm_overwrite: "Replace the invalid file? A copy is saved next to it first.",
+        "¿Reemplazar el archivo no válido? Antes se guarda una copia junto a él.";
+    overwrite: "Back up and overwrite", "Copiar y sobrescribir";
+    warnings: "Daemon warnings", "Avisos del daemon";
+    start_at_login: "Start at login", "Iniciar con la sesión";
+    start_failed: "Could not start the daemon:", "No se pudo iniciar el daemon:";
+    autostart_failed: "Could not change start at login:", "No se pudo cambiar el inicio con la sesión:";
 }
 
 impl Lang {
@@ -300,8 +309,8 @@ impl Lang {
             BackendError::Unexpected(response) => {
                 format!("unexpected response from mousecraftd: {response}")
             }
-            BackendError::Spawn(e) if es => format!("No se pudo iniciar mousecraftd: {e}"),
-            BackendError::Spawn(e) => format!("Could not start mousecraftd: {e}"),
+            BackendError::NotResponding if es => "mousecraftd no responde".into(),
+            BackendError::NotResponding => "mousecraftd is not responding".into(),
             BackendError::Panicked(e) if es => format!("Error interno: {e}"),
             BackendError::Panicked(e) => format!("Internal error: {e}"),
             BackendError::Message(message) => message.clone(),
@@ -330,73 +339,27 @@ impl Lang {
         }
     }
 
-    pub fn problem(self, problem: &Problem) -> String {
-        let es = self == Lang::Es;
-        let at = |profile: &str, layer: usize, button: Button| {
-            format!(
-                "{profile} · {} · {}",
-                self.layer_number(layer, ""),
-                self.button(button)
-            )
-        };
-        match problem {
-            Problem::EmptyProfileName => {
-                if es {
-                    "Hay un perfil sin nombre.".into()
-                } else {
-                    "A profile has no name.".into()
-                }
-            }
-            Problem::DuplicateProfileName(name) => {
-                if es {
-                    format!("Hay dos perfiles llamados «{name}».")
-                } else {
-                    format!("Two profiles are named “{name}”.")
-                }
-            }
-            Problem::NoMatch(name) => {
-                if es {
-                    format!("El perfil «{name}» no indica ninguna app.")
-                } else {
-                    format!("Profile “{name}” does not say which app it applies to.")
-                }
-            }
-            Problem::NoKeys {
-                profile,
-                layer,
-                button,
-            } => {
-                let at = at(profile, *layer, *button);
-                if es {
-                    format!("{at}: faltan las teclas.")
-                } else {
-                    format!("{at}: no keys chosen.")
-                }
-            }
-            Problem::NoProgram {
-                profile,
-                layer,
-                button,
-            } => {
-                let at = at(profile, *layer, *button);
-                if es {
-                    format!("{at}: falta el programa.")
-                } else {
-                    format!("{at}: no program given.")
-                }
-            }
-            Problem::OutOfRange {
-                profile,
-                layer,
-                button,
-            } => {
-                let at = at(profile, *layer, *button);
-                if es {
-                    format!("{at}: hay un valor fuera de rango.")
-                } else {
-                    format!("{at}: a value is out of range.")
-                }
-            }
+    /// A validation error, saying where it is.
+    pub fn invalid(self, invalid: &Invalid, profile: Option<&str>) -> String {
+        let mut at: Vec<String> = profile.map(str::to_string).into_iter().collect();
+        if let Place::Binding { layer, button } = invalid.place {
+            at.push(self.layer_number(layer + 1, ""));
+            at.push(self.button(button).into());
+        }
+        if at.is_empty() {
+            invalid.message.clone()
+        } else {
+            format!("{}: {}", at.join(" · "), invalid.message)
+        }
+    }
+
+    pub fn saved_with_backup(self, path: &std::path::Path) -> String {
+        match self {
+            Lang::En => format!("Saved. The old file was copied to {}", path.display()),
+            Lang::Es => format!(
+                "Guardado. El archivo anterior se copió a {}",
+                path.display()
+            ),
         }
     }
 }

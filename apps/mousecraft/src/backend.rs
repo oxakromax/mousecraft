@@ -1,13 +1,16 @@
 //! Data access for the settings window. Every method blocks, so the UI only
 //! calls them from background tasks.
 
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
+use futures::channel::mpsc::UnboundedSender;
 use mousecraft_core::config::{ConfigError, default_path};
 use mousecraft_core::{AppInfo, Button, Config};
-use mousecraft_ipc::{Client, RequestBody, ResponseBody, Status};
+use mousecraft_ipc::{Client, IpcError, RequestBody, ResponseBody, Status};
 
 pub mod demo;
 
@@ -15,10 +18,10 @@ pub mod demo;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
     NotRunning,
+    /// The daemon did not answer in time.
+    NotResponding,
     /// An answer of the wrong kind from the daemon.
     Unexpected(String),
-    /// `mousecraftd` could not be started.
-    Spawn(String),
     /// A bug: the call panicked.
     Panicked(String),
     /// A message from the daemon or `mousecraft-core`, shown as it is.
@@ -65,47 +68,54 @@ pub trait Backend: Send {
     fn recent_apps(&mut self) -> Result<Vec<AppInfo>>;
     /// Wait for the next physical button press. `None` on timeout.
     fn capture_button(&mut self, timeout_ms: u32) -> Result<Option<Button>>;
-    fn start_daemon(&mut self) -> Result<()>;
 }
 
-/// Spawn `mousecraftd`, preferring the one installed next to this program.
-fn spawn_daemon() -> Result<()> {
-    let name = format!("mousecraftd{}", std::env::consts::EXE_SUFFIX);
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join(&name)))
-        .filter(|path| path.is_file());
-    let mut command = std::process::Command::new(sibling.unwrap_or_else(|| name.into()));
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command
-        .spawn()
-        .map_err(|e| BackendError::Spawn(e.to_string()))?;
-    // Reap it if it exits while this window is open.
-    std::thread::spawn(move || child.wait());
-    Ok(())
-}
-
+/// The daemon, over one connection that is remade when it dies. A request that
+/// timed out leaves the connection unusable, so it is dropped with it.
+#[derive(Default)]
 pub struct IpcBackend {
-    client: Client,
+    client: Option<Client>,
 }
 
 impl IpcBackend {
-    pub fn connect() -> std::io::Result<Self> {
-        Ok(Self {
-            client: Client::connect()?,
-        })
+    fn client(&mut self) -> io::Result<&mut Client> {
+        let client = match self.client.take() {
+            Some(client) => client,
+            None => Client::connect()?,
+        };
+        Ok(self.client.insert(client))
+    }
+
+    fn send(
+        &mut self,
+        body: RequestBody,
+    ) -> io::Result<std::result::Result<ResponseBody, IpcError>> {
+        let answer = self.client()?.request(body);
+        if answer.is_err() {
+            self.client = None;
+        }
+        answer
     }
 
     fn request(&mut self, body: RequestBody) -> Result<ResponseBody> {
-        self.client
-            .request(body)
-            .map_err(|e| BackendError::Message(e.to_string()))?
+        let reused = self.client.is_some();
+        let answer = match self.send(body.clone()) {
+            // The daemon may have restarted since the last request. Every
+            // request can safely be sent again.
+            Err(e) if reused && e.kind() != io::ErrorKind::TimedOut => self.send(body),
+            answer => answer,
+        };
+        answer
+            .map_err(io_error)?
             .map_err(|e| BackendError::Message(e.message))
+    }
+}
+
+fn io_error(error: io::Error) -> BackendError {
+    match error.kind() {
+        io::ErrorKind::TimedOut => BackendError::NotResponding,
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => BackendError::NotRunning,
+        _ => BackendError::Message(error.to_string()),
     }
 }
 
@@ -155,15 +165,34 @@ impl Backend for IpcBackend {
     }
 
     fn capture_button(&mut self, timeout_ms: u32) -> Result<Option<Button>> {
+        let timeout = Duration::from_millis(timeout_ms.into()) + Duration::from_secs(2);
+        self.client().map_err(io_error)?.set_timeout(Some(timeout));
         match self.request(RequestBody::CaptureButton { timeout_ms })? {
             ResponseBody::Captured { button } => Ok(button),
             other => Err(unexpected(other)),
         }
     }
+}
 
-    fn start_daemon(&mut self) -> Result<()> {
-        Ok(())
+/// Copy the file at `path` to `<path>.bak`, or `.bak.2`, `.bak.3`... so no
+/// earlier copy is lost. `None` if there is no file.
+pub fn backup(path: &Path) -> Result<Option<PathBuf>> {
+    if !path.exists() {
+        return Ok(None);
     }
+    let failed = |e: io::Error| BackendError::Message(format!("{}: {e}", path.display()));
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    let mut target = PathBuf::from(&name);
+    let mut n = 1;
+    while target.exists() {
+        n += 1;
+        let mut next = name.clone();
+        next.push(format!(".{n}"));
+        target = next.into();
+    }
+    std::fs::copy(path, &target).map_err(failed)?;
+    Ok(Some(target))
 }
 
 pub struct FileBackend {
@@ -216,10 +245,6 @@ impl Backend for FileBackend {
     fn capture_button(&mut self, _: u32) -> Result<Option<Button>> {
         Err(BackendError::NotRunning)
     }
-
-    fn start_daemon(&mut self) -> Result<()> {
-        spawn_daemon()
-    }
 }
 
 /// What one refresh saw.
@@ -229,8 +254,8 @@ pub struct Snapshot {
     pub config: Result<Config>,
 }
 
-/// The backend in use, re-picked on every refresh in normal mode: the daemon if
-/// it answers, the config file otherwise.
+/// The backend in use: the daemon while [`monitor`] is connected to it, the
+/// config file otherwise.
 pub struct Session {
     backend: Box<dyn Backend>,
 }
@@ -243,7 +268,6 @@ impl Session {
     }
 
     pub fn auto() -> Self {
-        // Starts on the file; the first refresh switches to IPC if it can.
         Self {
             backend: Box::new(FileBackend::new()),
         }
@@ -258,42 +282,110 @@ impl Session {
         self.backend.as_mut()
     }
 
-    /// Look at the daemon or the file again. Connecting happens without the
-    /// lock, so a slow daemon does not stall the other calls.
-    pub fn refresh(session: &Mutex<Session>) -> Snapshot {
-        let on_file = lock(session).backend.kind() == BackendKind::File;
-        // A client bug must not stop the fallback to the file.
-        let ipc = on_file.then(|| guard(IpcBackend::connect));
-        let mut session = lock(session);
-        if let Some(Ok(Ok(ipc))) = ipc {
-            session.backend = Box::new(ipc);
+    pub fn set_link(&mut self, up: bool) {
+        match (up, self.backend.kind()) {
+            (true, BackendKind::File) => self.backend = Box::new(IpcBackend::default()),
+            (false, BackendKind::Ipc) => self.backend = Box::new(FileBackend::new()),
+            _ => {}
         }
-        let status = match session.backend.status() {
-            Ok(status) => status,
-            Err(e) => {
-                log::warn!("lost the daemon: {e:?}");
-                session.backend = Box::new(FileBackend::new());
-                None
-            }
-        };
-        Snapshot {
-            kind: session.backend.kind(),
-            status,
-            config: session.backend.load(),
-        }
+    }
+
+    pub fn snapshot(&mut self) -> Result<Snapshot> {
+        Ok(Snapshot {
+            kind: self.backend.kind(),
+            status: self.backend.status()?,
+            config: self.backend.load(),
+        })
     }
 }
 
 /// A connection of its own for `CaptureButton`, which blocks for seconds and
-/// must not hold up the shared one.
+/// must not hold up the shared one. Dropping it cancels the capture.
 pub fn connect_for_capture(kind: BackendKind) -> Result<Box<dyn Backend>> {
     match kind {
         BackendKind::Demo => Ok(Box::new(demo::DemoBackend::new())),
         BackendKind::File => Err(BackendError::NotRunning),
-        // TODO: set `Client::set_timeout` here and in `IpcBackend::connect`
-        // once mousecraft-ipc offers it.
-        BackendKind::Ipc => IpcBackend::connect()
-            .map(|ipc| Box::new(ipc) as Box<dyn Backend>)
-            .map_err(|e| BackendError::Message(e.to_string())),
+        BackendKind::Ipc => Ok(Box::new(IpcBackend::default())),
+    }
+}
+
+/// What [`monitor`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// Subscribed to the daemon.
+    Up,
+    /// Something may have changed in the daemon.
+    Changed,
+    /// No daemon. Sent again after every failed attempt to reach it, so the
+    /// config file is re-read too.
+    Down,
+}
+
+/// The daemon only announces pause, focus and config changes, so the status
+/// (layer, warnings) is also read again after this many quiet seconds.
+const RESYNC_SECS: u32 = 10;
+const MAX_BACKOFF: Duration = Duration::from_secs(8);
+
+/// Follow the daemon on a thread of its own, reconnecting with backoff, until
+/// the receiver is dropped.
+pub fn monitor(events: UnboundedSender<Link>) {
+    std::thread::spawn(move || {
+        let first = Duration::from_millis(500);
+        let mut backoff = first;
+        loop {
+            if let Ok(mut subscription) = Client::connect().and_then(Client::subscribe) {
+                backoff = first;
+                if events.unbounded_send(Link::Up).is_err() {
+                    return;
+                }
+                let mut quiet = 0;
+                loop {
+                    let changed = match subscription.recv(Duration::from_secs(1)) {
+                        Ok(Some(_)) => true,
+                        Ok(None) => {
+                            quiet += 1;
+                            quiet >= RESYNC_SECS
+                        }
+                        Err(_) => break,
+                    };
+                    if events.is_closed() {
+                        return;
+                    }
+                    if changed {
+                        quiet = 0;
+                        if events.unbounded_send(Link::Changed).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            if events.unbounded_send(Link::Down).is_err() {
+                return;
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backups_never_replace_an_earlier_one() {
+        let dir = std::env::temp_dir().join(format!("mousecraft-backup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert_eq!(backup(&path), Ok(None));
+        std::fs::write(&path, "one").unwrap();
+        assert_eq!(backup(&path), Ok(Some(dir.join("config.toml.bak"))));
+        std::fs::write(&path, "two").unwrap();
+        assert_eq!(backup(&path), Ok(Some(dir.join("config.toml.bak.2"))));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml.bak")).unwrap(),
+            "one"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

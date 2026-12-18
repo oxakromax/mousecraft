@@ -121,6 +121,9 @@ impl RequestHandler for DaemonHandler {
                 };
                 let devices = devices
                     .into_iter()
+                    // Keyboards, power buttons and audio jacks are of no use
+                    // to clients.
+                    .filter(|device| device.is_pointer)
                     .map(|device| {
                         let is_grabbed = grabbed
                             .iter()

@@ -11,6 +11,7 @@ mousecraft-core.workspace = true
 mousecraft-ipc.workspace = true
 anyhow.workspace = true
 log.workspace = true
+futures = "0.3"
 env_logger.workspace = true
 # gpui-component 1.0 pins gpui =0.3.0, so the whole tree has a single gpui.
 gpui = "0.3"

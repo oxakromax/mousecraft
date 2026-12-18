@@ -1,25 +1,31 @@
 //! mousecraft settings app (GPUI). See docs/ARCHITECTURE.md, "Settings app".
 
+// A release build is a windowed program: no console on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme, ThemeMode};
 
 mod backend;
 mod model;
+mod service;
 mod strings;
 mod ui;
 
 const USAGE: &str = "usage: mousecraft [--demo] [--theme light|dark] [--show PROFILE:LAYER|add]
+       mousecraft --start-daemon
 
   --demo          sample data, no daemon and no config file
   --theme         force a theme instead of following the system
-  --show          (with --demo) open on that profile and layer, or on the
-                  new-profile panel";
+  --show          open on that profile and layer, or on the new-profile panel
+  --start-daemon  start mousecraftd and exit, without a window";
 
 #[derive(Debug, Default)]
 pub struct Options {
     pub demo: bool,
     pub theme: Option<ThemeMode>,
     pub show: Option<String>,
+    pub start_daemon: bool,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -27,6 +33,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => options.demo = true,
+            "--start-daemon" => options.start_daemon = true,
             "--theme" => {
                 options.theme = Some(match args.next().as_deref() {
                     Some("light") => ThemeMode::Light,
@@ -50,6 +57,9 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(2);
         }
     };
+    if options.start_daemon {
+        return service::start().map_err(anyhow::Error::msg);
+    }
     let lang = strings::Lang::from_env();
 
     gpui_platform::application()

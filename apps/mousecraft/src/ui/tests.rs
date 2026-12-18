@@ -52,9 +52,6 @@ impl Backend for Broken {
     fn capture_button(&mut self, timeout_ms: u32) -> Result<Option<Button>> {
         self.inner.capture_button(timeout_ms)
     }
-    fn start_daemon(&mut self) -> Result<()> {
-        Ok(())
-    }
 }
 
 fn break_backend(
@@ -93,6 +90,7 @@ fn open(cx: &mut TestAppContext) -> (Entity<SettingsView>, &mut VisualTestContex
             demo: true,
             theme: None,
             show: None,
+            start_daemon: false,
         };
         let view = cx.new(|cx| SettingsView::new(&options, Lang::En, window, cx));
         *out.borrow_mut() = Some(view.clone());
@@ -321,4 +319,43 @@ fn typing_in_a_number_field(cx: &mut TestAppContext) {
     cx.simulate_input("x");
     let (speed, _, invalid, can_apply) = speeds(cx);
     assert_eq!((speed, invalid, can_apply), (750.0, true, false));
+}
+
+#[gpui::test]
+fn overwriting_an_invalid_file_asks_and_keeps_a_copy(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("mousecraft-ui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "not a config").expect("write");
+
+    let (view, cx) = open(cx);
+    view.update(cx, |view, _| {
+        view.config_path = path.clone();
+        view.status.as_mut().expect("status").config_error = Some("broken".into());
+    });
+    rename_layer(&view, cx, "Changed");
+
+    cx.update(|window, cx| view.update(cx, |view, cx| view.apply(window, cx)));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.confirm_overwrite));
+    assert_ne!(saved_name(&view, cx), "Changed");
+    assert!(!path.with_extension("toml.bak").exists());
+
+    cx.update(|window, cx| view.update(cx, |view, cx| view.overwrite(window, cx)));
+    cx.run_until_parked();
+    assert_eq!(saved_name(&view, cx), "Changed");
+    let copy = std::fs::read_to_string(path.with_extension("toml.bak"));
+    assert_eq!(copy.expect("backup"), "not a config");
+    std::fs::remove_dir_all(dir).expect("clean up");
+}
+
+#[gpui::test]
+fn an_invalid_draft_cannot_be_applied(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    rename_layer(&view, cx, "Changed");
+    assert!(view.read_with(cx, |view, _| view.can_apply()));
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| e.profile_mut().name = String::new());
+    });
+    assert!(!view.read_with(cx, |view, _| view.can_apply()));
 }

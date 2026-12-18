@@ -1,20 +1,25 @@
 //! The window: its state, and how backend results flow into it.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::StreamExt;
+use futures::channel::mpsc;
 use gpui::{AppContext, Context, FocusHandle, Keystroke, Subscription, Window};
-use mousecraft_core::config::{Action, AppMatch, SequenceStep};
-use mousecraft_core::{AppInfo, Button, Key};
+use mousecraft_core::config::{Action, AppMatch, SequenceStep, default_path};
+use mousecraft_core::{Button, Key};
 use mousecraft_ipc::Status;
 
 use crate::Options;
 use crate::backend::{
-    Backend, BackendError, BackendKind, Result, Session, Snapshot, connect_for_capture, guard, lock,
+    Backend, BackendError, BackendKind, Link, Result, Session, Snapshot, backup,
+    connect_for_capture, guard, lock, monitor,
 };
 use crate::model::{Editor, recorded_key};
+use crate::service;
 use crate::strings::Lang;
 
 mod view;
@@ -22,7 +27,6 @@ mod widgets;
 
 use widgets::{NewProfileForm, Widgets};
 
-const POLL: Duration = Duration::from_secs(2);
 const CAPTURE_MS: u32 = 5000;
 /// A call still unanswered after this shows "daemon not responding".
 const SLOW: Duration = Duration::from_secs(2);
@@ -54,6 +58,22 @@ pub struct SettingsView {
     /// Only locked from background tasks.
     session: Arc<Mutex<Session>>,
     kind: Option<BackendKind>,
+    /// Whether the daemon monitor is subscribed.
+    link_up: bool,
+    refreshing: bool,
+    /// Something changed while a refresh was running.
+    refresh_again: bool,
+    /// The last request to the daemon timed out.
+    unresponsive: bool,
+    /// Waiting for the user to confirm overwriting an invalid config file.
+    confirm_overwrite: bool,
+    /// The file backed up before overwriting it.
+    config_path: PathBuf,
+    /// Whether the daemon starts at login; `None` hides the switch.
+    autostart: Option<bool>,
+    /// A failure to start the daemon or to change `autostart`.
+    service_error: Option<String>,
+    demo: bool,
     status: Option<Status>,
     editor: Option<Editor>,
     load_error: Option<BackendError>,
@@ -121,22 +141,35 @@ impl SettingsView {
             }
         });
 
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                let Ok(task) = this.update_in(cx, |this, window, cx| this.refresh(window, cx))
-                else {
-                    break;
-                };
-                task.await;
-                cx.background_executor().timer(POLL).await;
-            }
-        })
-        .detach();
+        if !options.demo {
+            let (sender, mut events) = mpsc::unbounded();
+            monitor(sender);
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(link) = events.next().await {
+                    let handled =
+                        this.update_in(cx, |this, window, cx| this.on_link(link, window, cx));
+                    if handled.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 
-        Self {
+        let mut view = Self {
+            demo: options.demo,
+            link_up: false,
+            refreshing: false,
+            refresh_again: false,
+            unresponsive: false,
+            confirm_overwrite: false,
+            config_path: default_path(),
+            // The demo never touches the system.
+            autostart: options.demo.then_some(false),
+            service_error: None,
             lang,
             session: Arc::new(Mutex::new(session)),
             kind: None,
@@ -159,10 +192,16 @@ impl SettingsView {
             recording_before_click: None,
             unrecordable: false,
             focus,
-            show: options.demo.then(|| options.show.clone()).flatten(),
+            show: options.show.clone(),
             _keystrokes: keystrokes,
             _activation: activation,
+        };
+        if options.demo {
+            view.refresh(window, cx);
+        } else {
+            view.query_autostart(window, cx);
         }
+        view
     }
 
     fn watch(&self, deadline: Duration, window: &mut Window, cx: &mut Context<Self>) -> Watch {
@@ -245,27 +284,71 @@ impl SettingsView {
     }
 
     fn fail_with(&mut self, error: &BackendError) {
+        self.unresponsive |= *error == BackendError::NotResponding;
         self.fail(self.lang.backend_error(error));
     }
 
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Task<()> {
+    fn on_link(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
+        match link {
+            Link::Up => self.link_up = true,
+            Link::Down => {
+                self.link_up = false;
+                self.unresponsive = false;
+            }
+            Link::Changed => {}
+        }
+        self.refresh(window, cx);
+    }
+
+    /// Read the status and the config again. Calls made while one is running
+    /// are folded into a single further one.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refreshing {
+            self.refresh_again = true;
+            return;
+        }
+        self.refreshing = true;
         let epoch = self.epoch;
+        let up = self.link_up;
         self.call(
             SLOW,
             window,
             cx,
-            Session::refresh,
-            move |this, snapshot, window, cx| match snapshot {
-                Ok(snapshot) if this.epoch == epoch => this.apply_snapshot(snapshot, window, cx),
-                Ok(_) => {}
-                Err(error) => this.fail_with(&error),
+            move |session| {
+                let mut session = lock(session);
+                session.set_link(up);
+                (session.backend().kind(), session.snapshot())
+            },
+            move |this, result, window, cx| {
+                this.refreshing = false;
+                match result {
+                    // It raced with a write, so it may show the old state.
+                    Ok((_, Ok(_))) if this.epoch != epoch => this.refresh_again = true,
+                    Ok((_, Ok(snapshot))) => {
+                        this.unresponsive = false;
+                        this.apply_snapshot(snapshot, window, cx);
+                    }
+                    Ok((kind, Err(error))) => {
+                        log::warn!("cannot read the daemon status: {error:?}");
+                        this.kind = Some(kind);
+                        this.unresponsive = error == BackendError::NotResponding;
+                    }
+                    Err(error) => this.fail_with(&error),
+                }
+                if std::mem::take(&mut this.refresh_again) {
+                    this.refresh(window, cx);
+                }
             },
         )
+        .detach();
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         self.kind = Some(snapshot.kind);
         self.status = snapshot.status;
+        if self.config_error().is_none() {
+            self.confirm_overwrite = false;
+        }
         match snapshot.config {
             Ok(config) => {
                 self.load_error = None;
@@ -313,6 +396,7 @@ impl SettingsView {
             self.message = None;
             self.notice = None;
             self.confirm_remove_layer = false;
+            self.confirm_overwrite = false;
             cx.notify();
         }
     }
@@ -331,36 +415,71 @@ impl SettingsView {
             && self
                 .editor
                 .as_ref()
-                .is_some_and(|e| e.is_dirty() && e.problems().is_empty())
+                .is_some_and(|e| e.is_dirty() && e.draft.validate().is_ok())
     }
 
+    /// Why the daemon is running on defaults instead of the config file.
+    fn config_error(&self) -> Option<&str> {
+        self.status.as_ref()?.config_error.as_deref()
+    }
+
+    /// The Apply button. Overwriting an invalid file asks first.
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_apply() {
             return;
         }
+        if self.config_error().is_some() {
+            self.confirm_overwrite = true;
+            cx.notify();
+            return;
+        }
+        self.write(false, window, cx);
+    }
+
+    fn overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_overwrite && self.can_apply() {
+            self.confirm_overwrite = false;
+            self.write(true, window, cx);
+        }
+    }
+
+    fn write(&mut self, keep_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = &self.editor else { return };
         let config = editor.draft.clone();
         self.applying = true;
         self.message = None;
         self.epoch += 1;
         let sent = config.clone();
+        let path = keep_copy.then(|| self.config_path.clone());
         self.request(
             window,
             cx,
-            move |backend| backend.save(&sent),
-            move |this, saved, _, _| {
+            move |backend| {
+                let copy = path.as_deref().map(backup).transpose()?.flatten();
+                backend.save(&sent)?;
+                Ok(copy)
+            },
+            move |this, saved, window, cx| {
                 this.applying = false;
                 this.epoch += 1;
-                if saved.is_some() {
-                    if let Some(editor) = &mut this.editor {
-                        editor.mark_saved(config);
-                    }
-                    this.conflict = false;
-                    this.message = Some(Message {
-                        text: this.lang.applied().into(),
-                        error: false,
-                    });
+                let Some(copy) = saved else { return };
+                if let Some(editor) = &mut this.editor {
+                    editor.mark_saved(config);
                 }
+                if let Some(status) = &mut this.status
+                    && let Some(error) = status.config_error.take()
+                {
+                    status.warnings.retain(|warning| *warning != error);
+                }
+                this.conflict = false;
+                this.message = Some(Message {
+                    text: match copy {
+                        Some(path) => this.lang.saved_with_backup(&path),
+                        None => this.lang.applied().into(),
+                    },
+                    error: false,
+                });
+                this.refresh(window, cx);
             },
         );
     }
@@ -414,13 +533,59 @@ impl SettingsView {
     }
 
     fn start_daemon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.message = None;
-        self.request(
+        self.service_error = None;
+        self.call(
+            SLOW,
             window,
             cx,
-            |backend| backend.start_daemon(),
-            |_, _, _, _| {},
-        );
+            |_| service::start(),
+            |this, result, _, _| {
+                if let Err(error) = result
+                    .map_err(|e| this.lang.backend_error(&e))
+                    .and_then(|r| r)
+                {
+                    this.service_error = Some(format!("{} {error}", this.lang.start_failed()));
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn query_autostart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.call(
+            SLOW,
+            window,
+            cx,
+            |_| service::autostart(),
+            |this, result, _, _| this.autostart = result.ok().flatten(),
+        )
+        .detach();
+    }
+
+    /// The switch shows what the system reports once the change is done.
+    fn set_autostart(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.service_error = None;
+        if self.demo {
+            self.autostart = Some(on);
+            cx.notify();
+            return;
+        }
+        self.call(
+            SLOW,
+            window,
+            cx,
+            move |_| service::set_autostart(on),
+            |this, result, window, cx| {
+                if let Err(error) = result
+                    .map_err(|e| this.lang.backend_error(&e))
+                    .and_then(|r| r)
+                {
+                    this.service_error = Some(format!("{} {error}", this.lang.autostart_failed()));
+                }
+                this.query_autostart(window, cx);
+            },
+        )
+        .detach();
     }
 
     fn identify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -484,14 +649,6 @@ impl SettingsView {
             self.reset_widgets();
             self.close_new_profile(window, cx);
         }
-    }
-
-    fn add_recent_profile(&mut self, app: &AppInfo, window: &mut Window, cx: &mut Context<Self>) {
-        let entry = AppMatch {
-            process: Some(app.process_name.clone()),
-            ..Default::default()
-        };
-        self.add_profile(&app.process_name, entry, window, cx);
     }
 
     /// The key list at `target`, if it still holds keys.

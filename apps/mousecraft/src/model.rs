@@ -1,14 +1,11 @@
 //! View-model of the settings window. No GPUI here: everything is unit-testable.
-//!
-//! Nothing in this module calls `Config::validate` or other logic that lives in
-//! `mousecraft-core`; [`Editor::problems`] only covers what this UI can produce.
 
 use std::collections::BTreeMap;
 
 use mousecraft_core::config::{
-    Action, AppMatch, KeyMode, MAX_LAYERS, ScrollDirection, ScrollMode, SequenceStep,
+    Action, AppMatch, ConfigError, KeyMode, MAX_LAYERS, ScrollDirection, ScrollMode, SequenceStep,
 };
-use mousecraft_core::{Button, Config, Key, Layer, Profile};
+use mousecraft_core::{AppInfo, Button, Config, Key, Layer, Profile};
 
 /// What the action dropdown offers. `Unset` removes the binding (so layer 1 or
 /// the Default profile can provide one); `PassThrough` is `Action::Default`.
@@ -278,7 +275,6 @@ impl StepKind {
 }
 
 pub const MAX_STEPS: usize = 64;
-pub const MAX_TOTAL_DELAY_MS: u64 = 10_000;
 
 /// A typed delay; `None` unless it is a whole number of milliseconds.
 pub fn parse_delay(text: &str) -> Option<u32> {
@@ -287,27 +283,93 @@ pub fn parse_delay(text: &str) -> Option<u32> {
     digits.then(|| text.parse().ok()).flatten()
 }
 
-/// Something that would make the daemon reject the config.
+/// Why the draft would be rejected, and what it is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Problem {
-    EmptyProfileName,
-    DuplicateProfileName(String),
-    NoMatch(String),
-    NoKeys {
-        profile: String,
+pub struct Invalid {
+    /// 0-based, when it is about one profile.
+    pub profile: Option<usize>,
+    pub place: Place,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Name,
+    /// The app match entries.
+    Matches,
+    /// A binding in the 0-based layer.
+    Binding {
         layer: usize,
         button: Button,
     },
-    NoProgram {
-        profile: String,
-        layer: usize,
-        button: Button,
-    },
-    OutOfRange {
-        profile: String,
-        layer: usize,
-        button: Button,
-    },
+    Other,
+}
+
+/// Read `ConfigError::Invalid { at, .. }`, such as
+/// `profiles[1].layers[0].bindings.back.steps[2]`.
+fn locate(at: &str) -> (Option<usize>, Place) {
+    let index = |part: &str, name: &str| -> Option<usize> {
+        part.strip_prefix(name)?
+            .strip_prefix('[')?
+            .strip_suffix(']')?
+            .parse()
+            .ok()
+    };
+    let parts: Vec<&str> = at.split('.').collect();
+    let Some(profile) = parts.first().and_then(|p| index(p, "profiles")) else {
+        return (None, Place::Other);
+    };
+    let place = match parts.get(1..) {
+        Some(["name"]) => Place::Name,
+        Some([first, ..]) if first.starts_with("matches") => Place::Matches,
+        Some([layer, "bindings", button, ..]) => {
+            match (index(layer, "layers"), button_from_key(button)) {
+                (Some(layer), Some(button)) => Place::Binding { layer, button },
+                _ => Place::Other,
+            }
+        }
+        _ => Place::Other,
+    };
+    (Some(profile), place)
+}
+
+/// The names bindings have in the config file.
+fn button_from_key(key: &str) -> Option<Button> {
+    use Button::*;
+    Some(match key {
+        "left" => Left,
+        "right" => Right,
+        "middle" => Middle,
+        "back" => Back,
+        "forward" => Forward,
+        "extra1" => Extra1,
+        "extra2" => Extra2,
+        "extra3" => Extra3,
+        "wheel_up" => WheelUp,
+        "wheel_down" => WheelDown,
+        "wheel_left" => WheelLeft,
+        "wheel_right" => WheelRight,
+        _ => return None,
+    })
+}
+
+/// The profile to offer for a recently used app: its name and match. `None` if
+/// the app has nothing to match it by.
+pub fn recent_entry(app: &AppInfo) -> Option<(String, AppMatch)> {
+    let filled = |text: &str| Some(text.trim().to_string()).filter(|t| !t.is_empty());
+    if let Some(process) = filled(&app.process_name) {
+        let entry = AppMatch {
+            process: Some(process.clone()),
+            ..Default::default()
+        };
+        return Some((process, entry));
+    }
+    let class = filled(app.window_class.as_deref()?)?;
+    let entry = AppMatch {
+        class: Some(class.clone()),
+        ..Default::default()
+    };
+    Some((class, entry))
 }
 
 /// The draft being edited, next to the last saved config.
@@ -551,95 +613,18 @@ impl Editor {
         self.select_profile(at.min(self.draft.profiles.len() - 1));
     }
 
-    pub fn problems(&self) -> Vec<Problem> {
-        let mut problems = Vec::new();
-        let mut names = Vec::new();
-        for (index, profile) in self.draft.profiles.iter().enumerate() {
-            let lower = profile.name.to_lowercase();
-            if profile.name.trim().is_empty() {
-                problems.push(Problem::EmptyProfileName);
-            } else if names.contains(&lower) {
-                problems.push(Problem::DuplicateProfileName(profile.name.clone()));
-            }
-            names.push(lower);
-            if index > 0 && !profile.matches.iter().any(|m| *m != AppMatch::default()) {
-                problems.push(Problem::NoMatch(profile.name.clone()));
-            }
-            for (layer, l) in profile.layers.iter().enumerate() {
-                for (&button, action) in &l.bindings {
-                    let profile = profile.name.clone();
-                    let layer = layer + 1;
-                    match action {
-                        Action::Keys { keys, .. } if keys.is_empty() => {
-                            problems.push(Problem::NoKeys {
-                                profile,
-                                layer,
-                                button,
-                            })
-                        }
-                        Action::Run { argv } if argv.first().is_none_or(String::is_empty) => {
-                            problems.push(Problem::NoProgram {
-                                profile,
-                                layer,
-                                button,
-                            })
-                        }
-                        Action::Sequence { steps } => {
-                            let delay: u64 = steps
-                                .iter()
-                                .map(|s| match s {
-                                    SequenceStep::Delay { ms } => u64::from(*ms),
-                                    _ => 0,
-                                })
-                                .sum();
-                            if steps.iter().any(
-                                |s| matches!(s, SequenceStep::Keys { keys } if keys.is_empty()),
-                            ) {
-                                problems.push(Problem::NoKeys {
-                                    profile,
-                                    layer,
-                                    button,
-                                });
-                            } else if steps.len() > MAX_STEPS || delay > MAX_TOTAL_DELAY_MS {
-                                problems.push(Problem::OutOfRange {
-                                    profile,
-                                    layer,
-                                    button,
-                                });
-                            }
-                        }
-                        Action::Scroll {
-                            speed,
-                            max_speed,
-                            acceleration,
-                            rate_hz,
-                            steps,
-                            repeat_ms,
-                            ..
-                        } => {
-                            let ok = speed.is_finite()
-                                && *speed > 0.0
-                                && max_speed.is_finite()
-                                && max_speed >= speed
-                                && acceleration.is_finite()
-                                && *acceleration >= 0.0
-                                && (30..=1000).contains(rate_hz)
-                                && (1..=100).contains(steps)
-                                && (*repeat_ms == 0 || *repeat_ms >= 10);
-                            if !ok {
-                                problems.push(Problem::OutOfRange {
-                                    profile,
-                                    layer,
-                                    button,
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        problems
+    /// The first thing `mousecraft-core` rejects in the draft.
+    pub fn invalid(&self) -> Option<Invalid> {
+        let error = self.draft.validate().err()?;
+        let ((profile, place), message) = match error {
+            ConfigError::Invalid { at, message } => (locate(&at), message),
+            other => ((None, Place::Other), other.to_string()),
+        };
+        Some(Invalid {
+            profile,
+            place,
+            message,
+        })
     }
 }
 
@@ -1198,6 +1183,11 @@ mod tests {
         assert_eq!(ed.profile().layers.len(), MAX_LAYERS);
     }
 
+    fn rejected(ed: &Editor) -> (Option<usize>, Place) {
+        let invalid = ed.invalid().expect("the draft is valid");
+        (invalid.profile, invalid.place)
+    }
+
     #[test]
     fn duplicating_a_profile_copies_bindings_with_a_unique_name() {
         let mut ed = editor();
@@ -1208,14 +1198,14 @@ mod tests {
         assert_eq!(ed.profile().name, "Firefox 2");
         assert_eq!(ed.action(Button::Middle), Some(&Action::Disabled));
         assert_eq!(ed.profile().matches, vec![AppMatch::default()]);
-        assert_eq!(ed.problems(), vec![Problem::NoMatch("Firefox 2".into())]);
+        assert_eq!(rejected(&ed), (Some(2), Place::Matches));
     }
 
     #[test]
     fn duplicating_default_asks_for_an_app() {
         let mut ed = editor();
         ed.duplicate_profile("Default copy");
-        assert_eq!(ed.problems(), vec![Problem::NoMatch("Default copy".into())]);
+        assert_eq!(rejected(&ed), (Some(1), Place::Matches));
     }
 
     #[test]
@@ -1233,16 +1223,46 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_actions_are_reported() {
+    fn invalid_says_where_the_draft_is_wrong() {
         let mut ed = editor();
-        ed.set_action_kind(Button::Back, ActionKind::Keys);
-        ed.set_action_kind(Button::Forward, ActionKind::Run);
-        ed.set_action_kind(Button::Middle, ActionKind::Sequence);
-        assert_eq!(ed.problems().len(), 3);
-        ed.set_action_kind(Button::Back, ActionKind::Scroll);
-        ed.set_action_kind(Button::Forward, ActionKind::LayerNext);
-        ed.set_action_kind(Button::Middle, ActionKind::Unset);
-        assert!(ed.problems().is_empty());
+        assert_eq!(ed.invalid(), None);
+        for (button, incomplete) in [
+            (Button::Back, ActionKind::Keys),
+            (Button::Forward, ActionKind::Run),
+            (Button::Middle, ActionKind::Sequence),
+        ] {
+            ed.set_action_kind(button, incomplete);
+            let place = Place::Binding { layer: 0, button };
+            assert_eq!(rejected(&ed), (Some(0), place));
+            ed.set_action_kind(button, ActionKind::Unset);
+        }
+        assert!(ed.add_profile("Firefox", firefox()));
+        ed.draft.profiles[1].name = "default".into();
+        assert_eq!(rejected(&ed), (Some(1), Place::Name));
+        ed.draft.version += 1;
+        assert_eq!(rejected(&ed), (None, Place::Other));
+    }
+
+    #[test]
+    fn a_recent_app_never_matches_an_empty_name() {
+        let mut app = AppInfo {
+            process_name: "  firefox  ".into(),
+            window_class: Some("Navigator".into()),
+            title: None,
+        };
+        let by_process = AppMatch {
+            process: Some("firefox".into()),
+            ..AppMatch::default()
+        };
+        assert_eq!(recent_entry(&app), Some(("firefox".into(), by_process)));
+        app.process_name = "  ".into();
+        let by_class = AppMatch {
+            class: Some("Navigator".into()),
+            ..AppMatch::default()
+        };
+        assert_eq!(recent_entry(&app), Some(("Navigator".into(), by_class)));
+        app.window_class = Some(" ".into());
+        assert_eq!(recent_entry(&app), None);
     }
 
     #[test]
