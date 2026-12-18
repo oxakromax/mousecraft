@@ -1,0 +1,651 @@
+//! Pure translations between Linux evdev events and mousecraft's input/output model.
+//!
+//! Everything in this module is deterministic and free of file descriptors so it can be
+//! unit-tested without touching real input devices.
+
+use evdev::{EventType, InputEvent, KeyCode, RelativeAxisCode, SynchronizationCode};
+use mousecraft_core::{Button, Key, WheelAxis};
+
+use crate::DeviceDescriptor;
+
+/// Physical mouse buttons understood by the engine: `BTN_LEFT` through `BTN_TASK`.
+pub const POINTER_BUTTONS: [KeyCode; 8] = [
+    KeyCode::BTN_LEFT,
+    KeyCode::BTN_RIGHT,
+    KeyCode::BTN_MIDDLE,
+    KeyCode::BTN_SIDE,
+    KeyCode::BTN_EXTRA,
+    KeyCode::BTN_FORWARD,
+    KeyCode::BTN_BACK,
+    KeyCode::BTN_TASK,
+];
+
+pub const WHEEL_AXES: [RelativeAxisCode; 4] = [
+    RelativeAxisCode::REL_WHEEL,
+    RelativeAxisCode::REL_HWHEEL,
+    RelativeAxisCode::REL_WHEEL_HI_RES,
+    RelativeAxisCode::REL_HWHEEL_HI_RES,
+];
+
+/// Names starting with this prefix belong to mousecraft's own uinput devices.
+pub const VIRTUAL_PREFIX: &str = "mousecraft:";
+
+/// Map a Linux key code to a mousecraft button, if it is one of the pointer buttons.
+pub fn button_from_evdev(code: u16) -> Option<Button> {
+    match code {
+        c if c == KeyCode::BTN_LEFT.0 => Some(Button::Left),
+        c if c == KeyCode::BTN_RIGHT.0 => Some(Button::Right),
+        c if c == KeyCode::BTN_MIDDLE.0 => Some(Button::Middle),
+        c if c == KeyCode::BTN_SIDE.0 => Some(Button::Back),
+        c if c == KeyCode::BTN_EXTRA.0 => Some(Button::Forward),
+        c if c == KeyCode::BTN_FORWARD.0 => Some(Button::Extra1),
+        c if c == KeyCode::BTN_BACK.0 => Some(Button::Extra2),
+        c if c == KeyCode::BTN_TASK.0 => Some(Button::Extra3),
+        _ => None,
+    }
+}
+
+/// Map a mousecraft button (Left..=Extra3) back to its Linux key code.
+pub fn button_to_evdev(button: Button) -> Option<KeyCode> {
+    match button {
+        Button::Left => Some(KeyCode::BTN_LEFT),
+        Button::Right => Some(KeyCode::BTN_RIGHT),
+        Button::Middle => Some(KeyCode::BTN_MIDDLE),
+        Button::Back => Some(KeyCode::BTN_SIDE),
+        Button::Forward => Some(KeyCode::BTN_EXTRA),
+        Button::Extra1 => Some(KeyCode::BTN_FORWARD),
+        Button::Extra2 => Some(KeyCode::BTN_BACK),
+        Button::Extra3 => Some(KeyCode::BTN_TASK),
+        Button::WheelUp | Button::WheelDown | Button::WheelLeft | Button::WheelRight => None,
+    }
+}
+
+/// Map a relative axis code to its wheel axis and whether it is a hi-res axis.
+pub fn wheel_axis_from_rel(code: u16) -> Option<(WheelAxis, bool)> {
+    match code {
+        c if c == RelativeAxisCode::REL_WHEEL.0 => Some((WheelAxis::Vertical, false)),
+        c if c == RelativeAxisCode::REL_WHEEL_HI_RES.0 => Some((WheelAxis::Vertical, true)),
+        c if c == RelativeAxisCode::REL_HWHEEL.0 => Some((WheelAxis::Horizontal, false)),
+        c if c == RelativeAxisCode::REL_HWHEEL_HI_RES.0 => Some((WheelAxis::Horizontal, true)),
+        _ => None,
+    }
+}
+
+/// How a wheel event in a frame should be handled. A hi-res wheel sends both a
+/// hi-res event and a matching classic low-res event in the same frame; only the
+/// hi-res value goes to the engine, and the low-res event is dropped when it is
+/// consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelRole {
+    HiRes(WheelAxis),
+    PairedLowRes(WheelAxis),
+    ClassicLowRes(WheelAxis),
+    Other,
+}
+
+fn wheel_axis_index(axis: WheelAxis) -> usize {
+    match axis {
+        WheelAxis::Vertical => 0,
+        WheelAxis::Horizontal => 1,
+    }
+}
+
+/// Classify each event of a frame for wheel input handling.
+pub fn classify_wheel_events(frame: &[InputEvent]) -> Vec<WheelRole> {
+    let mut has_hi = [false; 2];
+    for event in frame {
+        if event.event_type() == EventType::RELATIVE
+            && let Some((axis, true)) = wheel_axis_from_rel(event.code())
+        {
+            has_hi[wheel_axis_index(axis)] = true;
+        }
+    }
+    frame
+        .iter()
+        .map(|event| {
+            if event.event_type() != EventType::RELATIVE {
+                return WheelRole::Other;
+            }
+            match wheel_axis_from_rel(event.code()) {
+                Some((axis, true)) => WheelRole::HiRes(axis),
+                Some((axis, false)) if has_hi[wheel_axis_index(axis)] => {
+                    WheelRole::PairedLowRes(axis)
+                }
+                Some((axis, false)) => WheelRole::ClassicLowRes(axis),
+                None => WheelRole::Other,
+            }
+        })
+        .collect()
+}
+
+/// A classic wheel event (`REL_WHEEL`/`REL_HWHEEL` value, usually ±1) expressed in
+/// hi-res units (120 per notch).
+pub fn classic_wheel_delta(value: i32) -> i32 {
+    value.saturating_mul(120)
+}
+
+pub fn hi_res_rel(axis: WheelAxis) -> RelativeAxisCode {
+    match axis {
+        WheelAxis::Vertical => RelativeAxisCode::REL_WHEEL_HI_RES,
+        WheelAxis::Horizontal => RelativeAxisCode::REL_HWHEEL_HI_RES,
+    }
+}
+
+pub fn low_res_rel(axis: WheelAxis) -> RelativeAxisCode {
+    match axis {
+        WheelAxis::Vertical => RelativeAxisCode::REL_WHEEL,
+        WheelAxis::Horizontal => RelativeAxisCode::REL_HWHEEL,
+    }
+}
+
+pub fn is_syn_report(event: &InputEvent) -> bool {
+    event.event_type() == EventType::SYNCHRONIZATION
+        && event.code() == SynchronizationCode::SYN_REPORT.0
+}
+
+/// Split a stream of evdev events into SYN_REPORT-terminated frames.
+#[derive(Debug, Default)]
+pub struct FrameSplitter {
+    pending: Vec<InputEvent>,
+}
+
+impl FrameSplitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add events read from one `read(2)` and return any frames that are now complete.
+    /// The final SYN_REPORT is kept as the last event of each returned frame.
+    pub fn push(&mut self, events: impl IntoIterator<Item = InputEvent>) -> Vec<Vec<InputEvent>> {
+        let mut frames = Vec::new();
+        for event in events {
+            self.pending.push(event);
+            if is_syn_report(&event) {
+                frames.push(std::mem::take(&mut self.pending));
+            }
+        }
+        frames
+    }
+}
+
+/// Persistent per-device (per-clone) accumulator that turns hi-res wheel output into
+/// classic `REL_WHEEL`/`REL_HWHEEL` notches.
+#[derive(Debug, Default, Clone)]
+pub struct WheelOutputAcc {
+    rem: [i32; 2],
+}
+
+impl WheelOutputAcc {
+    fn index(axis: WheelAxis) -> usize {
+        match axis {
+            WheelAxis::Vertical => 0,
+            WheelAxis::Horizontal => 1,
+        }
+    }
+
+    /// Feed `delta` hi-res units for `axis`; returns the classic notch values to emit
+    /// (`1` for up/right, `-1` for down/left), one element per crossed 120-unit boundary.
+    pub fn push(&mut self, axis: WheelAxis, delta: i32) -> Vec<i32> {
+        let idx = Self::index(axis);
+        let total = i64::from(self.rem[idx]) + i64::from(delta);
+        let notches = total / 120;
+        self.rem[idx] = (total % 120) as i32;
+        if notches == 0 {
+            Vec::new()
+        } else {
+            let value = if notches > 0 { 1 } else { -1 };
+            vec![value; notches.unsigned_abs() as usize]
+        }
+    }
+}
+
+/// Whether a device name belongs to one of our own virtual devices.
+pub fn is_own_virtual_name(name: &str) -> bool {
+    name.starts_with(VIRTUAL_PREFIX)
+}
+
+/// A keyboard-like capability set is one that reports letter keys. Mice sometimes
+/// expose media keys; those are not letter keys and do not make a keyboard.
+pub fn keys_look_like_keyboard(keys: impl IntoIterator<Item = u16>) -> bool {
+    keys.into_iter()
+        .any(|code| (KeyCode::KEY_A.0..=KeyCode::KEY_Z.0).contains(&code))
+}
+
+/// Decide whether the backend may grab this device at all, before asking `wants_device`.
+pub fn device_is_eligible(descriptor: &DeviceDescriptor, looks_like_keyboard: bool) -> bool {
+    !is_own_virtual_name(&descriptor.name) && descriptor.is_pointer && !looks_like_keyboard
+}
+
+/// Map a mousecraft [`Key`] to its Linux `KEY_*` code.
+pub fn key_to_evdev(key: Key) -> KeyCode {
+    use Key::*;
+    match key {
+        Ctrl => KeyCode::KEY_LEFTCTRL,
+        Shift => KeyCode::KEY_LEFTSHIFT,
+        Alt => KeyCode::KEY_LEFTALT,
+        Super => KeyCode::KEY_LEFTMETA,
+
+        A => KeyCode::KEY_A,
+        B => KeyCode::KEY_B,
+        C => KeyCode::KEY_C,
+        D => KeyCode::KEY_D,
+        E => KeyCode::KEY_E,
+        F => KeyCode::KEY_F,
+        G => KeyCode::KEY_G,
+        H => KeyCode::KEY_H,
+        I => KeyCode::KEY_I,
+        J => KeyCode::KEY_J,
+        K => KeyCode::KEY_K,
+        L => KeyCode::KEY_L,
+        M => KeyCode::KEY_M,
+        N => KeyCode::KEY_N,
+        O => KeyCode::KEY_O,
+        P => KeyCode::KEY_P,
+        Q => KeyCode::KEY_Q,
+        R => KeyCode::KEY_R,
+        S => KeyCode::KEY_S,
+        T => KeyCode::KEY_T,
+        U => KeyCode::KEY_U,
+        V => KeyCode::KEY_V,
+        W => KeyCode::KEY_W,
+        X => KeyCode::KEY_X,
+        Y => KeyCode::KEY_Y,
+        Z => KeyCode::KEY_Z,
+
+        Digit0 => KeyCode::KEY_0,
+        Digit1 => KeyCode::KEY_1,
+        Digit2 => KeyCode::KEY_2,
+        Digit3 => KeyCode::KEY_3,
+        Digit4 => KeyCode::KEY_4,
+        Digit5 => KeyCode::KEY_5,
+        Digit6 => KeyCode::KEY_6,
+        Digit7 => KeyCode::KEY_7,
+        Digit8 => KeyCode::KEY_8,
+        Digit9 => KeyCode::KEY_9,
+
+        F1 => KeyCode::KEY_F1,
+        F2 => KeyCode::KEY_F2,
+        F3 => KeyCode::KEY_F3,
+        F4 => KeyCode::KEY_F4,
+        F5 => KeyCode::KEY_F5,
+        F6 => KeyCode::KEY_F6,
+        F7 => KeyCode::KEY_F7,
+        F8 => KeyCode::KEY_F8,
+        F9 => KeyCode::KEY_F9,
+        F10 => KeyCode::KEY_F10,
+        F11 => KeyCode::KEY_F11,
+        F12 => KeyCode::KEY_F12,
+        F13 => KeyCode::KEY_F13,
+        F14 => KeyCode::KEY_F14,
+        F15 => KeyCode::KEY_F15,
+        F16 => KeyCode::KEY_F16,
+        F17 => KeyCode::KEY_F17,
+        F18 => KeyCode::KEY_F18,
+        F19 => KeyCode::KEY_F19,
+        F20 => KeyCode::KEY_F20,
+        F21 => KeyCode::KEY_F21,
+        F22 => KeyCode::KEY_F22,
+        F23 => KeyCode::KEY_F23,
+        F24 => KeyCode::KEY_F24,
+
+        Escape => KeyCode::KEY_ESC,
+        Tab => KeyCode::KEY_TAB,
+        CapsLock => KeyCode::KEY_CAPSLOCK,
+        Space => KeyCode::KEY_SPACE,
+        Enter => KeyCode::KEY_ENTER,
+        Backspace => KeyCode::KEY_BACKSPACE,
+        Delete => KeyCode::KEY_DELETE,
+        Insert => KeyCode::KEY_INSERT,
+        Home => KeyCode::KEY_HOME,
+        End => KeyCode::KEY_END,
+        PageUp => KeyCode::KEY_PAGEUP,
+        PageDown => KeyCode::KEY_PAGEDOWN,
+        Up => KeyCode::KEY_UP,
+        Down => KeyCode::KEY_DOWN,
+        Left => KeyCode::KEY_LEFT,
+        Right => KeyCode::KEY_RIGHT,
+        PrintScreen => KeyCode::KEY_SYSRQ,
+        ScrollLock => KeyCode::KEY_SCROLLLOCK,
+        Pause => KeyCode::KEY_PAUSE,
+        Menu => KeyCode::KEY_COMPOSE,
+
+        Minus => KeyCode::KEY_MINUS,
+        Equal => KeyCode::KEY_EQUAL,
+        LeftBracket => KeyCode::KEY_LEFTBRACE,
+        RightBracket => KeyCode::KEY_RIGHTBRACE,
+        Backslash => KeyCode::KEY_BACKSLASH,
+        Semicolon => KeyCode::KEY_SEMICOLON,
+        Apostrophe => KeyCode::KEY_APOSTROPHE,
+        Grave => KeyCode::KEY_GRAVE,
+        Comma => KeyCode::KEY_COMMA,
+        Period => KeyCode::KEY_DOT,
+        Slash => KeyCode::KEY_SLASH,
+
+        VolumeUp => KeyCode::KEY_VOLUMEUP,
+        VolumeDown => KeyCode::KEY_VOLUMEDOWN,
+        VolumeMute => KeyCode::KEY_MUTE,
+        MediaPlayPause => KeyCode::KEY_PLAYPAUSE,
+        MediaNext => KeyCode::KEY_NEXTSONG,
+        MediaPrevious => KeyCode::KEY_PREVIOUSSONG,
+        MediaStop => KeyCode::KEY_STOPCD,
+        BrowserBack => KeyCode::KEY_BACK,
+        BrowserForward => KeyCode::KEY_FORWARD,
+        BrowserRefresh => KeyCode::KEY_REFRESH,
+        BrowserHome => KeyCode::KEY_HOMEPAGE,
+    }
+}
+
+/// Every mapped key code, for setting up the virtual keyboard capabilities.
+pub fn all_evdev_keys() -> Vec<KeyCode> {
+    use Key::*;
+    [
+        Ctrl,
+        Shift,
+        Alt,
+        Super,
+        A,
+        B,
+        C,
+        D,
+        E,
+        F,
+        G,
+        H,
+        I,
+        J,
+        K,
+        L,
+        M,
+        N,
+        O,
+        P,
+        Q,
+        R,
+        S,
+        T,
+        U,
+        V,
+        W,
+        X,
+        Y,
+        Z,
+        Digit0,
+        Digit1,
+        Digit2,
+        Digit3,
+        Digit4,
+        Digit5,
+        Digit6,
+        Digit7,
+        Digit8,
+        Digit9,
+        F1,
+        F2,
+        F3,
+        F4,
+        F5,
+        F6,
+        F7,
+        F8,
+        F9,
+        F10,
+        F11,
+        F12,
+        F13,
+        F14,
+        F15,
+        F16,
+        F17,
+        F18,
+        F19,
+        F20,
+        F21,
+        F22,
+        F23,
+        F24,
+        Escape,
+        Tab,
+        CapsLock,
+        Space,
+        Enter,
+        Backspace,
+        Delete,
+        Insert,
+        Home,
+        End,
+        PageUp,
+        PageDown,
+        Up,
+        Down,
+        Left,
+        Right,
+        PrintScreen,
+        ScrollLock,
+        Pause,
+        Menu,
+        Minus,
+        Equal,
+        LeftBracket,
+        RightBracket,
+        Backslash,
+        Semicolon,
+        Apostrophe,
+        Grave,
+        Comma,
+        Period,
+        Slash,
+        VolumeUp,
+        VolumeDown,
+        VolumeMute,
+        MediaPlayPause,
+        MediaNext,
+        MediaPrevious,
+        MediaStop,
+        BrowserBack,
+        BrowserForward,
+        BrowserRefresh,
+        BrowserHome,
+    ]
+    .into_iter()
+    .map(key_to_evdev)
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evdev::AttributeSet;
+
+    fn key_event(code: KeyCode, value: i32) -> InputEvent {
+        InputEvent::new(EventType::KEY.0, code.0, value)
+    }
+
+    fn rel_event(code: RelativeAxisCode, value: i32) -> InputEvent {
+        InputEvent::new(EventType::RELATIVE.0, code.0, value)
+    }
+
+    fn syn_report() -> InputEvent {
+        InputEvent::new(
+            EventType::SYNCHRONIZATION.0,
+            SynchronizationCode::SYN_REPORT.0,
+            0,
+        )
+    }
+
+    #[test]
+    fn button_translation_roundtrips() {
+        for (code, button) in [
+            (KeyCode::BTN_LEFT, Button::Left),
+            (KeyCode::BTN_RIGHT, Button::Right),
+            (KeyCode::BTN_MIDDLE, Button::Middle),
+            (KeyCode::BTN_SIDE, Button::Back),
+            (KeyCode::BTN_EXTRA, Button::Forward),
+            (KeyCode::BTN_FORWARD, Button::Extra1),
+            (KeyCode::BTN_BACK, Button::Extra2),
+            (KeyCode::BTN_TASK, Button::Extra3),
+        ] {
+            assert_eq!(button_from_evdev(code.0), Some(button));
+            assert_eq!(button_to_evdev(button), Some(code));
+        }
+        assert_eq!(button_from_evdev(KeyCode::KEY_A.0), None);
+        assert_eq!(button_to_evdev(Button::WheelUp), None);
+    }
+
+    #[test]
+    fn wheel_translation() {
+        assert_eq!(
+            wheel_axis_from_rel(RelativeAxisCode::REL_WHEEL.0),
+            Some((WheelAxis::Vertical, false))
+        );
+        assert_eq!(
+            wheel_axis_from_rel(RelativeAxisCode::REL_WHEEL_HI_RES.0),
+            Some((WheelAxis::Vertical, true))
+        );
+        assert_eq!(
+            wheel_axis_from_rel(RelativeAxisCode::REL_HWHEEL.0),
+            Some((WheelAxis::Horizontal, false))
+        );
+        assert_eq!(
+            wheel_axis_from_rel(RelativeAxisCode::REL_HWHEEL_HI_RES.0),
+            Some((WheelAxis::Horizontal, true))
+        );
+        assert_eq!(wheel_axis_from_rel(RelativeAxisCode::REL_X.0), None);
+        assert_eq!(classic_wheel_delta(1), 120);
+        assert_eq!(classic_wheel_delta(-2), -240);
+        assert_eq!(classic_wheel_delta(0), 0);
+    }
+
+    #[test]
+    fn key_translation_covers_every_key_uniquely() {
+        let keys = all_evdev_keys();
+        let unique: std::collections::BTreeSet<u16> = keys.iter().map(|k| k.0).collect();
+        assert_eq!(unique.len(), keys.len());
+        assert_eq!(key_to_evdev(Key::A), KeyCode::KEY_A);
+        assert_eq!(key_to_evdev(Key::Digit1), KeyCode::KEY_1);
+        assert_eq!(key_to_evdev(Key::Ctrl), KeyCode::KEY_LEFTCTRL);
+        assert_eq!(key_to_evdev(Key::Menu), KeyCode::KEY_COMPOSE);
+        assert_eq!(key_to_evdev(Key::MediaPlayPause), KeyCode::KEY_PLAYPAUSE);
+    }
+
+    #[test]
+    fn wheel_events_pair_hires_with_lowres_per_axis() {
+        let hi_v = rel_event(RelativeAxisCode::REL_WHEEL_HI_RES, 120);
+        let lo_v = rel_event(RelativeAxisCode::REL_WHEEL, 1);
+        let hi_h = rel_event(RelativeAxisCode::REL_HWHEEL_HI_RES, 60);
+        let lo_h = rel_event(RelativeAxisCode::REL_HWHEEL, -1);
+
+        let frame = [
+            hi_v,
+            lo_v,
+            hi_h,
+            lo_h,
+            rel_event(RelativeAxisCode::REL_X, 1),
+        ];
+        assert_eq!(
+            classify_wheel_events(&frame),
+            vec![
+                WheelRole::HiRes(WheelAxis::Vertical),
+                WheelRole::PairedLowRes(WheelAxis::Vertical),
+                WheelRole::HiRes(WheelAxis::Horizontal),
+                WheelRole::PairedLowRes(WheelAxis::Horizontal),
+                WheelRole::Other,
+            ]
+        );
+
+        // Pairing does not depend on event order inside the frame.
+        let frame = [lo_v, hi_v];
+        assert_eq!(
+            classify_wheel_events(&frame),
+            vec![
+                WheelRole::PairedLowRes(WheelAxis::Vertical),
+                WheelRole::HiRes(WheelAxis::Vertical),
+            ]
+        );
+
+        // A low-res event without a hi-res partner comes from a classic wheel.
+        let frame = [lo_v, hi_h];
+        assert_eq!(
+            classify_wheel_events(&frame),
+            vec![
+                WheelRole::ClassicLowRes(WheelAxis::Vertical),
+                WheelRole::HiRes(WheelAxis::Horizontal),
+            ]
+        );
+    }
+
+    #[test]
+    fn frame_splitter_preserves_syn_framing() {
+        let mut splitter = FrameSplitter::new();
+        let a = rel_event(RelativeAxisCode::REL_X, 5);
+        assert!(splitter.push([a]).is_empty());
+        let b = rel_event(RelativeAxisCode::REL_Y, -2);
+        let frames = splitter.push([b, syn_report()]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0], vec![a, b, syn_report()]);
+
+        let c = key_event(KeyCode::BTN_LEFT, 1);
+        let d = key_event(KeyCode::BTN_LEFT, 0);
+        let frames = splitter.push([c, syn_report(), d, syn_report()]);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], vec![c, syn_report()]);
+        assert_eq!(frames[1], vec![d, syn_report()]);
+    }
+
+    #[test]
+    fn wheel_output_accumulates_and_crosses_notches() {
+        let mut acc = WheelOutputAcc::default();
+        assert_eq!(acc.push(WheelAxis::Vertical, 60), Vec::<i32>::new());
+        assert_eq!(acc.push(WheelAxis::Vertical, 60), vec![1]);
+        assert_eq!(acc.push(WheelAxis::Vertical, 40), Vec::<i32>::new());
+        assert_eq!(acc.push(WheelAxis::Vertical, 30), Vec::<i32>::new());
+        assert_eq!(acc.push(WheelAxis::Vertical, 50), vec![1]);
+        // Remaining 0.
+
+        assert_eq!(acc.push(WheelAxis::Horizontal, -60), Vec::<i32>::new());
+        assert_eq!(acc.push(WheelAxis::Horizontal, -60), vec![-1]);
+        assert_eq!(acc.push(WheelAxis::Horizontal, -1), Vec::<i32>::new());
+        assert_eq!(acc.push(WheelAxis::Horizontal, -119), vec![-1]);
+        // Vertical and horizontal accumulators are independent.
+        assert_eq!(acc.push(WheelAxis::Vertical, 120), vec![1]);
+        assert_eq!(acc.push(WheelAxis::Vertical, 240), vec![1, 1]);
+    }
+
+    #[test]
+    fn device_filtering_skips_virtual_and_keyboard_devices() {
+        let mut desc = DeviceDescriptor {
+            name: "Logitech Mouse".into(),
+            path: "/dev/input/event0".into(),
+            vendor_id: 0x046d,
+            product_id: 0xc090,
+            is_pointer: true,
+        };
+        assert!(device_is_eligible(&desc, false));
+
+        desc.name = "mousecraft: Logitech Mouse".into();
+        assert!(!device_is_eligible(&desc, false));
+
+        desc.name = "keyboard".into();
+        desc.is_pointer = false;
+        assert!(!device_is_eligible(&desc, false));
+
+        desc.name = "combo device".into();
+        desc.is_pointer = true;
+        assert!(!device_is_eligible(&desc, true));
+    }
+
+    #[test]
+    fn keyboard_detection_uses_letter_keys() {
+        let letters: AttributeSet<KeyCode> = [KeyCode::KEY_A, KeyCode::KEY_Q].into_iter().collect();
+        assert!(keys_look_like_keyboard(letters.iter().map(|k| k.0)));
+
+        let mouse_buttons: AttributeSet<KeyCode> = [
+            KeyCode::BTN_LEFT,
+            KeyCode::BTN_SIDE,
+            KeyCode::KEY_BACK,
+            KeyCode::KEY_VOLUMEUP,
+        ]
+        .into_iter()
+        .collect();
+        assert!(!keys_look_like_keyboard(mouse_buttons.iter().map(|k| k.0)));
+    }
+}
