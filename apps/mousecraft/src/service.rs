@@ -23,6 +23,7 @@ pub enum StartError {
     /// It runs but nothing answered in time.
     NotAnswering,
     /// What systemd says about the unit.
+    #[cfg_attr(windows, allow(dead_code))]
     Unit(String),
     /// It could not be run at all.
     Other(String),
