@@ -57,6 +57,8 @@ pub trait Control: Send + Sync {
     fn refresh_devices(&self);
     /// Inject events now, outside the input path (e.g. releases returned by
     /// `Engine::set_config`). Must be safe to call from any thread.
+    /// Callers that get outputs from `Engine::set_config`/`set_paused` must call
+    /// this before releasing the `Hooks` lock.
     fn inject(&self, events: Vec<OutputEvent>);
     /// Ask the timer loop to re-read `next_deadline()`.
     fn wake(&self);

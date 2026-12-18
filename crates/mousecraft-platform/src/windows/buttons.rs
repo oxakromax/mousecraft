@@ -1,0 +1,135 @@
+//! What happens to a physical event: whether the applications see it, and what
+//! `Hooks` is told. Pure, so that `tests/windows_logic.rs` runs it everywhere.
+
+use std::collections::{BTreeSet, VecDeque};
+
+use mousecraft_core::{AppInfo, Button, Disposition, InputEvent};
+
+/// `Hooks`, once its lock is held.
+pub(super) trait Core {
+    fn input(&mut self, event: InputEvent) -> Disposition;
+    fn app(&mut self, info: AppInfo);
+}
+
+/// Waiting for the `Hooks` lock, in order.
+enum Pending {
+    Input(InputEvent),
+    App(AppInfo),
+}
+
+#[derive(Default)]
+pub(super) struct Router {
+    /// Down was consumed and Up has not been seen.
+    consumed: BTreeSet<Button>,
+    /// Down passed without `Hooks` knowing.
+    unfed: BTreeSet<Button>,
+    /// Released on the engine's behalf; the physical Up is still to come.
+    released: BTreeSet<Button>,
+    pending: VecDeque<Pending>,
+}
+
+impl Router {
+    /// Decide what happens to a physical event. `core` is `None` when the lock
+    /// could not be taken. `os_down` says that, for an Up, the system still holds
+    /// the button down: it saw the press, so it must see the release.
+    pub fn handle(
+        &mut self,
+        event: InputEvent,
+        mut core: Option<&mut dyn Core>,
+        os_down: bool,
+    ) -> Disposition {
+        if let Some(core) = core.as_deref_mut() {
+            self.drain(core);
+        }
+        match event {
+            InputEvent::ButtonDown(button) => {
+                self.released.remove(&button);
+                self.unfed.remove(&button);
+                // Still consumed means the previous release got lost.
+                let missed = self.consumed.remove(&button);
+                let release = InputEvent::ButtonUp(button);
+                match core {
+                    Some(core) => {
+                        if missed {
+                            self.feed(core, release);
+                        }
+                        self.feed(core, event)
+                    }
+                    None => {
+                        if missed {
+                            self.pending.push_back(Pending::Input(release));
+                        }
+                        self.unfed.insert(button);
+                        Disposition::Pass
+                    }
+                }
+            }
+            InputEvent::ButtonUp(button) => {
+                let disposition = if self.unfed.remove(&button) {
+                    Disposition::Pass
+                } else if self.released.remove(&button) {
+                    Disposition::Consume
+                } else if let Some(core) = core {
+                    self.feed(core, event)
+                } else {
+                    // `Hooks` saw the press, so it gets the release later, whether
+                    // or not the applications see it now.
+                    self.pending.push_back(Pending::Input(event));
+                    if self.consumed.remove(&button) {
+                        Disposition::Consume
+                    } else {
+                        Disposition::Pass
+                    }
+                };
+                if os_down {
+                    Disposition::Pass
+                } else {
+                    disposition
+                }
+            }
+            InputEvent::Wheel { .. } => match core {
+                Some(core) => self.feed(core, event),
+                None => Disposition::Pass,
+            },
+        }
+    }
+
+    fn feed(&mut self, core: &mut dyn Core, event: InputEvent) -> Disposition {
+        let disposition = core.input(event);
+        match event {
+            InputEvent::ButtonDown(button) if disposition == Disposition::Consume => {
+                self.consumed.insert(button);
+            }
+            InputEvent::ButtonDown(button) | InputEvent::ButtonUp(button) => {
+                self.consumed.remove(&button);
+            }
+            InputEvent::Wheel { .. } => {}
+        }
+        disposition
+    }
+
+    /// Give `Hooks` everything that was waiting for the lock.
+    pub fn drain(&mut self, core: &mut dyn Core) {
+        while let Some(pending) = self.pending.pop_front() {
+            match pending {
+                Pending::Input(event) => {
+                    self.feed(core, event);
+                }
+                Pending::App(info) => core.app(info),
+            }
+        }
+    }
+
+    pub fn queue_app(&mut self, info: AppInfo) {
+        self.pending.push_back(Pending::App(info));
+    }
+
+    /// Release every consumed button: the physical releases may never reach us.
+    pub fn release_all(&mut self) {
+        for button in std::mem::take(&mut self.consumed) {
+            self.released.insert(button);
+            self.pending
+                .push_back(Pending::Input(InputEvent::ButtonUp(button)));
+        }
+    }
+}
