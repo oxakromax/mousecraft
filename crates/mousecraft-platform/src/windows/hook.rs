@@ -250,7 +250,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let disposition = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 current_state().map(|state| state.on_input(event))
             }));
-            let _ = disposition;
+            if matches!(disposition, Ok(Some(Disposition::Consume))) {
+                return 1;
+            }
         }
     }
     // SAFETY: forwarding the arguments we were given.
