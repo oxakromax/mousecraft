@@ -10,51 +10,65 @@
 //! (Windows silently drops slow hooks) and leaves the hook thread free to answer
 //! the hook while input is being injected.
 //!
+//! The hook thread never blocks on the `Hooks` lock. The mouse hook waits for it
+//! briefly; if it stays busy, only the release of a consumed button is held back
+//! and fed later, and everything else passes. When physical releases may never
+//! arrive (lock screen, secure desktop, session switch, an elevated window taking
+//! the focus, or the hook thread stalling) the consumed buttons are released on
+//! the engine's behalf.
+//!
 //! Limits:
 //! - Without admin rights the hook does not see input aimed at elevated windows, and
-//!   `SendInput` cannot reach them.
+//!   `SendInput` cannot reach them. Releases lost that way are sent again once the
+//!   focus is back on a window we can reach.
 //! - The hook sees every mouse, so `Hooks::wants_device` is never called and
 //!   [`Control::list_devices`] is empty.
 //! - Extra1..Extra3 have no Windows equivalent and are ignored on output.
+//! - `Spawn` runs `argv` without a shell, except that Windows runs a `.bat` or
+//!   `.cmd` `argv[0]` through `cmd.exe`, which interprets the arguments.
 
 mod app;
+mod buttons;
+mod hook;
 mod inject;
 mod map;
+mod session;
 
-use std::cell::RefCell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use mousecraft_core::{Disposition, InputEvent, OutputEvent, Timestamp};
-use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use mousecraft_core::{OutputEvent, Timestamp};
+use windows_sys::Win32::Foundation::{HANDLE, WAIT_FAILED};
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateEventW,
     CreateWaitableTimerExW, INFINITE, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS,
 };
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, HC_ACTION,
-    HHOOK, MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, QS_ALLINPUT, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    DispatchMessageW, GetForegroundWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
 };
 
+use self::hook::{MouseHook, State, StateGuard};
+use self::inject::Message;
+use self::session::{EventHook, Priority, SessionWindow};
 use crate::{BackendStatus, Control, DeviceDescriptor, Hooks, PlatformError};
 
 /// `dwExtraInfo` of every event this backend injects ("mcra" in ASCII).
 pub const MOUSECRAFT_SIGNATURE: usize = 0x6D63_7261;
 
+/// A pause this long on the hook thread means Windows may have dropped the hook
+/// (its timeout is at most one second, 300 ms by default).
+const STALL: Duration = Duration::from_millis(200);
+
 /// State shared with other threads through [`Control`].
 struct Shared {
     /// Output for the injector thread.
-    output: Sender<inject::Batch>,
+    output: Sender<Message>,
     /// Auto-reset event that wakes the hook thread.
     wake: OwnedHandle,
     stop: AtomicBool,
@@ -63,10 +77,14 @@ struct Shared {
 
 impl Shared {
     fn push(&self, events: Vec<OutputEvent>) {
-        // Fails only once `run` has returned, when there is nothing to inject into.
         if !events.is_empty() {
-            let _ = self.output.send(Some(events));
+            self.send(Message::Events(Instant::now(), events));
         }
+    }
+
+    fn send(&self, message: Message) {
+        // Fails only once `run` has returned, when there is nothing to inject into.
+        let _ = self.output.send(message);
     }
 
     fn signal(&self) {
@@ -104,157 +122,6 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What the callbacks need; lives on the hook thread.
-struct State {
-    hooks: Arc<Mutex<dyn Hooks>>,
-    shared: Arc<Shared>,
-    epoch: Instant,
-}
-
-impl State {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_micros(self.epoch.elapsed().as_micros() as u64)
-    }
-
-    fn on_input(&self, event: InputEvent) -> Disposition {
-        let (disposition, output) = lock(&self.hooks).on_input(event, self.now());
-        self.shared.push(output);
-        // Wake even without output: the deadline may have changed.
-        self.shared.signal();
-        disposition
-    }
-
-    fn on_focus(&self, window: HWND) {
-        let info = app::app_info(window);
-        let output = lock(&self.hooks).on_active_app(info, self.now());
-        self.shared.push(output);
-        self.shared.signal();
-    }
-}
-
-thread_local! {
-    // Hook procedures carry no user data, and Windows calls them on the thread that
-    // installed them.
-    static STATE: RefCell<Option<Rc<State>>> = const { RefCell::new(None) };
-}
-
-fn current_state() -> Option<Rc<State>> {
-    STATE.with(|state| state.borrow().clone())
-}
-
-/// Clears [`STATE`] when [`run`] ends.
-struct StateGuard;
-
-impl StateGuard {
-    fn set(state: Rc<State>) -> Result<Self, PlatformError> {
-        STATE.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot.is_some() {
-                return Err(PlatformError::Other(
-                    "a backend is already running on this thread".into(),
-                ));
-            }
-            *slot = Some(state);
-            Ok(Self)
-        })
-    }
-}
-
-impl Drop for StateGuard {
-    fn drop(&mut self) {
-        STATE.with(|slot| slot.borrow_mut().take());
-    }
-}
-
-unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        // SAFETY: for HC_ACTION, `lparam` points to an MSLLHOOKSTRUCT.
-        let data = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        // Our own events must be filtered before touching any state: `SendInput` from
-        // this thread calls the hook re-entrantly.
-        if !map::is_own_event(data.flags, data.dwExtraInfo)
-            && let Some(event) = map::mouse_event(wparam as u32, data.mouseData)
-        {
-            // A panic must not cross the FFI boundary; on panic the event passes.
-            let disposition = catch_unwind(AssertUnwindSafe(|| {
-                current_state().map(|state| state.on_input(event))
-            }));
-            if matches!(disposition, Ok(Some(Disposition::Consume))) {
-                return 1;
-            }
-        }
-    }
-    // SAFETY: forwarding the arguments we were given.
-    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
-}
-
-unsafe extern "system" fn focus_proc(
-    _hook: HWINEVENTHOOK,
-    event: u32,
-    window: HWND,
-    _object: i32,
-    _child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    if event == EVENT_SYSTEM_FOREGROUND && !window.is_null() {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(state) = current_state() {
-                state.on_focus(window);
-            }
-        }));
-    }
-}
-
-struct MouseHook(HHOOK);
-
-impl MouseHook {
-    fn install() -> Result<Self, PlatformError> {
-        // SAFETY: `mouse_proc` matches HOOKPROC; the module is this executable.
-        let hook = unsafe {
-            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), GetModuleHandleW(null()), 0)
-        };
-        if hook.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(Self(hook))
-    }
-}
-
-impl Drop for MouseHook {
-    fn drop(&mut self) {
-        // SAFETY: installed by `install` on this thread.
-        unsafe { UnhookWindowsHookEx(self.0) };
-    }
-}
-
-struct FocusHook(HWINEVENTHOOK);
-
-impl FocusHook {
-    fn install() -> Option<Self> {
-        // SAFETY: `focus_proc` matches WINEVENTPROC; out-of-context needs no module.
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                null_mut(),
-                Some(focus_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            )
-        };
-        (!hook.is_null()).then_some(Self(hook))
-    }
-}
-
-impl Drop for FocusHook {
-    fn drop(&mut self) {
-        // SAFETY: installed by `install` on this thread.
-        unsafe { UnhookWinEvent(self.0) };
-    }
-}
-
 /// Takes ownership of a handle returned by a `Create*` call.
 fn owned(handle: HANDLE) -> Option<OwnedHandle> {
     // SAFETY: a non-null handle from `CreateEventW`/`CreateWaitableTimerExW` is ours.
@@ -290,47 +157,101 @@ fn pump_messages() {
     }
 }
 
-fn event_loop(state: &State, timer: &OwnedHandle) -> Result<(), PlatformError> {
+/// Note a stall if the hook thread was busy since `mark` for too long.
+fn lap(state: &State, mark: &mut Instant) {
+    if mark.elapsed() > STALL {
+        state.stalled.set(true);
+    }
+    *mark = Instant::now();
+}
+
+fn event_loop(
+    state: &State,
+    timer: &OwnedHandle,
+    mouse_hook: &mut MouseHook,
+) -> Result<(), PlatformError> {
     let handles: [HANDLE; 2] = [state.shared.wake.as_raw_handle(), timer.as_raw_handle()];
+    let mut mark = Instant::now();
     loop {
+        lap(state, &mut mark);
         pump_messages();
         if state.shared.stop.load(Ordering::SeqCst) {
             return Ok(());
         }
+        lap(state, &mut mark);
 
-        let deadline = lock(&state.hooks).next_deadline();
-        let now = state.now();
-        match deadline {
-            Some(deadline) if deadline <= now => {
-                let output = lock(&state.hooks).on_tick(now);
-                state.shared.push(output);
-                continue;
+        if state.stalled.replace(false) {
+            log::warn!("the hook thread stalled; reinstalling the mouse hook");
+            match MouseHook::install() {
+                Ok(hook) => *mouse_hook = hook,
+                Err(error) => log::warn!("cannot reinstall the mouse hook: {error}"),
             }
-            Some(deadline) => {
-                let due = due_time(deadline, now);
-                // SAFETY: valid timer handle and due time; no completion routine.
-                if unsafe { SetWaitableTimer(handles[1], &due, 0, None, null(), 0) } == 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-            }
-            // SAFETY: valid timer handle.
-            None => unsafe {
-                CancelWaitableTimer(handles[1]);
-            },
+            state.release_consumed();
+        }
+        if state
+            .title_due
+            .get()
+            .is_some_and(|due| due <= Instant::now())
+        {
+            state.refresh_title();
         }
 
+        let mut timeout = INFINITE;
+        let mut deadline = None;
+        match state.try_hooks() {
+            // Another thread has the lock: look again shortly, still pumping.
+            None => timeout = 1,
+            Some(mut hooks) => {
+                state.drain(&mut hooks);
+                let now = state.now();
+                match hooks.next_deadline() {
+                    Some(due) if due <= now => {
+                        let output = hooks.on_tick(now);
+                        state.shared.push(output);
+                        state.shared.send(Message::Retry);
+                        continue;
+                    }
+                    Some(due) => {
+                        deadline = Some(due);
+                        let due = due_time(due, now);
+                        // SAFETY: valid timer handle and due time; no completion
+                        // routine.
+                        if unsafe { SetWaitableTimer(handles[1], &due, 0, None, null(), 0) } == 0 {
+                            return Err(std::io::Error::last_os_error().into());
+                        }
+                    }
+                    // SAFETY: valid timer handle.
+                    None => unsafe {
+                        CancelWaitableTimer(handles[1]);
+                    },
+                }
+            }
+        }
+        if let Some(due) = state.title_due.get() {
+            let millis = due.saturating_duration_since(Instant::now()).as_millis();
+            timeout = timeout.min(millis as u32 + 1);
+        }
+
+        lap(state, &mut mark);
         // SAFETY: `handles` holds two valid handles.
         let result = unsafe {
             MsgWaitForMultipleObjectsEx(
                 handles.len() as u32,
                 handles.as_ptr(),
-                INFINITE,
+                timeout,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             )
         };
         if result == WAIT_FAILED {
             return Err(std::io::Error::last_os_error().into());
+        }
+        // Idle time is no stall, but waking long after a deadline is.
+        mark = Instant::now();
+        if deadline
+            .is_some_and(|due: Timestamp| due.plus_micros(STALL.as_micros() as u64) < state.now())
+        {
+            state.stalled.set(true);
         }
     }
 }
@@ -362,14 +283,14 @@ pub fn run(
         stop: AtomicBool::new(false),
         status: Mutex::new(status),
     });
-    let state = Rc::new(State {
-        hooks,
-        shared: shared.clone(),
-        epoch: Instant::now(),
-    });
+    let state = Rc::new(State::new(hooks, shared.clone()));
 
     let _state = StateGuard::set(state.clone())?;
-    let focus_hook = FocusHook::install();
+    let _priority = Priority::raise();
+    let focus_hook = EventHook::foreground();
+    let _name_hook = EventHook::name_change();
+    let desktop_hook = EventHook::desktop_switch();
+    let session = SessionWindow::create();
     {
         let mut status = lock(&shared.status);
         status.app_detection = focus_hook.is_some();
@@ -378,11 +299,16 @@ pub fn run(
                 "cannot watch the foreground window; only the Default profile applies".into(),
             );
         }
+        if desktop_hook.is_none() || session.is_none() {
+            status
+                .warnings
+                .push("cannot watch for the lock screen; a button held then may stay held".into());
+        }
     }
 
     // Before the mouse hook: a slow `on_ready` must not stall the mouse.
     on_ready(shared.clone());
-    let _mouse_hook = MouseHook::install()?;
+    let mut mouse_hook = MouseHook::install()?;
 
     if focus_hook.is_some() {
         // SAFETY: no arguments.
@@ -392,7 +318,7 @@ pub fn run(
         }
     }
 
-    event_loop(&state, &timer)
+    event_loop(&state, &timer, &mut mouse_hook)
 }
 
 #[cfg(test)]

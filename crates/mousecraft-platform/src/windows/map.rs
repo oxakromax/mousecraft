@@ -1,10 +1,13 @@
 //! Translation between Windows input structures and mousecraft events.
 
+use std::ptr::null_mut;
+
 use mousecraft_core::{Button, InputEvent, Key, OutputEvent, WheelAxis};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    LLMHF_INJECTED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    GetForegroundWindow, GetWindowThreadProcessId, LLMHF_INJECTED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 
 use super::MOUSECRAFT_SIGNATURE;
@@ -186,20 +189,54 @@ pub(super) fn key_code(key: Key) -> KeyCode {
     }
 }
 
-/// Virtual key and scan code to send for `code` under the active layout.
-fn resolve(code: KeyCode) -> (VIRTUAL_KEY, u16) {
-    // SAFETY: `MapVirtualKeyW` only reads the keyboard layout.
+/// Keyboard layout of the thread that owns the foreground window.
+pub(super) fn foreground_layout() -> HKL {
+    // SAFETY: a null window yields thread 0, which means the calling thread.
+    unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
+        let layout = GetKeyboardLayout(thread);
+        // Console windows may report none.
+        if layout.is_null() {
+            GetKeyboardLayout(0)
+        } else {
+            layout
+        }
+    }
+}
+
+/// Virtual key and scan code to send for `key` under `layout`.
+///
+/// Punctuation is bound to a key position, and the virtual key found there depends
+/// on the layout of the window that receives it, not on the injector thread's.
+/// `KEYEVENTF_SCANCODE` would leave that choice to Windows, but the documentation
+/// does not say which layout then applies, so the virtual key is resolved here.
+pub(super) fn resolve_key(key: Key, layout: HKL) -> (VIRTUAL_KEY, u16) {
+    let code = key_code(key);
+    // SAFETY: `MapVirtualKeyExW` only reads the keyboard layout.
     unsafe {
         match code.position {
             Some(scan) => {
-                let vk = MapVirtualKeyW(u32::from(scan), MAPVK_VSC_TO_VK_EX) as VIRTUAL_KEY;
+                let vk = MapVirtualKeyExW(u32::from(scan), MAPVK_VSC_TO_VK_EX, layout);
+                let vk = vk as VIRTUAL_KEY;
                 (if vk == 0 { code.vk } else { vk }, scan)
             }
             None => (
                 code.vk,
-                MapVirtualKeyW(u32::from(code.vk), MAPVK_VK_TO_VSC) as u16,
+                MapVirtualKeyExW(u32::from(code.vk), MAPVK_VK_TO_VSC, layout) as u16,
             ),
         }
+    }
+}
+
+/// The virtual key `GetAsyncKeyState` knows a button by.
+pub(super) fn button_vk(button: Button) -> Option<VIRTUAL_KEY> {
+    match button {
+        Button::Left => Some(VK_LBUTTON),
+        Button::Right => Some(VK_RBUTTON),
+        Button::Middle => Some(VK_MBUTTON),
+        Button::Back => Some(VK_XBUTTON1),
+        Button::Forward => Some(VK_XBUTTON2),
+        _ => None,
     }
 }
 
@@ -273,14 +310,16 @@ fn wheel_input(axis: WheelAxis, delta: i32) -> Option<INPUT> {
 }
 
 /// The `SendInput` record for an event; `None` if there is nothing to send
-/// (`Spawn` is not input).
-pub(super) fn input_for(event: &OutputEvent) -> Option<INPUT> {
+/// (`Spawn` is not input). `resolve` gives the virtual key and scan code of a key.
+pub(super) fn input_for(
+    event: &OutputEvent,
+    resolve: impl FnOnce(Key, bool) -> (VIRTUAL_KEY, u16),
+) -> Option<INPUT> {
     match *event {
         OutputEvent::Button { button, pressed } => button_input(button, pressed),
         OutputEvent::Key { key, pressed } => {
-            let code = key_code(key);
-            let (vk, scan) = resolve(code);
-            Some(key_input(vk, scan, code.extended, pressed))
+            let (vk, scan) = resolve(key, pressed);
+            Some(key_input(vk, scan, key_code(key).extended, pressed))
         }
         OutputEvent::Wheel { axis, delta } => wheel_input(axis, delta),
         OutputEvent::Spawn { .. } => None,
@@ -414,10 +453,150 @@ mod tests {
         }
     }
 
+    fn input(event: &OutputEvent) -> Option<INPUT> {
+        input_for(event, |key, _| resolve_key(key, foreground_layout()))
+    }
+
+    #[test]
+    fn every_key_resolves() {
+        use Key::*;
+        let keys = [
+            Ctrl,
+            Shift,
+            Alt,
+            Super,
+            A,
+            B,
+            C,
+            D,
+            E,
+            F,
+            G,
+            H,
+            I,
+            J,
+            K,
+            L,
+            M,
+            N,
+            O,
+            P,
+            Q,
+            R,
+            S,
+            T,
+            U,
+            V,
+            W,
+            X,
+            Y,
+            Z,
+            Digit0,
+            Digit1,
+            Digit2,
+            Digit3,
+            Digit4,
+            Digit5,
+            Digit6,
+            Digit7,
+            Digit8,
+            Digit9,
+            F1,
+            F2,
+            F3,
+            F4,
+            F5,
+            F6,
+            F7,
+            F8,
+            F9,
+            F10,
+            F11,
+            F12,
+            F13,
+            F14,
+            F15,
+            F16,
+            F17,
+            F18,
+            F19,
+            F20,
+            F21,
+            F22,
+            F23,
+            F24,
+            Escape,
+            Tab,
+            CapsLock,
+            Space,
+            Enter,
+            Backspace,
+            Delete,
+            Insert,
+            Home,
+            End,
+            PageUp,
+            PageDown,
+            Up,
+            Down,
+            Left,
+            Right,
+            PrintScreen,
+            ScrollLock,
+            Pause,
+            Menu,
+            Minus,
+            Equal,
+            LeftBracket,
+            RightBracket,
+            Backslash,
+            Semicolon,
+            Apostrophe,
+            Grave,
+            Comma,
+            Period,
+            Slash,
+            VolumeUp,
+            VolumeDown,
+            VolumeMute,
+            MediaPlayPause,
+            MediaNext,
+            MediaPrevious,
+            MediaStop,
+            BrowserBack,
+            BrowserForward,
+            BrowserRefresh,
+            BrowserHome,
+        ];
+        let layout = foreground_layout();
+        let mut seen = std::collections::HashSet::new();
+        for key in keys {
+            let (vk, _) = resolve_key(key, layout);
+            assert_ne!(vk, 0, "{key:?}");
+            assert!(
+                seen.insert(key_code(key).vk),
+                "{key:?} shares a virtual key"
+            );
+        }
+        assert_eq!(seen.len(), 105);
+    }
+
+    #[test]
+    fn resolve_uses_the_position_for_punctuation() {
+        let layout = foreground_layout();
+        // Letters keep their virtual key and get a scan code from the layout.
+        let (vk, scan) = resolve_key(Key::A, layout);
+        assert_eq!(vk, VK_A);
+        assert_ne!(scan, 0);
+        // Punctuation keeps the US position's scan code; CI runs a US layout.
+        assert_eq!(resolve_key(Key::Semicolon, layout), (VK_OEM_1, 0x27));
+        assert_eq!(resolve_key(Key::Slash, layout), (VK_OEM_2, 0x35));
+    }
+
     #[test]
     fn key_output() {
         let down = keyboard(
-            input_for(&OutputEvent::Key {
+            input(&OutputEvent::Key {
                 key: Key::Left,
                 pressed: true,
             })
@@ -426,7 +605,7 @@ mod tests {
         assert_eq!((down.wVk, down.dwFlags), (VK_LEFT, KEYEVENTF_EXTENDEDKEY));
         assert_eq!(down.dwExtraInfo, MOUSECRAFT_SIGNATURE);
         let up = keyboard(
-            input_for(&OutputEvent::Key {
+            input(&OutputEvent::Key {
                 key: Key::A,
                 pressed: false,
             })
@@ -438,6 +617,6 @@ mod tests {
 
     #[test]
     fn spawn_is_not_input() {
-        assert!(input_for(&OutputEvent::Spawn { argv: vec![] }).is_none());
+        assert!(input(&OutputEvent::Spawn { argv: vec![] }).is_none());
     }
 }

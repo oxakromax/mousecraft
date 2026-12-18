@@ -17,12 +17,14 @@ use mousecraft_core::{
 };
 use mousecraft_platform::windows::MOUSECRAFT_SIGNATURE;
 use mousecraft_platform::{Control, DeviceDescriptor, Hooks, run};
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const TICK_US: u64 = 1_000_000 / 240;
+/// A scroll that makes `Fake` take longer than the hook timeout.
+const STALL_WHEEL: i32 = 1111;
 
 #[derive(Default)]
 struct Fake {
@@ -30,6 +32,7 @@ struct Fake {
     input_thread: Option<ThreadId>,
     next: Option<Timestamp>,
     ticks: Vec<(Timestamp, ThreadId)>,
+    titles: Vec<String>,
 }
 
 impl Hooks for Fake {
@@ -47,9 +50,21 @@ impl Hooks for Fake {
             }
             InputEvent::ButtonDown(Button::Forward) => self.next = Some(now),
             InputEvent::ButtonUp(Button::Forward) => self.next = None,
+            InputEvent::Wheel {
+                delta: STALL_WHEEL, ..
+            } => {
+                thread::sleep(Duration::from_millis(400));
+            }
             _ => {}
         }
-        (Disposition::Consume, output)
+        // Middle is the button the engine leaves to the applications.
+        let disposition = match event {
+            InputEvent::ButtonDown(Button::Middle) | InputEvent::ButtonUp(Button::Middle) => {
+                Disposition::Pass
+            }
+            _ => Disposition::Consume,
+        };
+        (disposition, output)
     }
 
     fn on_tick(&mut self, now: Timestamp) -> Vec<OutputEvent> {
@@ -62,7 +77,8 @@ impl Hooks for Fake {
         self.next
     }
 
-    fn on_active_app(&mut self, _: AppInfo, _: Timestamp) -> Vec<OutputEvent> {
+    fn on_active_app(&mut self, app: AppInfo, _: Timestamp) -> Vec<OutputEvent> {
+        self.titles.extend(app.title);
         Vec::new()
     }
 
@@ -71,14 +87,18 @@ impl Hooks for Fake {
     }
 }
 
-/// What a hook placed in front of the backend sees: (message, high word, ours).
-static SEEN: Mutex<Vec<(u32, i16, bool)>> = Mutex::new(Vec::new());
+type Log = Mutex<Vec<(u32, i16, bool)>>;
 
-unsafe extern "system" fn observe(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+/// What a hook placed in front of the backend sees: (message, high word, ours).
+static SEEN: Log = Mutex::new(Vec::new());
+/// The same for a hook behind the backend: only what the backend let through.
+static PASSED: Log = Mutex::new(Vec::new());
+
+unsafe fn record(log: &Log, code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 && wparam as u32 != WM_MOUSEMOVE {
             let data = &*(lparam as *const MSLLHOOKSTRUCT);
-            SEEN.lock().unwrap().push((
+            log.lock().unwrap().push((
                 wparam as u32,
                 (data.mouseData >> 16) as i16,
                 data.dwExtraInfo == MOUSECRAFT_SIGNATURE,
@@ -88,10 +108,19 @@ unsafe extern "system" fn observe(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     }
 }
 
-fn start_observer() {
+unsafe extern "system" fn observe_front(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe { record(&SEEN, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn observe_behind(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe { record(&PASSED, code, wparam, lparam) }
+}
+
+/// Hooks run newest first: one installed before the backend runs after it.
+fn start_observer(procedure: HOOKPROC) {
     let (ready, installed) = mpsc::channel();
     thread::spawn(move || unsafe {
-        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(observe), GetModuleHandleW(null()), 0);
+        let hook = SetWindowsHookExW(WH_MOUSE_LL, procedure, GetModuleHandleW(null()), 0);
         ready.send(!hook.is_null()).unwrap();
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {}
@@ -100,6 +129,142 @@ fn start_observer() {
         installed.recv().unwrap(),
         "cannot install the observer hook"
     );
+}
+
+/// Events from somebody else that reached the applications.
+fn passed() -> Vec<(u32, i16)> {
+    let log = PASSED.lock().unwrap();
+    log.iter().filter(|e| !e.2).map(|e| (e.0, e.1)).collect()
+}
+
+/// Events the backend injected, as seen in front of it.
+fn own() -> Vec<(u32, i16)> {
+    let log = SEEN.lock().unwrap();
+    log.iter().filter(|e| e.2).map(|e| (e.0, e.1)).collect()
+}
+
+fn xbutton(down: bool, which: u16) {
+    let flags = if down {
+        MOUSEEVENTF_XDOWN
+    } else {
+        MOUSEEVENTF_XUP
+    };
+    send(flags, i32::from(which));
+}
+
+fn expect_inputs(fake: &Mutex<Fake>, expected: &[InputEvent]) {
+    wait_for("inputs", || {
+        fake.lock().unwrap().inputs.len() >= expected.len()
+    });
+    // Anything extra would arrive by now.
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(std::mem::take(&mut fake.lock().unwrap().inputs), expected);
+}
+
+/// The buttons the applications did not see go down, in the awkward cases.
+fn consumed_buttons(fake: &Mutex<Fake>) {
+    let down = InputEvent::ButtonDown(Button::Back);
+    let up = InputEvent::ButtonUp(Button::Back);
+    PASSED.lock().unwrap().clear();
+
+    // While another thread holds `Hooks`, the release is consumed and fed later;
+    // anything else passes unfed.
+    xbutton(true, XBUTTON1);
+    expect_inputs(fake, &[down]);
+    {
+        let _busy = fake.lock().unwrap();
+        xbutton(false, XBUTTON1);
+        send(MOUSEEVENTF_WHEEL, 11);
+    }
+    expect_inputs(fake, &[up]);
+    assert_eq!(passed(), [(WM_MOUSEWHEEL, 11)]);
+
+    // A second press means the release was lost.
+    xbutton(true, XBUTTON1);
+    xbutton(true, XBUTTON1);
+    xbutton(false, XBUTTON1);
+    expect_inputs(fake, &[down, up, down, up]);
+
+    // Lock screen: released for the engine, and the late Up stays hidden.
+    PASSED.lock().unwrap().clear();
+    xbutton(true, XBUTTON1);
+    expect_inputs(fake, &[down]);
+    let class: Vec<u16> = "mousecraft-session\0".encode_utf16().collect();
+    unsafe {
+        let window = FindWindowExW(HWND_MESSAGE, null_mut(), class.as_ptr(), null());
+        assert!(!window.is_null(), "no session window");
+        SendMessageW(window, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    }
+    expect_inputs(fake, &[up]);
+    xbutton(false, XBUTTON1);
+    expect_inputs(fake, &[]);
+    assert_eq!(passed(), []);
+
+    // A stalled hook thread: the hook is reinstalled and buttons are released.
+    xbutton(true, XBUTTON1);
+    expect_inputs(fake, &[down]);
+    send(MOUSEEVENTF_WHEEL, STALL_WHEEL);
+    expect_inputs(
+        fake,
+        &[
+            InputEvent::Wheel {
+                axis: WheelAxis::Vertical,
+                delta: STALL_WHEEL,
+            },
+            up,
+        ],
+    );
+    xbutton(false, XBUTTON1);
+    send(MOUSEEVENTF_WHEEL, 12);
+    expect_inputs(
+        fake,
+        &[InputEvent::Wheel {
+            axis: WheelAxis::Vertical,
+            delta: 12,
+        }],
+    );
+}
+
+/// Title changes of the foreground window reach `Hooks`. Skipped when the session
+/// does not let this process take the foreground.
+fn title_changes(fake: &Mutex<Fake>) {
+    let (ready, created) = mpsc::channel();
+    thread::spawn(move || unsafe {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "mousecraft-title-1\0".encode_utf16().collect();
+        let window = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            0,
+            0,
+            200,
+            200,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        SetForegroundWindow(window);
+        ready.send(window as usize).unwrap();
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&message);
+        }
+    });
+    let window = created.recv().unwrap() as HWND;
+    thread::sleep(Duration::from_millis(300));
+    if window.is_null() || unsafe { GetForegroundWindow() } != window {
+        println!("title changes: SKIPPED, cannot take the foreground");
+        return;
+    }
+    let reported = |title: &str| fake.lock().unwrap().titles.iter().any(|t| t == title);
+    wait_for("first title", || reported("mousecraft-title-1"));
+    let second: Vec<u16> = "mousecraft-title-2\0".encode_utf16().collect();
+    unsafe { SetWindowTextW(window, second.as_ptr()) };
+    wait_for("changed title", || reported("mousecraft-title-2"));
+    println!("title changes: verified");
 }
 
 /// Input from "somebody else": injected, but without our signature.
@@ -136,6 +301,7 @@ fn hook_inject_timer_and_shutdown() {
     let fake = Arc::new(Mutex::new(Fake::default()));
     let (ready, control) = mpsc::channel::<Arc<dyn Control>>();
     let hooks: Arc<Mutex<dyn Hooks>> = fake.clone();
+    start_observer(Some(observe_behind));
     let backend =
         thread::spawn(move || run(hooks, Box::new(move |control| ready.send(control).unwrap())));
     let control = control.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -150,15 +316,18 @@ fn hook_inject_timer_and_shutdown() {
     thread::sleep(Duration::from_millis(200));
     fake.lock().unwrap().inputs.clear();
     // Installed last, so it runs first and sees what the backend consumes.
-    start_observer();
+    start_observer(Some(observe_front));
+    PASSED.lock().unwrap().clear();
 
     send(MOUSEEVENTF_XDOWN, i32::from(XBUTTON1));
     send(MOUSEEVENTF_XUP, i32::from(XBUTTON1));
     send(MOUSEEVENTF_WHEEL, -40);
     send(MOUSEEVENTF_HWHEEL, 30);
+    send(MOUSEEVENTF_MIDDLEDOWN, 0);
+    send(MOUSEEVENTF_MIDDLEUP, 0);
     // No assertion here: the comparison below shows what did arrive.
     let start = Instant::now();
-    while fake.lock().unwrap().inputs.len() < 4 && start.elapsed() < Duration::from_secs(5) {
+    while fake.lock().unwrap().inputs.len() < 6 && start.elapsed() < Duration::from_secs(5) {
         thread::sleep(Duration::from_millis(5));
     }
 
@@ -190,14 +359,51 @@ fn hook_inject_timer_and_shutdown() {
                 axis: WheelAxis::Horizontal,
                 delta: 30
             },
+            InputEvent::ButtonDown(Button::Middle),
+            InputEvent::ButtonUp(Button::Middle),
         ]
     );
+    // Consumed events stop at the backend; passed ones go on.
+    assert_eq!(passed(), [(WM_MBUTTONDOWN, 0), (WM_MBUTTONUP, 0)]);
+
+    // Order holds across batches, and around a spawn in the middle of one.
+    SEEN.lock().unwrap().clear();
+    let wheel = |axis, delta| OutputEvent::Wheel { axis, delta };
+    let marker = std::env::temp_dir().join(format!("mousecraft-spawn-{}", std::process::id()));
+    control.inject(vec![wheel(WheelAxis::Vertical, 3)]);
+    control.inject(vec![wheel(WheelAxis::Horizontal, 4)]);
+    control.inject(vec![
+        wheel(WheelAxis::Vertical, 5),
+        OutputEvent::Spawn {
+            argv: ["cmd.exe", "/c", "mkdir", marker.to_str().unwrap()]
+                .map(String::from)
+                .to_vec(),
+        },
+        wheel(WheelAxis::Vertical, 6),
+    ]);
+    wait_for("ordered output", || own().len() >= 4);
+    assert_eq!(
+        own(),
+        [
+            (WM_MOUSEWHEEL, 3),
+            (WM_MOUSEHWHEEL, 4),
+            (WM_MOUSEWHEEL, 5),
+            (WM_MOUSEWHEEL, 6)
+        ]
+    );
+    wait_for("spawn", || marker.is_dir());
+    std::fs::remove_dir(&marker).unwrap();
+
+    fake.lock().unwrap().inputs.clear();
+    consumed_buttons(&fake);
+    title_changes(&fake);
+    fake.lock().unwrap().inputs.clear();
 
     // Ticks at 240 Hz, on the hook thread.
     send(MOUSEEVENTF_XDOWN, i32::from(XBUTTON2));
     thread::sleep(Duration::from_millis(500));
     send(MOUSEEVENTF_XUP, i32::from(XBUTTON2));
-    wait_for("release", || fake.lock().unwrap().inputs.len() >= 6);
+    wait_for("release", || fake.lock().unwrap().inputs.len() >= 2);
     let count = {
         let fake = fake.lock().unwrap();
         let hook_thread = fake.input_thread.unwrap();
@@ -233,9 +439,6 @@ fn hook_inject_timer_and_shutdown() {
     control.shutdown();
     wait_for("run returns", || backend.is_finished());
     backend.join().unwrap().unwrap();
-    wait_for("release on shutdown", || SEEN.lock().unwrap().len() >= 2);
-    assert_eq!(
-        *SEEN.lock().unwrap(),
-        [(WM_MBUTTONDOWN, 0, true), (WM_MBUTTONUP, 0, true)]
-    );
+    wait_for("release on shutdown", || own().len() >= 2);
+    assert_eq!(own(), [(WM_MBUTTONDOWN, 0), (WM_MBUTTONUP, 0)]);
 }
