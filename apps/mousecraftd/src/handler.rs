@@ -154,7 +154,7 @@ impl RequestHandler for DaemonHandler {
     }
 
     fn disconnected(&self, conn: ConnectionId) {
-        if self.shared.capture.cancel_for_connection(conn) {
+        if self.shared.capture.connection_closed(conn) {
             log::debug!("cancelled CaptureButton wait for closed IPC connection {conn:?}");
         }
     }

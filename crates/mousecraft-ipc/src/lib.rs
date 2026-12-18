@@ -565,9 +565,13 @@ fn listener_options() -> io::Result<ListenerOptions<'static>> {
 fn read_line_limited<R: Read>(
     reader: &mut R,
     pending: &mut Vec<u8>,
+    closing: Option<&AtomicBool>,
 ) -> io::Result<Option<Vec<u8>>> {
     let mut chunk = [0u8; READ_CHUNK_BYTES];
     loop {
+        if closing.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
         if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
             if pos > MAX_LINE_BYTES {
                 return Err(line_too_long());
@@ -592,9 +596,19 @@ fn read_line_limited<R: Read>(
                     "connection closed in the middle of a line",
                 ));
             }
-            Ok(n) => pending.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                if closing.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Ok(None);
+                }
+                pending.extend_from_slice(&chunk[..n]);
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                if closing.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
         }
     }
 }
@@ -639,6 +653,8 @@ fn parse_request_line(line: &[u8]) -> ParsedRequest {
 struct Connection {
     stream: Mutex<Option<Arc<LocalSocketStream>>>,
     lines: mpsc::Receiver<io::Result<Vec<u8>>>,
+    closing: Arc<AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
     next_id: u64,
     timeout: Option<Duration>,
     usable: bool,
@@ -660,10 +676,13 @@ impl Connection {
             shutdown_stream(&stream);
             return Err(error);
         }
-        let lines = spawn_client_reader(stream.clone())?;
+        let closing = Arc::new(AtomicBool::new(false));
+        let (lines, reader) = spawn_client_reader(stream.clone(), closing.clone())?;
         Ok(Connection {
             stream: Mutex::new(Some(stream)),
             lines,
+            closing,
+            reader: Some(reader),
             next_id: 1,
             timeout: Some(DEFAULT_CLIENT_TIMEOUT),
             usable: true,
@@ -672,13 +691,35 @@ impl Connection {
 
     fn close(&mut self) {
         self.usable = false;
+        self.closing.store(true, Ordering::SeqCst);
+        while self.lines.try_recv().is_ok() {}
         let stream = self
             .stream
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(stream) = stream {
-            shutdown_stream(&stream);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                shutdown_stream(&stream);
+                let finished = self
+                    .reader
+                    .as_ref()
+                    .is_none_or(|reader| reader.is_finished());
+                if finished || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(stream);
+        }
+        if let Some(reader) = self.reader.take() {
+            if reader.is_finished() {
+                let _ = reader.join();
+            } else {
+                // Do not block shutdown forever if the OS refused to cancel the read.
+                drop(reader);
+            }
         }
     }
 
@@ -792,22 +833,41 @@ impl Connection {
     }
 }
 
+type ClientReader = (
+    mpsc::Receiver<io::Result<Vec<u8>>>,
+    std::thread::JoinHandle<()>,
+);
+
 fn spawn_client_reader(
     stream: Arc<LocalSocketStream>,
-) -> io::Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
+    closing: Arc<AtomicBool>,
+) -> io::Result<ClientReader> {
     let (tx, rx) = mpsc::sync_channel(CLIENT_READER_QUEUE_CAPACITY);
-    std::thread::Builder::new()
+    let reader = std::thread::Builder::new()
         .name("mousecraft-ipc-client-reader".to_string())
         .spawn(move || {
             let mut pending = Vec::new();
             loop {
-                let item = match read_line_limited(&mut &*stream, &mut pending) {
+                if closing.load(Ordering::Acquire) {
+                    break;
+                }
+                let item = match read_line_limited(&mut &*stream, &mut pending, Some(&closing)) {
                     Ok(Some(line)) => Ok(line),
-                    Ok(None) => Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "daemon closed the connection",
-                    )),
-                    Err(error) => Err(error),
+                    Ok(None) => {
+                        if closing.load(Ordering::Acquire) {
+                            break;
+                        }
+                        Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "daemon closed the connection",
+                        ))
+                    }
+                    Err(error) => {
+                        if closing.load(Ordering::Acquire) {
+                            break;
+                        }
+                        Err(error)
+                    }
                 };
                 let failed = item.is_err();
                 if tx.send(item).is_err() || failed {
@@ -815,7 +875,7 @@ fn spawn_client_reader(
                 }
             }
         })?;
-    Ok(rx)
+    Ok((rx, reader))
 }
 
 /// Blocking client used by the settings app (it runs these on a background thread).
@@ -1291,6 +1351,9 @@ fn handle_connection(
         .name("mousecraft-ipc-worker".to_string())
         .spawn(move || {
             for request in req_rx {
+                if worker_closed.load(Ordering::Acquire) {
+                    break;
+                }
                 let is_subscribe = matches!(&request.body, RequestBody::Subscribe);
                 let result = worker_handler.handle(conn_id, request.body);
                 if is_subscribe && result.is_ok() && !worker_closed.load(Ordering::Acquire) {
@@ -1338,7 +1401,7 @@ fn handle_connection(
         if closed.load(Ordering::Acquire) {
             break;
         }
-        let line = match read_line_limited(&mut &*stream, &mut pending) {
+        let line = match read_line_limited(&mut &*stream, &mut pending, None) {
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(error) => {

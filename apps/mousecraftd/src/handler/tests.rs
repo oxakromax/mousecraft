@@ -628,6 +628,45 @@ fn disconnected_cancels_capture_and_clamps_long_timeout() {
     let _ = std::fs::remove_dir_all(f.dir);
 }
 
+#[test]
+fn capture_request_after_disconnect_does_not_arm() {
+    let f = fixture(config_with_back_button(), "capture-closed-conn");
+    f.handler.disconnected(ConnectionId(55));
+    let start = Instant::now();
+    assert_eq!(
+        request_on(
+            &f.handler,
+            ConnectionId(55),
+            RequestBody::CaptureButton { timeout_ms: 30_000 }
+        )
+        .unwrap(),
+        ResponseBody::Captured { button: None }
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(!f.shared.capture.is_active());
+    let _ = std::fs::remove_dir_all(f.dir);
+}
+
+#[test]
+fn queued_capture_is_not_armed_after_client_disconnects() {
+    let env = SocketEnv::new("capture-queued-closed");
+    let f = fixture(ctrl_hold_config(), "capture-queued-closed");
+    let _bus = mousecraft_ipc::serve(f.handler.clone()).unwrap();
+    let mut raw = raw_connect(&env.path);
+    let line = |id: u64| {
+        format!("{{\"id\":{id},\"body\":{{\"type\":\"capture_button\",\"timeout_ms\":3000}}}}\n")
+    };
+    raw.write_all(format!("{}{}", line(1), line(2)).as_bytes())
+        .unwrap();
+    wait_until_capture_active(&f.shared);
+    std::thread::sleep(Duration::from_millis(50));
+    drop(raw);
+    wait_until_capture_inactive(&f.shared);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!f.shared.capture.is_active());
+    let _ = std::fs::remove_dir_all(f.dir);
+}
+
 /// Backend semantics: the input thread holds the Hooks lock across `on_input` and
 /// `Control::inject`. An IPC SetConfig must wait for the Hooks lock before releasing
 /// held outputs, so its release cannot overtake the press.

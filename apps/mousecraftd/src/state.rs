@@ -1,7 +1,7 @@
 //! Shared daemon state: the engine, capture slot, recent apps, backend handle and
 //! the `Hooks` implementation used by the platform backend.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -27,6 +27,7 @@ struct CaptureState {
     completed: bool,
     cancelled: bool,
     button: Option<Button>,
+    closed_connections: HashSet<ConnectionId>,
 }
 
 /// Coordinates a `CaptureButton` IPC request with the input thread.
@@ -83,6 +84,9 @@ impl Capture {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed_connections.remove(&conn) {
+            return Ok(None);
+        }
         if state.active.is_some() {
             return Err(CaptureError::Busy);
         }
@@ -99,12 +103,14 @@ impl Capture {
                 state.active = None;
                 state.completed = false;
                 state.cancelled = false;
+                state.closed_connections.remove(&conn);
                 return Ok(button);
             }
             if state.cancelled {
                 state.active = None;
                 state.completed = false;
                 state.cancelled = false;
+                state.closed_connections.remove(&conn);
                 return Ok(None);
             }
             let now = Instant::now();
@@ -121,12 +127,16 @@ impl Capture {
         }
     }
 
-    /// Cancel a capture owned by `conn`, returning whether one was cancelled.
-    pub fn cancel_for_connection(&self, conn: ConnectionId) -> bool {
+    /// Mark `conn` closed for capture purposes and cancel its armed capture, if
+    /// any. Returns whether an armed capture was cancelled. Checking the closed
+    /// set and arming happen under the same mutex, so a request whose worker starts
+    /// after the connection closed cannot arm a capture.
+    pub fn connection_closed(&self, conn: ConnectionId) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed_connections.insert(conn);
         if state.active == Some(conn) {
             state.cancelled = true;
             self.changed.notify_all();
@@ -657,6 +667,28 @@ mod tests {
         );
         assert_eq!(state.calls, vec!["inject", "shutdown"]);
         assert_eq!(state.shutdown_count, 1);
+    }
+
+    #[test]
+    fn capture_for_closed_connection_does_not_arm() {
+        let capture = Capture::new();
+        let conn = ConnectionId(77);
+        assert!(!capture.connection_closed(conn));
+        let start = Instant::now();
+        assert_eq!(capture.wait(conn, 30_000).unwrap(), None);
+        assert!(!capture.is_active());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        // A different connection can still complete a capture.
+        let other = ConnectionId(78);
+        let waiter = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| capture.wait(other, 1_000).unwrap());
+            while !capture.is_active() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(capture.try_capture(Button::Back));
+            handle.join().unwrap()
+        });
+        assert_eq!(waiter, Some(Button::Back));
     }
 
     #[test]

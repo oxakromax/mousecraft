@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -294,7 +294,7 @@ fn read_raw_message(
     pending: &mut Vec<u8>,
 ) -> io::Result<Option<ServerMessage>> {
     loop {
-        let line = match read_line_limited(stream, pending)? {
+        let line = match read_line_limited(stream, pending, None)? {
             Some(line) => line,
             None => return Ok(None),
         };
@@ -657,6 +657,48 @@ fn serve_calls_disconnected_when_a_client_leaves() {
     let conn = handler.last_conn.lock().unwrap().unwrap();
     assert_eq!(*handler.disconnected.lock().unwrap(), vec![conn]);
     assert_eq!(env.path, socket_name());
+}
+
+struct TrackingDisconnectHandler {
+    disconnected: Arc<AtomicUsize>,
+}
+
+impl RequestHandler for TrackingDisconnectHandler {
+    fn handle(&self, conn: ConnectionId, body: RequestBody) -> Result<ResponseBody, IpcError> {
+        RequestHandler::handle(&TestHandler, conn, body)
+    }
+
+    fn disconnected(&self, _conn: ConnectionId) {
+        self.disconnected.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn dropping_clients_ends_reader_threads_and_frees_daemon_slots() {
+    let _env = SocketEnv::new("drop-client");
+    let disconnected = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(TrackingDisconnectHandler {
+        disconnected: disconnected.clone(),
+    });
+    let _bus = serve(handler).unwrap();
+    for i in 0..40 {
+        let client = Client::connect().unwrap();
+        drop(client);
+        let start = Instant::now();
+        while disconnected.load(Ordering::SeqCst) < i + 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "daemon did not notice client {} closing",
+                i
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let mut client = Client::connect().unwrap();
+    assert_eq!(
+        client.request(RequestBody::GetStatus).unwrap().unwrap(),
+        ResponseBody::Status(sample_status())
+    );
 }
 
 #[test]
