@@ -230,7 +230,16 @@ fn consumed_buttons(fake: &Mutex<Fake>) {
 fn title_changes(fake: &Mutex<Fake>) {
     let (ready, created) = mpsc::channel();
     thread::spawn(move || unsafe {
-        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // A plain top-level window: a STATIC control reports its text as the name of
+        // its client object, not of the window.
+        let class: Vec<u16> = "mousecraft-title-test\0".encode_utf16().collect();
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: GetModuleHandleW(null()),
+            lpszClassName: class.as_ptr(),
+            ..Default::default()
+        });
         let title: Vec<u16> = "mousecraft-title-1\0".encode_utf16().collect();
         let window = CreateWindowExW(
             0,
