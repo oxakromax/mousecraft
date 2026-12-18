@@ -145,7 +145,14 @@ impl State {
                 Disposition::Consume
             }
             Route::Swallow => Disposition::Consume,
-            Route::Pass => Disposition::Pass,
+            Route::Pass => {
+                // A press that passes unfed still shows that a release was lost.
+                let missed = self.buttons.borrow_mut().missed_release(event);
+                if let Some(release) = missed {
+                    self.queue(Pending::Input(release));
+                }
+                Disposition::Pass
+            }
         };
         drop(hooks);
         // Wake even without output: the deadline may have changed.
