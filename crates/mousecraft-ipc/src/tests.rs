@@ -825,9 +825,7 @@ fn pipe_has_restricted_dacl_and_peer_check_works() {
     use interprocess::os::windows::security_descriptor::AsSecurityDescriptorExt as _;
     let expected = pipe_security_descriptor()
         .unwrap()
-        .serialize(DACL_SECURITY_INFORMATION, |s| {
-            s.to_string_lossy().into_owned()
-        })
+        .serialize(DACL_SECURITY_INFORMATION, |s| s.to_string_lossy())
         .unwrap();
     assert_eq!(text, expected, "pipe DACL does not match the intended one");
     assert!(
