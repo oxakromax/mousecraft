@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mousecraft-core",
+    "crates/mousecraft-ipc",
+    "crates/mousecraft-platform",
+    "apps/mousecraftd",
+    "apps/mousecraft",
+]
+# The GUI pulls in GPUI, which is slow to build. `cargo build` / `cargo test`
+# at the root skip it; build it with `-p mousecraft`.
+default-members = [
+    "crates/mousecraft-core",
+    "crates/mousecraft-ipc",
+    "crates/mousecraft-platform",
+    "apps/mousecraftd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/oxakromax/mousecraft"
+
+[workspace.dependencies]
+mousecraft-core = { path = "crates/mousecraft-core" }
+mousecraft-ipc = { path = "crates/mousecraft-ipc" }
+mousecraft-platform = { path = "crates/mousecraft-platform" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+thiserror = "2"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

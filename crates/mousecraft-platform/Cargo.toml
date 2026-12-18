@@ -1,0 +1,18 @@
+[package]
+name = "mousecraft-platform"
+description = "Linux and Windows input backends for mousecraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mousecraft-core.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# added by the Linux backend task (evdev, zbus, ...)
+
+[target.'cfg(windows)'.dependencies]
+# added by the Windows backend task (windows crate)

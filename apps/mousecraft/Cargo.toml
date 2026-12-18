@@ -1,0 +1,15 @@
+[package]
+name = "mousecraft"
+description = "mousecraft settings app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mousecraft-core.workspace = true
+mousecraft-ipc.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+# gpui + gpui_platform (+ gpui-component if compatible) added by the GUI task
