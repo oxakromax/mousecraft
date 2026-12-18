@@ -635,6 +635,7 @@ dependencies = [
  "mousecraft-core",
  "rustix",
  "thiserror",
+ "windows-sys 0.101.0",
  "zbus",
 ]
 

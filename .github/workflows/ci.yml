@@ -28,3 +28,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Exercises the real hook, SendInput and timer on the runner's desktop.
+      - name: Windows backend integration test
+        if: runner.os == 'Windows'
+        run: cargo test -p mousecraft-platform --test windows_backend -- --ignored --nocapture
