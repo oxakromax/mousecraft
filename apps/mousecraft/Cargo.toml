@@ -12,4 +12,12 @@ mousecraft-ipc.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
-# gpui + gpui_platform (+ gpui-component if compatible) added by the GUI task
+# gpui-component 1.0 pins gpui =0.3.0, so the whole tree has a single gpui.
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["wayland", "x11", "font-kit"] }
+gpui-component = "1.0"
+gpui-kit-assets = { version = "1.0", features = ["bundled"] }
+
+[dev-dependencies]
+# Headless window and keystroke simulation for the keyboard tests.
+gpui = { version = "0.3", features = ["test-support"] }

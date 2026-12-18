@@ -1,6 +1,125 @@
 //! mousecraft settings app (GPUI). See docs/ARCHITECTURE.md, "Settings app".
 
+use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui_component::{Root, Theme, ThemeMode};
+
+mod backend;
+mod model;
+mod strings;
+mod ui;
+
+const USAGE: &str = "usage: mousecraft [--demo] [--theme light|dark] [--show PROFILE:LAYER|add]
+
+  --demo          sample data, no daemon and no config file
+  --theme         force a theme instead of following the system
+  --show          (with --demo) open on that profile and layer, or on the
+                  new-profile panel";
+
+#[derive(Debug, Default)]
+pub struct Options {
+    pub demo: bool,
+    pub theme: Option<ThemeMode>,
+    pub show: Option<String>,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let mut options = Options::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--demo" => options.demo = true,
+            "--theme" => {
+                options.theme = Some(match args.next().as_deref() {
+                    Some("light") => ThemeMode::Light,
+                    Some("dark") => ThemeMode::Dark,
+                    _ => return Err(USAGE.into()),
+                })
+            }
+            "--show" => options.show = Some(args.next().ok_or(USAGE)?),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok(options)
+}
+
 fn main() -> anyhow::Result<()> {
     env_logger::init();
-    todo!("GUI task")
+    let options = match parse_args(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(usage) => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+    };
+    let lang = strings::Lang::from_env();
+
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            let window_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1180.), px(760.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(900.), px(560.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(lang.window_title().into()),
+                    ..Default::default()
+                }),
+                app_id: Some("io.github.oxakromax.mousecraft".into()),
+                ..Default::default()
+            };
+            let opened = cx.open_window(window_options, move |window, cx| {
+                match options.theme {
+                    Some(mode) => Theme::change(mode, Some(window), cx),
+                    None => {
+                        Theme::sync_system_appearance(Some(window), cx);
+                        window
+                            .observe_window_appearance(|window, cx| {
+                                Theme::sync_system_appearance(Some(window), cx);
+                            })
+                            .detach();
+                    }
+                }
+                window.set_window_title(lang.window_title());
+                let view = cx.new(|cx| ui::SettingsView::new(&options, lang, window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(error) = opened.await {
+                    log::error!("cannot open the window: {error:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        parse_args(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn arguments() {
+        assert!(!parse(&[]).unwrap().demo);
+        let options = parse(&["--demo", "--theme", "dark"]).unwrap();
+        assert!(options.demo);
+        assert_eq!(options.theme, Some(ThemeMode::Dark));
+        assert!(parse(&["--theme"]).is_err());
+        assert!(parse(&["--nope"]).is_err());
+    }
 }
