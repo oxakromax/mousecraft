@@ -6,8 +6,6 @@
 use evdev::{EventType, InputEvent, KeyCode, RelativeAxisCode, SynchronizationCode};
 use mousecraft_core::{Button, Key, WheelAxis};
 
-use crate::DeviceDescriptor;
-
 /// Physical mouse buttons understood by the engine: `BTN_LEFT` through `BTN_TASK`.
 pub const POINTER_BUTTONS: [KeyCode; 8] = [
     KeyCode::BTN_LEFT,
@@ -175,6 +173,9 @@ pub struct WheelOutputAcc {
     rem: [i32; 2],
 }
 
+/// Maximum classic notches emitted in one REL_WHEEL/REL_HWHEEL event.
+pub const MAX_WHEEL_NOTCHES: i32 = 32;
+
 impl WheelOutputAcc {
     fn index(axis: WheelAxis) -> usize {
         match axis {
@@ -183,19 +184,14 @@ impl WheelOutputAcc {
         }
     }
 
-    /// Feed `delta` hi-res units for `axis`; returns the classic notch values to emit
-    /// (`1` for up/right, `-1` for down/left), one element per crossed 120-unit boundary.
-    pub fn push(&mut self, axis: WheelAxis, delta: i32) -> Vec<i32> {
+    /// Feed `delta` hi-res units for `axis`; returns the single classic
+    /// REL_WHEEL/REL_HWHEEL value to emit (clamped to ±32), or 0 for no event.
+    pub fn push(&mut self, axis: WheelAxis, delta: i32) -> i32 {
         let idx = Self::index(axis);
         let total = i64::from(self.rem[idx]) + i64::from(delta);
         let notches = total / 120;
         self.rem[idx] = (total % 120) as i32;
-        if notches == 0 {
-            Vec::new()
-        } else {
-            let value = if notches > 0 { 1 } else { -1 };
-            vec![value; notches.unsigned_abs() as usize]
-        }
+        notches.clamp(i64::from(-MAX_WHEEL_NOTCHES), i64::from(MAX_WHEEL_NOTCHES)) as i32
     }
 }
 
@@ -211,9 +207,30 @@ pub fn keys_look_like_keyboard(keys: impl IntoIterator<Item = u16>) -> bool {
         .any(|code| (KeyCode::KEY_A.0..=KeyCode::KEY_Z.0).contains(&code))
 }
 
+/// Synthetic capability/property set used by the eligibility rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeviceTraits {
+    pub udev_mouse: bool,
+    pub keyboard: bool,
+    pub has_abs: bool,
+    pub direct: bool,
+    pub buttonpad: bool,
+    pub semi_mt: bool,
+    pub top_button_pad: bool,
+}
+
 /// Decide whether the backend may grab this device at all, before asking `wants_device`.
-pub fn device_is_eligible(descriptor: &DeviceDescriptor, looks_like_keyboard: bool) -> bool {
-    !is_own_virtual_name(&descriptor.name) && descriptor.is_pointer && !looks_like_keyboard
+///
+/// Only relative pointing devices that udev classifies as mice are ever grabbed.
+/// Absolute pointers, touchpads, tablets and keyboards are left to the desktop.
+pub fn device_is_eligible(traits: DeviceTraits) -> bool {
+    traits.udev_mouse
+        && !traits.keyboard
+        && !traits.has_abs
+        && !traits.direct
+        && !traits.buttonpad
+        && !traits.semi_mt
+        && !traits.top_button_pad
 }
 
 /// Map a mousecraft [`Key`] to its Linux `KEY_*` code.
@@ -454,7 +471,6 @@ pub fn all_evdev_keys() -> Vec<KeyCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use evdev::AttributeSet;
 
     fn key_event(code: KeyCode, value: i32) -> InputEvent {
         InputEvent::new(EventType::KEY.0, code.0, value)
@@ -594,58 +610,80 @@ mod tests {
     #[test]
     fn wheel_output_accumulates_and_crosses_notches() {
         let mut acc = WheelOutputAcc::default();
-        assert_eq!(acc.push(WheelAxis::Vertical, 60), Vec::<i32>::new());
-        assert_eq!(acc.push(WheelAxis::Vertical, 60), vec![1]);
-        assert_eq!(acc.push(WheelAxis::Vertical, 40), Vec::<i32>::new());
-        assert_eq!(acc.push(WheelAxis::Vertical, 30), Vec::<i32>::new());
-        assert_eq!(acc.push(WheelAxis::Vertical, 50), vec![1]);
+        assert_eq!(acc.push(WheelAxis::Vertical, 60), 0);
+        assert_eq!(acc.push(WheelAxis::Vertical, 60), 1);
+        assert_eq!(acc.push(WheelAxis::Vertical, 40), 0);
+        assert_eq!(acc.push(WheelAxis::Vertical, 30), 0);
+        assert_eq!(acc.push(WheelAxis::Vertical, 50), 1);
         // Remaining 0.
 
-        assert_eq!(acc.push(WheelAxis::Horizontal, -60), Vec::<i32>::new());
-        assert_eq!(acc.push(WheelAxis::Horizontal, -60), vec![-1]);
-        assert_eq!(acc.push(WheelAxis::Horizontal, -1), Vec::<i32>::new());
-        assert_eq!(acc.push(WheelAxis::Horizontal, -119), vec![-1]);
+        assert_eq!(acc.push(WheelAxis::Horizontal, -60), 0);
+        assert_eq!(acc.push(WheelAxis::Horizontal, -60), -1);
+        assert_eq!(acc.push(WheelAxis::Horizontal, -1), 0);
+        assert_eq!(acc.push(WheelAxis::Horizontal, -119), -1);
         // Vertical and horizontal accumulators are independent.
-        assert_eq!(acc.push(WheelAxis::Vertical, 120), vec![1]);
-        assert_eq!(acc.push(WheelAxis::Vertical, 240), vec![1, 1]);
+        assert_eq!(acc.push(WheelAxis::Vertical, 120), 1);
+        assert_eq!(acc.push(WheelAxis::Vertical, 240), 2);
+        // A single frame is clamped to ±32 notches.
+        assert_eq!(acc.push(WheelAxis::Vertical, 120 * 100), 32);
+        assert_eq!(acc.push(WheelAxis::Vertical, -120 * 100), -32);
     }
 
     #[test]
-    fn device_filtering_skips_virtual_and_keyboard_devices() {
-        let mut desc = DeviceDescriptor {
-            name: "Logitech Mouse".into(),
-            path: "/dev/input/event0".into(),
-            vendor_id: 0x046d,
-            product_id: 0xc090,
-            is_pointer: true,
+    fn eligibility_requires_relative_udev_mouse() {
+        let mouse = DeviceTraits {
+            udev_mouse: true,
+            ..Default::default()
         };
-        assert!(device_is_eligible(&desc, false));
+        assert!(device_is_eligible(mouse));
 
-        desc.name = "mousecraft: Logitech Mouse".into();
-        assert!(!device_is_eligible(&desc, false));
-
-        desc.name = "keyboard".into();
-        desc.is_pointer = false;
-        assert!(!device_is_eligible(&desc, false));
-
-        desc.name = "combo device".into();
-        desc.is_pointer = true;
-        assert!(!device_is_eligible(&desc, true));
+        assert!(!device_is_eligible(DeviceTraits {
+            udev_mouse: false,
+            ..mouse
+        }));
+        assert!(!device_is_eligible(DeviceTraits {
+            keyboard: true,
+            ..mouse
+        }));
+        assert!(!device_is_eligible(DeviceTraits {
+            has_abs: true,
+            ..mouse
+        }));
+        for excluded in [
+            DeviceTraits {
+                direct: true,
+                ..mouse
+            },
+            DeviceTraits {
+                buttonpad: true,
+                ..mouse
+            },
+            DeviceTraits {
+                semi_mt: true,
+                ..mouse
+            },
+            DeviceTraits {
+                top_button_pad: true,
+                ..mouse
+            },
+        ] {
+            assert!(!device_is_eligible(excluded));
+        }
     }
 
     #[test]
-    fn keyboard_detection_uses_letter_keys() {
-        let letters: AttributeSet<KeyCode> = [KeyCode::KEY_A, KeyCode::KEY_Q].into_iter().collect();
-        assert!(keys_look_like_keyboard(letters.iter().map(|k| k.0)));
-
-        let mouse_buttons: AttributeSet<KeyCode> = [
-            KeyCode::BTN_LEFT,
-            KeyCode::BTN_SIDE,
-            KeyCode::KEY_BACK,
-            KeyCode::KEY_VOLUMEUP,
-        ]
-        .into_iter()
-        .collect();
-        assert!(!keys_look_like_keyboard(mouse_buttons.iter().map(|k| k.0)));
+    fn virtual_and_keyboard_names_are_recognised() {
+        assert!(is_own_virtual_name("mousecraft: Logitech Mouse"));
+        assert!(!is_own_virtual_name("Logitech Mouse"));
+        assert!(keys_look_like_keyboard([
+            KeyCode::BTN_LEFT.0,
+            KeyCode::KEY_A.0
+        ]));
+        assert!(!keys_look_like_keyboard([
+            KeyCode::BTN_LEFT.0,
+            KeyCode::BTN_SIDE.0,
+            KeyCode::KEY_BACK.0,
+            KeyCode::KEY_VOLUMEUP.0,
+        ]));
     }
 }

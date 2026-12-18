@@ -3,7 +3,8 @@
 //! `packaging/linux/70-mousecraft.rules` grants that through `uaccess`).
 
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -77,6 +78,21 @@ fn find_event_node(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn udev_says_mouse(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    let rdev = metadata.rdev();
+    let path = format!(
+        "/run/udev/data/c{}:{}",
+        rustix::fs::major(rdev),
+        rustix::fs::minor(rdev)
+    );
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().any(|line| line == "E:ID_INPUT_MOUSE=1"))
+        .unwrap_or(false)
+}
+
 fn wait_for<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
     let start = Instant::now();
     loop {
@@ -130,8 +146,12 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
         .expect("create fake mouse");
 
     assert!(
-        wait_for(Duration::from_secs(3), || find_event_node(FAKE_NAME)).is_some(),
-        "fake uinput mouse did not appear under /dev/input"
+        wait_for(Duration::from_secs(3), || {
+            let path = find_event_node(FAKE_NAME)?;
+            udev_says_mouse(&path).then_some(())
+        })
+        .is_some(),
+        "fake uinput mouse did not appear and get ID_INPUT_MOUSE=1 from udev"
     );
 
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -212,37 +232,45 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => panic!("reading clone failed: {e}"),
         }
-        let x = received.iter().any(|ev| {
-            ev.event_type() == EventType::RELATIVE
-                && ev.code() == RelativeAxisCode::REL_X.0
-                && ev.value() == 5
-        });
-        let y = received.iter().any(|ev| {
-            ev.event_type() == EventType::RELATIVE
-                && ev.code() == RelativeAxisCode::REL_Y.0
-                && ev.value() == -3
-        });
-        let hook_wheel = received
-            .iter()
-            .filter(|ev| {
-                ev.event_type() == EventType::RELATIVE
-                    && ev.code() == RelativeAxisCode::REL_WHEEL_HI_RES.0
-                    && ev.value() == 120
-            })
-            .count()
-            >= 2;
-        (x && y && hook_wheel).then_some(())
+        (split_frames(&received).len() >= 4).then_some(())
     });
     assert!(
         completed.is_some(),
-        "clone did not receive the expected events; got: {received:?}"
+        "clone did not receive all expected frames; got: {received:?}"
     );
-    assert!(
-        !received
-            .iter()
-            .any(|ev| { ev.event_type() == EventType::KEY && ev.code() == KeyCode::BTN_SIDE.0 }),
-        "consumed BTN_SIDE leaked to the clone: {received:?}"
-    );
+    thread::sleep(Duration::from_millis(50));
+    match clone_dev.fetch_events() {
+        Ok(events) => received.extend(events),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => panic!("reading clone failed: {e}"),
+    }
+
+    let frames: Vec<Vec<(u16, u16, i32)>> = split_frames(&received)
+        .into_iter()
+        .map(|frame| {
+            frame
+                .into_iter()
+                .map(|event| (event.event_type().0, event.code(), event.value()))
+                .collect()
+        })
+        .collect();
+    let rel = |code: RelativeAxisCode, value: i32| (EventType::RELATIVE.0, code.0, value);
+    let syn = (EventType::SYNCHRONIZATION.0, 0, 0);
+    let expected = vec![
+        vec![rel(RelativeAxisCode::REL_X, 5), syn],
+        vec![
+            rel(RelativeAxisCode::REL_WHEEL_HI_RES, 120),
+            rel(RelativeAxisCode::REL_WHEEL, 1),
+            syn,
+        ],
+        vec![rel(RelativeAxisCode::REL_Y, -3), syn],
+        vec![
+            rel(RelativeAxisCode::REL_WHEEL_HI_RES, 120),
+            rel(RelativeAxisCode::REL_WHEEL, 1),
+            syn,
+        ],
+    ];
+    assert_eq!(frames, expected, "unexpected clone frames");
 
     let seen = seen.lock().unwrap().clone();
     assert!(
@@ -258,4 +286,18 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
     let result = handle.join().expect("backend thread panicked");
     result.expect("backend returned an error");
     drop(fake);
+}
+
+fn split_frames(events: &[InputEvent]) -> Vec<Vec<InputEvent>> {
+    let mut frames = Vec::new();
+    let mut current = Vec::new();
+    for event in events {
+        current.push(*event);
+        if event.event_type() == EventType::SYNCHRONIZATION
+            && event.code() == evdev::SynchronizationCode::SYN_REPORT.0
+        {
+            frames.push(std::mem::take(&mut current));
+        }
+    }
+    frames
 }
