@@ -31,4 +31,4 @@ jobs:
       # Exercises the real hook, SendInput and timer on the runner's desktop.
       - name: Windows backend integration test
         if: runner.os == 'Windows'
-        run: cargo test -p mousecraft-platform --test windows_backend -- --ignored --nocapture
+        run: cargo test -p mousecraft-platform --test windows_stress --test windows_backend --no-fail-fast -- --ignored --nocapture
