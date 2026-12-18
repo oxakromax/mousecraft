@@ -235,22 +235,20 @@ fn consumed_buttons(fake: &Mutex<Fake>) {
     send(MOUSEEVENTF_WHEEL, 12);
     expect_inputs(fake, &[wheel(12)]);
 
-    // A press that timed out went on to the system, so its release must too.
-    PASSED.lock().unwrap().clear();
+    // A press that timed out may have gone on to the system (which need not call
+    // the other hooks then): if the system holds it, its release must pass.
     fake.lock().unwrap().stall_press = true;
     xbutton(true, XBUTTON1);
     expect_inputs(fake, &[down, up]);
-    let system_saw_press = passed() == [(WM_XBUTTONDOWN, 1)];
-    println!("timed out press reached the system: {system_saw_press}");
+    let system_holds = || unsafe { GetAsyncKeyState(i32::from(VK_XBUTTON1)) } < 0;
+    let held = system_holds();
+    println!("timed out press: system holds the button: {held}");
     PASSED.lock().unwrap().clear();
     xbutton(false, XBUTTON1);
     expect_inputs(fake, &[]);
-    let expected: &[(u32, i16)] = if system_saw_press {
-        &[(WM_XBUTTONUP, 1)]
-    } else {
-        &[]
-    };
+    let expected: &[(u32, i16)] = if held { &[(WM_XBUTTONUP, 1)] } else { &[] };
     assert_eq!(passed(), expected);
+    assert!(!system_holds(), "the button stayed down");
 }
 
 /// Swaps left and right while it lives.
