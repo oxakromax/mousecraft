@@ -796,7 +796,7 @@ fn pipe_has_restricted_dacl_and_peer_check_works() {
             }
             last_error = error;
             if !sd.is_null() {
-                LocalFree(sd as *mut core::ffi::c_void);
+                LocalFree(sd);
                 sd = std::ptr::null_mut();
             }
         }
@@ -820,7 +820,7 @@ fn pipe_has_restricted_dacl_and_peer_check_works() {
             .trim_end_matches('\0')
             .to_string();
         LocalFree(raw as *mut core::ffi::c_void);
-        LocalFree(sd as *mut core::ffi::c_void);
+        LocalFree(sd);
         text
     };
     assert!(
