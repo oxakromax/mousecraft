@@ -77,7 +77,7 @@ impl RequestHandler for DaemonHandler {
                     control.inject(releases);
                     control.refresh_devices();
                 }
-                self.shared.clear_config_warning();
+                self.shared.clear_config_error();
                 self.shared.publish(Event::ConfigChanged);
                 Ok(ResponseBody::Ok)
             }
@@ -294,9 +294,49 @@ mod tests {
                     status.warnings,
                     vec!["bad config warning", "backend warning"]
                 );
+                assert_eq!(status.config_error.as_deref(), Some("bad config warning"));
             }
             other => panic!("unexpected response {other:?}"),
         }
+    }
+
+    #[test]
+    fn successful_set_config_clears_config_error() {
+        let dir = temp_dir("clear-error");
+        let path = dir.join("config.toml");
+        let shared = Shared::new(
+            Engine::new(Config::default()),
+            path,
+            Some("could not load config".into()),
+        );
+        let control = FakeControl::new();
+        shared.set_control(Arc::new(control));
+        let handler = DaemonHandler::new(shared);
+
+        match handler.handle(RequestBody::GetStatus).unwrap() {
+            ResponseBody::Status(status) => {
+                assert_eq!(
+                    status.config_error.as_deref(),
+                    Some("could not load config")
+                );
+                assert_eq!(status.warnings, vec!["could not load config"]);
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+        assert_eq!(
+            handler.handle(RequestBody::SetConfig {
+                config: Config::default()
+            }),
+            Ok(ResponseBody::Ok)
+        );
+        match handler.handle(RequestBody::GetStatus).unwrap() {
+            ResponseBody::Status(status) => {
+                assert_eq!(status.config_error, None);
+                assert!(status.warnings.is_empty());
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -107,7 +107,7 @@ pub struct Shared {
     recent_apps: Mutex<Vec<AppInfo>>,
     pub capture: Capture,
     pub config_path: PathBuf,
-    config_warning: Mutex<Option<String>>,
+    config_error: Mutex<Option<String>>,
     events: Mutex<Option<EventBus>>,
     control: Mutex<Option<Arc<dyn Control>>>,
     started: Instant,
@@ -115,14 +115,14 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(engine: Engine, config_path: PathBuf, config_warning: Option<String>) -> Arc<Self> {
+    pub fn new(engine: Engine, config_path: PathBuf, config_error: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             engine: Mutex::new(engine),
             active_app: Mutex::new(None),
             recent_apps: Mutex::new(Vec::new()),
             capture: Capture::new(),
             config_path,
-            config_warning: Mutex::new(config_warning),
+            config_error: Mutex::new(config_error),
             events: Mutex::new(None),
             control: Mutex::new(None),
             started: Instant::now(),
@@ -168,12 +168,12 @@ impl Shared {
             .clone()
     }
 
-    pub fn clear_config_warning(&self) {
-        let mut warning = self
-            .config_warning
+    pub fn clear_config_error(&self) {
+        let mut error = self
+            .config_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *warning = None;
+        *error = None;
     }
 
     pub fn status(&self) -> Status {
@@ -197,14 +197,14 @@ impl Shared {
             .control()
             .map(|control| control.status())
             .unwrap_or_default();
-        let config_warning = self
-            .config_warning
+        let config_error = self
+            .config_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let mut warnings = Vec::new();
-        if let Some(warning) = config_warning {
-            warnings.push(warning);
+        if let Some(error) = &config_error {
+            warnings.push(error.clone());
         }
         warnings.extend(backend.warnings);
 
@@ -217,6 +217,7 @@ impl Shared {
             grabbed_devices: backend.grabbed_devices,
             app_detection: backend.app_detection,
             warnings,
+            config_error,
         }
     }
 

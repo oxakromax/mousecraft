@@ -41,6 +41,9 @@ pub enum RequestBody {
     RecentApps,
     /// The next physical button press (wheel included) is reported in the response
     /// instead of being acted on. Times out after `timeout_ms` with `Captured(None)`.
+    ///
+    /// The client's request timeout must be larger than `timeout_ms`: callers should
+    /// set it with [`Client::set_timeout`] to `timeout_ms + 2 s`.
     CaptureButton {
         timeout_ms: u32,
     },
@@ -114,6 +117,11 @@ pub struct Status {
     pub app_detection: bool,
     /// Human-readable problems, e.g. missing permissions on /dev/uinput.
     pub warnings: Vec<String>,
+    /// Set when the config file exists but could not be loaded or validated (the
+    /// daemon is then running the default config). Cleared after a successful
+    /// `SetConfig`; `None` otherwise.
+    #[serde(default)]
+    pub config_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,11 +258,15 @@ fn parse_server_message(line: &[u8]) -> std::io::Result<ServerMessage> {
     serde_json::from_slice(line).map_err(|e| invalid_data(format!("invalid server message: {e}")))
 }
 
+const DEFAULT_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Blocking client used by the settings app (it runs these on a background thread).
 pub struct Client {
     stream: interprocess::local_socket::Stream,
     next_id: u64,
     pending: Vec<u8>,
+    timeout: Option<std::time::Duration>,
+    usable: bool,
 }
 
 impl Client {
@@ -273,7 +285,10 @@ impl Client {
             stream,
             next_id: 1,
             pending: Vec::new(),
+            timeout: Some(DEFAULT_CLIENT_TIMEOUT),
+            usable: true,
         };
+        client.apply_timeouts()?;
         match client.request(RequestBody::Hello {
             protocol: PROTOCOL_VERSION,
         })? {
@@ -291,7 +306,59 @@ impl Client {
         }
     }
 
+    /// Set the read/write timeout used for each request. The default is `Some(10 s)`.
+    /// `None` disables the timeout.
+    ///
+    /// For a long-running request such as `CaptureButton { timeout_ms }` the timeout
+    /// must be larger than `timeout_ms`; callers should set it to `timeout_ms + 2 s`.
+    pub fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.timeout = timeout;
+        if self.usable {
+            let _ = self.apply_timeouts();
+        }
+    }
+
+    fn apply_timeouts(&self) -> std::io::Result<()> {
+        self.stream.set_recv_timeout(self.timeout)?;
+        self.stream.set_send_timeout(self.timeout)
+    }
+
     pub fn request(
+        &mut self,
+        body: RequestBody,
+    ) -> std::io::Result<Result<ResponseBody, IpcError>> {
+        if !self.usable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "IPC connection is no longer usable after a timeout",
+            ));
+        }
+        if let Err(error) = self.apply_timeouts() {
+            self.usable = false;
+            return Err(error);
+        }
+        match self.request_inner(body) {
+            Ok(result) => Ok(result),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                self.usable = false;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("IPC request timed out: {error}"),
+                ))
+            }
+            Err(error) => {
+                self.usable = false;
+                Err(error)
+            }
+        }
+    }
+
+    fn request_inner(
         &mut self,
         body: RequestBody,
     ) -> std::io::Result<Result<ResponseBody, IpcError>> {
@@ -651,6 +718,7 @@ mod tests {
             grabbed_devices: vec!["Mouse".into()],
             app_detection: true,
             warnings: vec!["warning".into()],
+            config_error: Some("bad config".into()),
         }
     }
 
@@ -734,6 +802,10 @@ mod tests {
             let parsed: IpcError = serde_json::from_str(&text).unwrap();
             assert_eq!(parsed, error);
         }
+        let mut value = serde_json::to_value(sample_status()).unwrap();
+        value.as_object_mut().unwrap().remove("config_error");
+        let old_status: Status = serde_json::from_value(value).unwrap();
+        assert_eq!(old_status.config_error, None);
     }
 
     #[test]
@@ -883,6 +955,38 @@ mod tests {
         }
     }
 
+    struct SlowStatusHandler {
+        delay: std::time::Duration,
+    }
+
+    impl RequestHandler for SlowStatusHandler {
+        fn handle(&self, body: RequestBody) -> Result<ResponseBody, IpcError> {
+            if matches!(&body, RequestBody::GetStatus) {
+                std::thread::sleep(self.delay);
+            }
+            RequestHandler::handle(&TestHandler, body)
+        }
+    }
+
+    #[test]
+    fn client_timeout_returns_timed_out_and_disables_connection() {
+        let _env = SocketEnv::new("timeout");
+        let _bus = serve(Arc::new(SlowStatusHandler {
+            delay: std::time::Duration::from_millis(700),
+        }))
+        .unwrap();
+        let mut client = Client::connect().unwrap();
+        client.set_timeout(Some(std::time::Duration::from_millis(50)));
+        let start = std::time::Instant::now();
+        let error = client.request(RequestBody::GetStatus).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < std::time::Duration::from_millis(600));
+        let start = std::time::Instant::now();
+        let error = client.request(RequestBody::GetStatus).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+    }
+
     #[test]
     fn client_server_roundtrip_over_real_socket() {
         let env = SocketEnv::new("roundtrip");
@@ -898,8 +1002,12 @@ mod tests {
             ResponseBody::Status(status) => assert!(status.paused),
             other => panic!("unexpected response {other:?}"),
         }
+        let timeout_ms = 10;
+        client.set_timeout(Some(std::time::Duration::from_millis(
+            u64::from(timeout_ms) + 2_000,
+        )));
         let result = client
-            .request(RequestBody::CaptureButton { timeout_ms: 10 })
+            .request(RequestBody::CaptureButton { timeout_ms })
             .unwrap()
             .unwrap();
         assert_eq!(
