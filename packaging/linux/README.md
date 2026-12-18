@@ -18,11 +18,16 @@ packaging/linux/install.sh
 ```
 
 It builds a release, puts both programs in `~/.local/bin`, adds the app menu entry, the icon
-and the systemd user unit, and starts the daemon now and at every login. Run it again to
-update. `packaging/linux/install.sh --uninstall` removes everything except your settings.
+and the systemd user unit, and starts the daemon now and with every desktop session. Run it
+again to update. `packaging/linux/install.sh --uninstall` removes everything except your
+settings. The udev rule is shared by all accounts of the PC, so removing it stops mousecraft
+for the others too.
 
-Replug already connected mice (or restart the graphical session) after installing the rule
-so their event nodes receive the `uaccess` ACL.
+The service is tied to `graphical-session.target`. KDE Plasma and GNOME start it; a window
+manager launched without systemd integration does not, so start `mousecraftd` from its own
+autostart there.
+
+If the status still says `permission denied`, replug the mouse or reboot.
 
 ## Mice that also register as keyboards
 
@@ -39,8 +44,9 @@ grep -H . /sys/class/input/event*/device/name
 cat /sys/class/input/eventN/device/id/vendor /sys/class/input/eventN/device/id/product
 ```
 
-Then add a line like this to `/etc/udev/rules.d/70-mousecraft.rules`, using the four digit
-lowercase values, reload the rules and replug the mouse:
+Then put a line like this in a file of your own, `/etc/udev/rules.d/71-mousecraft-local.rules`
+(updates replace `70-mousecraft.rules`), using the four digit lowercase values. Run
+`sudo udevadm control --reload-rules` and replug the mouse:
 
 ```
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ATTRS{id/vendor}=="xxxx", ATTRS{id/product}=="yyyy", ENV{MOUSECRAFT_MOUSE}="1", TAG+="uaccess"

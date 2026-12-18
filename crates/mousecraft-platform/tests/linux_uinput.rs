@@ -191,6 +191,16 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
         "backend did not grab the fake mouse (udev uaccess rule not installed?); warnings: {:?}",
         control.status().warnings
     );
+    assert!(
+        wait_for(Duration::from_secs(1), || {
+            let warnings = control.status().warnings;
+            let denied = warnings.iter().any(|w| w.contains("permission denied"));
+            (!denied).then_some(())
+        })
+        .is_some(),
+        "the permission warning outlived the grab: {:?}",
+        control.status().warnings
+    );
 
     let clone_path = wait_for(Duration::from_secs(3), || {
         find_event_node(&format!("mousecraft: {FAKE_NAME}"))

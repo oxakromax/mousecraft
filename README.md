@@ -15,6 +15,10 @@ its tests but has not been tried on real hardware yet.
 
 ## Install on Linux
 
+You need systemd, a [Rust toolchain](https://rustup.rs) (1.95 or later) and the development
+packages listed in [.github/workflows/gui.yml](.github/workflows/gui.yml) (Debian and Ubuntu
+names). The first build takes several minutes.
+
 ```sh
 git clone https://github.com/oxakromax/mousecraft
 cd mousecraft
