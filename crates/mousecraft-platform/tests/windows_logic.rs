@@ -933,7 +933,10 @@ impl World {
         if disposition == Pass {
             match event {
                 ButtonDown(b) => self.deliver(b, true),
-                ButtonUp(b) => self.deliver(b, false),
+                ButtonUp(b) => {
+                    self.output.remove(&b);
+                    self.deliver(b, false);
+                }
                 _ => {}
             }
         }
@@ -1384,4 +1387,23 @@ fn after_a_stall_back_cannot_release_a_passed_button_early() {
         w.down.contains(&Button::Left),
         "Left went up while Back holds it"
     );
+}
+
+#[test]
+fn a_passed_physical_up_clears_the_output_hold() {
+    let mut w = World::new(bind(&[(BACK, left())]));
+    w.input(ButtonDown(BACK)); // we press Left
+    w.input(ButtonDown(Button::Left)); // so does the user
+    w.input(ButtonUp(BACK)); // the engine emits nothing: the user holds it
+    w.input(ButtonUp(Button::Left));
+    assert!(w.down.is_empty());
+    let config = bind(&[(Button::Left, mousecraft_core::Action::Disabled)]);
+    w.core
+        .engine
+        .set_config(config, mousecraft_core::Timestamp(0));
+    // Consumed, but too late: the hook timed out and the system saw the press.
+    assert_eq!(w.input(ButtonDown(Button::Left)), Consume);
+    w.down.insert(Button::Left);
+    w.input(ButtonUp(Button::Left));
+    assert!(w.down.is_empty(), "Left stays down");
 }

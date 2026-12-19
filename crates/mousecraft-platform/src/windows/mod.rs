@@ -138,6 +138,11 @@ impl Shared {
         lock(&self.held).contains(&button)
     }
 
+    /// The physical Up passed: whatever output held this button no longer does.
+    fn forget_held(&self, button: Button) {
+        lock(&self.held).remove(&button);
+    }
+
     fn send(&self, message: Message) {
         // Fails only once `run` has returned, when there is nothing to inject into.
         let _ = self.output.send(message);

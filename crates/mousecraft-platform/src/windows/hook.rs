@@ -128,6 +128,11 @@ impl State {
         let core = locked.as_mut().map(|locked| locked as &mut dyn Core);
         let disposition = self.router.borrow_mut().handle(event, core, os_down);
         drop(locked);
+        if disposition == Disposition::Pass
+            && let InputEvent::ButtonUp(button) = event
+        {
+            self.shared.forget_held(button);
+        }
         // Wake even without output: the deadline may have changed.
         self.shared.signal();
         disposition
