@@ -67,12 +67,19 @@ impl Router {
                 }
             }
             InputEvent::ButtonUp(button) => {
+                // A passed press the engine counted as physically held. Its Up is
+                // consumed only when an action or macro still holds the button;
+                // any other Consume while the OS saw the press must not swallow it.
+                let mut held_by_action = false;
                 let disposition = if self.unfed.remove(&button) {
                     Disposition::Pass
                 } else if self.released.remove(&button) {
                     Disposition::Consume
                 } else if let Some(core) = core {
-                    self.feed(core, event)
+                    let was_passed = self.passed.contains(&button);
+                    let disposition = self.feed(core, event);
+                    held_by_action = was_passed && disposition == Disposition::Consume;
+                    disposition
                 } else {
                     // `Hooks` saw the press, so it gets the release later, whether
                     // or not the applications see it now.
@@ -83,7 +90,7 @@ impl Router {
                         Disposition::Pass
                     }
                 };
-                if os_down {
+                if os_down && !held_by_action {
                     Disposition::Pass
                 } else {
                     disposition

@@ -156,6 +156,54 @@ fn a_lost_up_of_a_passed_press_is_released_on_the_engines_behalf() {
 }
 
 #[test]
+fn a_physical_up_held_by_a_binding_is_consumed() {
+    use mousecraft_core::Action;
+    let mut config = mousecraft_core::Config::default();
+    config.profiles[0].layers[0].bindings.insert(
+        BACK,
+        Action::Button {
+            button: Button::Left,
+        },
+    );
+    config.validate().unwrap();
+    let mut core = RealCore::new(config);
+    let mut router = Router::default();
+
+    // Hold Left: it passes so the applications see the press.
+    assert_eq!(
+        router.handle(ButtonDown(Button::Left), Some(&mut core), false),
+        Pass
+    );
+    // Back = Left: the engine holds Left logically but injects nothing because
+    // the user still holds it.
+    assert_eq!(
+        router.handle(ButtonDown(BACK), Some(&mut core), false),
+        Consume
+    );
+    assert_eq!(core.take(), []);
+    // The physical Left Up arrives while the OS still reports Left down. The
+    // engine consumes it because Back still holds Left; it must not pass, or
+    // applications see Left go up early.
+    assert_eq!(
+        router.handle(ButtonUp(Button::Left), Some(&mut core), true),
+        Consume
+    );
+    assert_eq!(core.take(), []);
+    // Releasing Back lets Left go up once.
+    assert_eq!(
+        router.handle(ButtonUp(BACK), Some(&mut core), false),
+        Consume
+    );
+    assert_eq!(
+        core.take(),
+        [OutputEvent::Button {
+            button: Button::Left,
+            pressed: false
+        }]
+    );
+}
+
+#[test]
 fn a_lost_up_of_a_passed_key_trigger_is_released_on_the_engines_behalf() {
     use mousecraft_core::Action;
     let trigger = Button::Key(Key::F13);
