@@ -24,6 +24,7 @@ use crate::model::{
     ALL_KEYS, ActionKind, Invalid, MAX_CHORD_KEYS, Place, ScrollField, join_command, recent_entry,
     split_command,
 };
+use crate::strings::Lang;
 
 const DIRECTIONS: [ScrollDirection; 4] = [
     ScrollDirection::Up,
@@ -211,10 +212,18 @@ impl SettingsView {
                 row()
                     .gap_3()
                     .child(img(LOGO).size(px(24.)).flex_shrink_0())
-                    .child(div().size(px(10.)).rounded_full().bg(dot))
-                    .child(state)
-                    .children(active.map(|text| div().text_color(muted).text_sm().child(text)))
-                    .child(div().flex_1())
+                    .child(div().size(px(10.)).flex_shrink_0().rounded_full().bg(dot))
+                    .child(div().min_w_0().child(state))
+                    // An app can have a long name; the controls stay on screen.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(muted)
+                            .text_sm()
+                            .children(active),
+                    )
                     .when(self.kind == Some(BackendKind::File), |this| {
                         this.child(
                             Btn::new("start-daemon")
@@ -252,13 +261,44 @@ impl SettingsView {
                             .on_click(cx.listener(|this, on: &bool, window, cx| {
                                 this.set_autostart(*on, window, cx)
                             }))
-                    })),
+                    }))
+                    .child(self.language_menu(cx)),
             )
             .children(
                 self.service_error
                     .clone()
                     .map(|text| div().text_sm().text_color(danger).child(text)),
             )
+    }
+
+    /// Shows the language in use; the menu also offers the system's.
+    fn language_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (lang, current) = (self.lang, self.language);
+        let view = cx.entity().downgrade();
+        Btn::new("language")
+            .debug_selector(|| "language".into())
+            .small()
+            .ghost()
+            .flex_shrink_0()
+            .icon(IconName::Globe)
+            .label(lang.own_name())
+            .tooltip(lang.language())
+            .accessibility_label(format!("{}: {}", lang.language(), lang.own_name()))
+            .dropdown_menu(move |menu, _, _| {
+                let choices = [None].into_iter().chain(Lang::ALL.map(Some));
+                choices.fold(menu, |menu, choice| {
+                    let view = view.clone();
+                    let name = choice.map_or(lang.system_language(), Lang::own_name);
+                    menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(choice == current)
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |view, cx| view.set_language(choice, window, cx))
+                                    .ok();
+                            }),
+                    )
+                })
+            })
     }
 
     fn profile_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

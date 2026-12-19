@@ -20,6 +20,7 @@ use crate::backend::{
     Backend, BackendError, BackendKind, CaptureState, Link, Result, Risk, SaveRequest, Saved,
     Session, Snapshot, connect_for_capture, guard, lock, monitor,
 };
+use crate::language;
 use crate::model::presets::Preset;
 use crate::model::{Editor, left_still_clicks, recorded_key};
 use crate::service;
@@ -72,6 +73,10 @@ pub struct Message {
 
 pub struct SettingsView {
     lang: Lang,
+    /// The language the user picked; `None` follows the system.
+    language: Option<Lang>,
+    /// Where that choice is kept. `None` in the demo.
+    language_path: Option<PathBuf>,
     /// Only locked from background tasks.
     session: Arc<Mutex<Session>>,
     kind: Option<BackendKind>,
@@ -222,6 +227,8 @@ impl SettingsView {
             autostart: options.demo.then_some(false),
             service_error: None,
             lang,
+            language: options.language,
+            language_path: (!options.demo).then(language::path),
             session: Arc::new(Mutex::new(session)),
             kind: None,
             status: None,
@@ -790,6 +797,28 @@ impl SettingsView {
             },
         )
         .detach();
+    }
+
+    /// Switch the window to `language`, or to the system's, and remember it.
+    fn set_language(
+        &mut self,
+        language: Option<Lang>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.language = language;
+        self.lang = language.unwrap_or_else(Lang::from_env);
+        window.set_window_title(self.lang.window_title());
+        gpui_component::set_locale(self.lang.code());
+        // Dropdowns and placeholders keep the text they were created with.
+        self.widgets = Widgets::default();
+        self.message.take_if(|message| !message.error);
+        if let Some(path) = &self.language_path
+            && let Err(error) = language::save(path, language)
+        {
+            self.fail(format!("{} {error}", self.lang.language_not_saved()));
+        }
+        cx.notify();
     }
 
     fn identify(&mut self, window: &mut Window, cx: &mut Context<Self>) {

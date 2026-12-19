@@ -1,0 +1,111 @@
+# Publishes a version on GitHub. Run it from the Actions tab, or with
+#   gh workflow run release.yml -f bump=patch
+# It raises the version on main, builds the Linux and Windows files, and creates
+# the tag and the release with them once both builds work.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to raise ("none" releases the one in Cargo.toml)
+        type: choice
+        options: [patch, minor, major, none]
+        default: patch
+      draft:
+        description: Leave it as a draft that only you can see
+        type: boolean
+        default: false
+
+concurrency: release
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check that the tests pass on main
+        run: |
+          # The commits this workflow pushes change the version only and start no tests.
+          sha=$(git log -1 --format=%H --invert-grep --grep='^Release v[0-9.]*$')
+          for workflow in ci.yml gui.yml; do
+            passed=$(gh run list --workflow "$workflow" --commit "$sha" --status success \
+              --json databaseId --jq length)
+            if [ "$passed" = 0 ]; then
+              echo "::error::$workflow has not passed on $sha; wait for it or fix it first"
+              exit 1
+            fi
+          done
+      - name: Set the version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          IFS=. read -r major minor patch <<<"$current"
+          case "$BUMP" in
+            major) version=$((major + 1)).0.0 ;;
+            minor) version=$major.$((minor + 1)).0 ;;
+            patch) version=$major.$minor.$((patch + 1)) ;;
+            none) version=$current ;;
+          esac
+          if [ -n "$(git tag --list "v$version")" ] || gh release view "v$version" >/dev/null 2>&1; then
+            echo "::error::v$version already exists"
+            exit 1
+          fi
+          if [ "$version" != "$current" ]; then
+            sed -i "s/^version = \"$current\"$/version = \"$version\"/" Cargo.toml
+            cargo update --workspace
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Release v$version" Cargo.toml Cargo.lock
+            git push origin HEAD:main
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+
+  package:
+    needs: version
+    uses: ./.github/workflows/package.yml
+    with:
+      ref: ${{ needs.version.outputs.sha }}
+
+  publish:
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+      SHA: ${{ needs.version.outputs.sha }}
+      DRAFT: ${{ inputs.draft }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        run: |
+          cd dist
+          test -f "mousecraft-$VERSION-linux-x86_64.tar.gz"
+          test -f "mousecraft-$VERSION-windows-x64.zip"
+          sha256sum mousecraft-* >SHA256SUMS
+          cat SHA256SUMS
+          gh release create "v$VERSION" mousecraft-* SHA256SUMS \
+            --target "$SHA" --title "mousecraft $VERSION" --generate-notes --draft="$DRAFT"

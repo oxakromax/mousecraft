@@ -223,7 +223,8 @@ against the same GPUI). One window:
   and runs them through `simplify_steps`; combinations the desktop grabs never arrive
   and are added by hand.
 - Header: daemon status (connected / not running + "Start daemon"), active app and
-  profile, Pause toggle. Footer: Apply (sends `SetConfig`), Revert.
+  profile, Pause toggle, language menu (kept in a `language` file next to
+  `config.toml`; the daemon does not read it). Footer: Apply (sends `SetConfig`), Revert.
 - Every IPC call runs off the UI thread. If the daemon is down the app still loads
   and saves the config file directly.
 

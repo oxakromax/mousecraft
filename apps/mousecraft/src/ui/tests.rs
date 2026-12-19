@@ -101,9 +101,7 @@ fn open_lang(
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let options = Options {
             demo: true,
-            theme: None,
-            show: None,
-            start_daemon: false,
+            ..Options::default()
         };
         let view = cx.new(|cx| SettingsView::new(&options, lang, window, cx));
         *out.borrow_mut() = Some(view.clone());
@@ -1491,4 +1489,108 @@ fn a_chord_of_any_size_fits_its_step_row(cx: &mut TestAppContext) {
             }
         }
     }
+}
+
+#[gpui::test]
+fn picking_a_language_changes_the_window_and_is_remembered(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("mousecraft-ui-language-{}", std::process::id()));
+    let path = dir.join("language");
+    let (view, cx) = open(cx);
+    view.update(cx, |view, _| {
+        view.language_path = Some(path.clone());
+        view.open_macro_editor(MACRO);
+    });
+    draw(cx);
+    let action = |view: &Entity<SettingsView>, cx: &mut VisualTestContext| {
+        let dropdown = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let cached = WidgetId::Kind(Button::Left);
+                assert!(view.widgets.has_dropdown(cached));
+                view.dropdown(cached, Vec::new, None, window, cx, |_, _, _, _| {})
+            })
+        });
+        dropdown.entity_id()
+    };
+    let before = action(&view, cx);
+    let pick = |language, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| view.update(cx, |view, cx| view.set_language(language, window, cx)));
+        draw(cx);
+    };
+
+    pick(Some(Lang::Es), cx);
+    assert_eq!(cx.window_title().as_deref(), Some("Ajustes de mousecraft"));
+    assert_ne!(
+        action(&view, cx),
+        before,
+        "the dropdowns are made again with their new texts"
+    );
+    assert_eq!(crate::language::load(&path), Some(Lang::Es));
+    view.read_with(cx, |view, _| {
+        assert_eq!((view.lang, view.language), (Lang::Es, Some(Lang::Es)));
+        assert_eq!(view.open_macro, Some(MACRO), "the open editor stays open");
+    });
+
+    pick(None, cx);
+    assert!(!path.exists());
+    view.read_with(cx, |view, _| {
+        assert_eq!((view.lang, view.language), (Lang::from_env(), None));
+    });
+
+    // A folder that cannot be written: the language changes and the user is told.
+    std::fs::create_dir_all(&path).unwrap();
+    pick(Some(Lang::Es), cx);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.lang, Lang::Es);
+        assert!(view.message.as_ref().is_some_and(|message| message.error));
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[gpui::test]
+fn the_language_menu_fits_at_900(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(560.)));
+    for kind in [BackendKind::Ipc, BackendKind::File] {
+        for lang in Lang::ALL {
+            view.update(cx, |view, cx| {
+                view.lang = lang;
+                view.kind = Some(kind);
+                view.starting = true;
+                view.pause_pending = Some(true);
+                view.overdue = usize::from(kind == BackendKind::Ipc);
+                let app = view.status.as_mut().and_then(|s| s.active_app.as_mut());
+                app.expect("app").process_name = "a-program-with-a-very-long-name".repeat(3);
+                cx.notify();
+            });
+            draw(cx);
+            let bounds = cx.debug_bounds("language").expect("language menu");
+            assert!(
+                bounds.left() >= gpui::px(0.) && bounds.right() <= gpui::px(900.),
+                "{kind:?} {lang:?}: {bounds:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn the_language_menu_works_with_mouse_and_keyboard(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    draw(cx);
+    let pick = |downs: usize, cx: &mut VisualTestContext| {
+        let button = cx.debug_bounds("language").expect("language menu");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        draw(cx);
+        for _ in 0..downs {
+            cx.simulate_keystrokes("down");
+        }
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+    };
+    // The system's language, English, Spanish.
+    pick(3, cx);
+    view.read_with(cx, |view, _| assert_eq!(view.language, Some(Lang::Es)));
+    pick(2, cx);
+    view.read_with(cx, |view, _| assert_eq!(view.language, Some(Lang::En)));
+    pick(1, cx);
+    view.read_with(cx, |view, _| assert_eq!(view.language, None));
 }

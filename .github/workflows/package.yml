@@ -1,0 +1,86 @@
+# Builds the files people download. The GUI workflow runs it on every change, so
+# a release never meets a packaging problem first; the Release workflow publishes them.
+name: Package
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build; the caller's by default
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: linux x86_64
+    # The oldest image, because the programs need at least the glibc they are built with.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System deps
+        run: >-
+          sudo apt-get update && sudo apt-get install -y pkg-config libudev-dev
+          libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev
+          libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev
+      - run: cargo build --release --locked -p mousecraft -p mousecraftd
+      - run: packaging/linux/package.sh dist
+      - name: Check that the packed programs start
+        run: |
+          mkdir check && tar -C check --strip-components=1 -xzf dist/*.tar.gz
+          check/mousecraft --version
+          check/mousecraftd --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mousecraft-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    name: windows x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # A static C runtime, so the zip runs without the Visual C++ package.
+      - run: cargo build --release --locked -p mousecraft -p mousecraftd
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Check that the C runtime is linked in
+        run: |
+          for exe in target/release/mousecraft.exe target/release/mousecraftd.exe; do
+            test -f "$exe"
+            if grep -qai 'vcruntime140' "$exe"; then
+              echo "::error::$exe imports VCRUNTIME140.dll"
+              exit 1
+            fi
+          done
+      - name: Collect the files
+        run: |
+          version=$(target/release/mousecraftd.exe --version | tr -d '\r')
+          name="mousecraft-${version##* }-windows-x64"
+          mkdir -p dist "$name"
+          cp target/release/mousecraft.exe target/release/mousecraftd.exe \
+            LICENSE-APACHE LICENSE-MIT "$name/"
+          cp apps/mousecraft/packaging/windows-README.txt "$name/README.txt"
+          7z a "dist/$name.zip" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mousecraft-windows-x64
+          path: dist/
+          if-no-files-found: error

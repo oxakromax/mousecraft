@@ -8,6 +8,7 @@ use gpui_component::{Root, Theme, ThemeMode};
 
 mod assets;
 mod backend;
+mod language;
 mod model;
 mod service;
 mod strings;
@@ -15,6 +16,7 @@ mod ui;
 
 const USAGE: &str = "usage: mousecraft [--demo] [--theme light|dark] [--show VIEW]
        mousecraft --start-daemon
+       mousecraft --version
 
   --demo          sample data, no daemon and no config file
   --theme         force a theme instead of following the system
@@ -27,6 +29,9 @@ pub struct Options {
     pub theme: Option<ThemeMode>,
     pub show: Option<String>,
     pub start_daemon: bool,
+    pub version: bool,
+    /// The language picked in the window; `None` follows the system.
+    pub language: Option<strings::Lang>,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -35,6 +40,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         match arg.as_str() {
             "--demo" => options.demo = true,
             "--start-daemon" => options.start_daemon = true,
+            "--version" | "-V" => options.version = true,
             "--theme" => {
                 options.theme = Some(match args.next().as_deref() {
                     Some("light") => ThemeMode::Light,
@@ -51,23 +57,31 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
 
 fn main() -> anyhow::Result<()> {
     env_logger::init();
-    let options = match parse_args(std::env::args().skip(1)) {
+    let mut options = match parse_args(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(usage) => {
             eprintln!("{usage}");
             std::process::exit(2);
         }
     };
+    if options.version {
+        println!("mousecraft {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if !options.demo {
+        options.language = language::load(&language::path());
+    }
+    let lang = options.language.unwrap_or_else(strings::Lang::from_env);
     if options.start_daemon {
-        let lang = strings::Lang::from_env();
         return service::start().map_err(|e| anyhow::anyhow!(lang.start_error(&e)));
     }
-    let lang = strings::Lang::from_env();
 
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx| {
             gpui_component::init(cx);
+            // The texts of the component library itself, such as "Search...".
+            gpui_component::set_locale(lang.code());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -132,6 +146,7 @@ mod tests {
         let options = parse(&["--demo", "--theme", "dark"]).unwrap();
         assert!(options.demo);
         assert_eq!(options.theme, Some(ThemeMode::Dark));
+        assert!(parse(&["--version"]).unwrap().version);
         assert!(parse(&["--theme"]).is_err());
         assert!(parse(&["--nope"]).is_err());
     }
