@@ -278,6 +278,8 @@ struct GrabbedDevice {
     dropping: bool,
     /// Key codes the source has down, as far as we processed them.
     down: BTreeSet<u16>,
+    /// Buttons down whose press was passed to the clone: their release is passed too.
+    forwarded: BTreeSet<u16>,
     source_hi: [bool; 2],
     /// Key codes whose press went to the engine as a key trigger, and what became of
     /// it. Their release and autorepeat follow the press, whatever `wants_keys` says.
@@ -538,10 +540,13 @@ impl Backend {
         self.devices.iter().position(|d| d.id == id)
     }
 
-    fn clone_holding(&self, code: u16) -> Option<u64> {
+    /// The clone an output release of `code` goes to: the source's own, else one whose
+    /// mouse does not hold the button itself.
+    fn clone_holding(&self, code: u16, source: Option<u64>) -> Option<u64> {
         self.devices
             .iter()
-            .find(|d| d.clone.down.contains(&code))
+            .filter(|d| d.clone.down.contains(&code))
+            .min_by_key(|d| (Some(d.id) != source, d.forwarded.contains(&code)))
             .map(|d| d.id)
     }
 
@@ -550,10 +555,15 @@ impl Backend {
     /// a remap on one mouse and a click on another can leave the button down on both. A
     /// clone whose own mouse still holds the button keeps it until that mouse lets go.
     fn release_other_clones(&mut self, released: u64, code: u16) {
+        if let Some(button) = button_from_evdev(code) {
+            self.router.forget_button(button);
+        }
         let stale: Vec<u64> = self
             .devices
             .iter()
-            .filter(|d| d.id != released && d.clone.down.contains(&code) && !d.down.contains(&code))
+            .filter(|d| {
+                d.id != released && d.clone.down.contains(&code) && !d.forwarded.contains(&code)
+            })
             .map(|d| d.id)
             .collect();
         for id in stale {
@@ -876,6 +886,7 @@ impl Backend {
             clone: VirtualOutput::new(clone),
             frames: FrameSplitter::new(),
             dropping: false,
+            forwarded: BTreeSet::new(),
             down: BTreeSet::new(),
             source_hi,
             triggers: BTreeMap::new(),
@@ -988,7 +999,8 @@ impl Backend {
                         OutputEvent::Button {
                             button,
                             pressed: false,
-                        } => button_to_evdev(*button).and_then(|code| self.clone_holding(code.0)),
+                        } => button_to_evdev(*button)
+                            .and_then(|code| self.clone_holding(code.0, source)),
                         _ => None,
                     };
                     for RoutedEvent { target, event } in
@@ -1047,6 +1059,7 @@ impl Backend {
     /// Tell the engine that every button the device holds was released.
     fn release_source_buttons(&mut self, idx: usize) {
         let id = self.devices[idx].id;
+        self.devices[idx].forwarded.clear();
         for code in std::mem::take(&mut self.devices[idx].down) {
             if let Some(button) = button_from_evdev(code) {
                 let release = InputEvent::new(EventType::KEY.0, code, 0);
@@ -1478,7 +1491,13 @@ impl Backend {
                                 } else {
                                     McInput::ButtonUp(button)
                                 };
-                                self.call_on_input(id, input, &[event]);
+                                let disposition = self.call_on_input(id, input, &[event]);
+                                let forwarded = &mut self.devices[idx].forwarded;
+                                if pressed && disposition == Disposition::Pass {
+                                    forwarded.insert(event.code());
+                                } else {
+                                    forwarded.remove(&event.code());
+                                }
                             }
                             // Autorepeat of a button: its press may have been consumed.
                             Some(_) => {}

@@ -1,5 +1,6 @@
 //! Output routing between several mice and a key node, with the real engine.
 
+use mousecraft_core::config::{KeyMode, Layer, Playback, SequenceStep};
 use mousecraft_core::{Action, Config, Engine};
 
 use super::*;
@@ -266,5 +267,115 @@ fn two_mice_on_one_output_button_share_one_press_and_release() {
     assert_eq!(flat(&rig.clone_frames(1)), [(code, 1)]);
     frame_id(&mut rig, 2, &[key(KeyCode::BTN_EXTRA, 0)]);
     assert_eq!(flat(&rig.clone_frames(1)), [(code, 1), (code, 0)]);
+    assert_nothing_down(&rig);
+}
+
+/// Back is Left and Forward switches to a second layer, where Left is `left`.
+fn layered(left: Action) -> (Rig, Arc<Mutex<Engine>>) {
+    let mut config = Config::default();
+    let layers = &mut config.profiles[0].layers;
+    let button = Button::Left;
+    layers[0]
+        .bindings
+        .insert(Button::Back, Action::Button { button });
+    layers[0]
+        .bindings
+        .insert(Button::Forward, Action::LayerToggle { layer: 2 });
+    layers.push(Layer {
+        name: "Layer 2".into(),
+        bindings: [(button, left)].into_iter().collect(),
+    });
+    config.validate().unwrap();
+    three_devices(Engine::new(config))
+}
+
+fn tap(rig: &mut Rig, id: u64, code: KeyCode) {
+    frame_id(rig, id, &[key(code, 1)]);
+    frame_id(rig, id, &[key(code, 0)]);
+}
+
+#[test]
+fn a_finished_overlap_does_not_misroute_a_later_macro_click() {
+    let (mut rig, engine) = layered(Action::Sequence {
+        steps: vec![
+            SequenceStep::Delay { ms: 20 },
+            SequenceStep::Click {
+                button: Button::Left,
+            },
+        ],
+        playback: Playback::Once,
+        times: 1,
+        gap_ms: 0,
+    });
+    frame_id(&mut rig, 1, &[key(KeyCode::BTN_SIDE, 1)]);
+    frame_id(&mut rig, 1, &[key(KeyCode::BTN_LEFT, 1)]);
+    frame_id(&mut rig, 1, &[key(KeyCode::BTN_SIDE, 0)]);
+    frame_id(&mut rig, 1, &[key(KeyCode::BTN_LEFT, 0)]);
+    tap(&mut rig, 1, KeyCode::BTN_EXTRA);
+    assert_nothing_down(&rig);
+
+    let before = rig.clone_frames(1);
+
+    // The macro clicks while mouse 2 still holds its trigger.
+    frame_id(&mut rig, 2, &[key(KeyCode::BTN_LEFT, 1)]);
+    let due = engine.lock().unwrap().next_deadline().unwrap();
+    let click = engine.lock().unwrap().tick(due);
+    rig.backend.queue_outputs(click);
+    rig.backend.drain_queue();
+    let left = KeyCode::BTN_LEFT.0;
+    assert_eq!(flat(&rig.clone_frames(2)), [(left, 1), (left, 0)]);
+    assert_eq!(rig.clone_frames(1), before);
+    frame_id(&mut rig, 2, &[key(KeyCode::BTN_LEFT, 0)]);
+    assert_nothing_down(&rig);
+}
+
+#[test]
+fn a_consumed_press_does_not_keep_the_button_of_its_clone_down() {
+    let (mut rig, _engine) = layered(Action::Keys {
+        keys: vec![Key::A],
+        mode: KeyMode::Hold,
+    });
+    frame_id(&mut rig, 1, &[key(KeyCode::BTN_SIDE, 1)]);
+    tap(&mut rig, 2, KeyCode::BTN_LEFT);
+    tap(&mut rig, 1, KeyCode::BTN_EXTRA);
+    frame_id(&mut rig, 2, &[key(KeyCode::BTN_LEFT, 1)]);
+    frame_id(&mut rig, 1, &[key(KeyCode::BTN_SIDE, 0)]);
+    frame_id(&mut rig, 2, &[key(KeyCode::BTN_LEFT, 0)]);
+    assert_nothing_down(&rig);
+}
+
+#[test]
+fn a_drag_on_one_mouse_survives_the_same_button_on_another() {
+    let (mut rig, _engine) = three_devices(engine_with(&[(
+        Button::Back,
+        Action::Button {
+            button: Button::Left,
+        },
+    )]));
+    frame_id(&mut rig, 1, &[key(KeyCode::BTN_LEFT, 1)]);
+    frame_id(&mut rig, 2, &[key(KeyCode::BTN_SIDE, 1)]);
+    tap(&mut rig, 2, KeyCode::BTN_LEFT);
+    frame_id(&mut rig, 2, &[key(KeyCode::BTN_SIDE, 0)]);
+    assert_eq!(flat(&rig.clone_frames(1)), [(KeyCode::BTN_LEFT.0, 1)]);
+    frame_id(&mut rig, 1, &[key(KeyCode::BTN_LEFT, 0)]);
+    assert_nothing_down(&rig);
+}
+
+#[test]
+fn a_passed_key_press_passes_its_release_even_if_it_is_consumed() {
+    let mut rig = Rig::new();
+    {
+        let mut state = rig.state.lock().unwrap();
+        state.wants_keys = true;
+        state.on_input = Box::new(|event| match event {
+            McInput::ButtonUp(_) => (Disposition::Consume, Vec::new()),
+            _ => (Disposition::Pass, Vec::new()),
+        });
+    }
+    rig.plug_key_node(1, Fake::default());
+    rig.reconcile();
+    tap(&mut rig, 1, KeyCode::KEY_F13);
+    let f13 = KeyCode::KEY_F13.0;
+    assert_eq!(flat(&rig.clone_frames(1)), [(f13, 1), (f13, 0)]);
     assert_nothing_down(&rig);
 }

@@ -44,6 +44,11 @@ impl OutputRouter {
         self.last_action_device = Some(device);
     }
 
+    /// The button was released without a routed release.
+    pub fn forget_button(&mut self, button: Button) {
+        self.pressed_buttons.remove(&button);
+    }
+
     pub fn forget_device(&mut self, device: u64) {
         self.pressed_buttons.retain(|_, holders| {
             holders.retain(|holder| *holder != device);
