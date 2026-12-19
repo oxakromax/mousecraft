@@ -673,7 +673,12 @@ impl Backend {
             if wanted_now || device.retiring {
                 i += 1;
             } else {
-                self.release_device_at(i, "device removed or no longer wanted");
+                let identity = self.devices[i].identity;
+                if candidates.iter().any(|c| c.identity == identity) {
+                    self.release_device_at(i, "no longer wanted");
+                } else {
+                    self.release_gone_device(i, "device removed");
+                }
             }
         }
 
@@ -966,6 +971,24 @@ impl Backend {
         self.publish_grabbed();
     }
 
+    /// Release a grabbed device that disappeared, which also ends every macro.
+    fn release_gone_device(&mut self, idx: usize, reason: &str) {
+        self.release_source_buttons(idx);
+        self.stop_macros();
+        self.release_device_at(idx, reason);
+    }
+
+    /// Stop every macro and inject what releases it.
+    fn stop_macros(&mut self) {
+        {
+            let mut hooks = lock_hooks(&self.hooks);
+            let outputs = hooks.stop_macros(now_timestamp());
+            self.deadline = hooks.next_deadline();
+            self.queue_outputs(outputs);
+        }
+        self.drain_queue();
+    }
+
     /// Tell the engine that every button the device holds was released.
     fn release_source_buttons(&mut self, idx: usize) {
         let id = self.devices[idx].id;
@@ -1005,6 +1028,7 @@ impl Backend {
         for idx in 0..self.devices.len() {
             self.release_source_buttons(idx);
         }
+        self.stop_macros();
         // Release everything on every virtual device before giving up any grab.
         for device in &mut self.devices {
             device.clone.release_all();
@@ -1268,7 +1292,7 @@ impl Backend {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     log::warn!("read failed on {}: {e}", self.devices[idx].path.display());
-                    self.release_device_at(idx, "read error / device disappeared");
+                    self.release_gone_device(idx, "read error / device disappeared");
                     return;
                 }
             }
@@ -1397,7 +1421,10 @@ impl Backend {
     fn process_key(&mut self, idx: usize, event: InputEvent) {
         let id = self.devices[idx].id;
         let code = event.code();
-        match (event.value(), self.devices[idx].triggers.get(&code).copied()) {
+        match (
+            event.value(),
+            self.devices[idx].triggers.get(&code).copied(),
+        ) {
             (1, None) if self.wants_keys => {
                 let Some(key) = key_from_evdev(code) else {
                     return self.pass(id, event);

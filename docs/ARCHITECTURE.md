@@ -86,7 +86,7 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   `MOUSECRAFT_ALLOW_VIRTUAL=1`). For each candidate where `wants_device` is true: wait until
   no pointer button is down, `EVIOCGRAB` it, then create a uinput clone named
   `mousecraft: <name>` (at most 78 bytes) with the same keys, relative and absolute axes,
-  properties and `EV_MSC`. A failed grab creates no clone and is retried per device identity
+  properties and `EV_MSC`, plus all pointer buttons, wheels and motion axes. A failed grab creates no clone and is retried per device identity
   after 1 s, doubling to 60 s, reset when the node is re-added. Everything except consumed
   events is written to the clone unchanged, preserving `SYN_REPORT` framing. One extra
   virtual keyboard emits `OutputEvent::Key`.
@@ -95,12 +95,24 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   `Control::inject` must be called with the lock held and never takes it itself. The daemon
   must not do I/O while holding the lock. Frames with only motion do not take it.
 - **Extra buttons.** Codes `0x118`..`0x11f` are `Extra4`..`Extra11`; every clone has them.
-- **Key nodes.** `DeviceDescriptor::is_key_node` marks the keyboard node of a gaming mouse,
-  grabbed while `wants_keys`. No backend detects one yet, and Windows does not install a
-  keyboard hook yet.
+- **Key triggers.** While `wants_keys` (read at each reconcile, so keys cost no lock without
+  it), an `EV_KEY` press of a code that has a `Key` becomes `ButtonDown(Button::Key)`. The
+  release goes where its press went, whatever `wants_keys` says by then. Autorepeat is
+  dropped after a consumed press and forwarded otherwise; it never reaches the engine. Left
+  and right modifiers are one trigger, down while either is held on a device, so the engine
+  sees one press and one release, and both codes share the first press's disposition. Other
+  codes are forwarded. Sources are combined mouse nodes and key nodes.
+- **Key nodes.** The separate keyboard interface of a gaming mouse: udev
+  `MOUSECRAFT_MOUSE_KEYS=1` and `ID_INPUT_KEYBOARD=1`, not virtual (even with
+  `MOUSECRAFT_ALLOW_VIRTUAL`). `DeviceDescriptor::is_key_node` marks it; other keyboards are
+  ignored. It is grabbed when `wants_device` says so, once all its keys are up, and when no
+  longer wanted it is ungrabbed once they are up again. It has its own clone (LEDs are not
+  forwarded back). Outputs its events cause go to the mouse that acted last, or to its own
+  clone if no mouse is grabbed. Windows does not install a keyboard hook yet.
 - **Release.** A button or key is released on the source device's clone if that clone holds
   it, otherwise on the clone that does. When the logind session becomes inactive the queue is
-  drained and everything held is released before ungrabbing. After `SYN_DROPPED` the key
+  drained, every macro is stopped (`Hooks::stop_macros`) and everything held is released before
+  ungrabbing. A grabbed device that disappears also stops every macro. After `SYN_DROPPED` the key
   state is read again and the lost releases are fed to the engine.
 - **Wheel.** A hi-res wheel sends both `REL_WHEEL_HI_RES` and `REL_WHEEL`; feed the
   engine the hi-res value and drop the matching low-res event when consumed. Output:
@@ -122,7 +134,8 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   Default profile applies, and a warning says so.
 - **Permissions.** The daemon runs as the user (systemd user unit). Access comes from
   `packaging/linux/70-mousecraft.rules`, which tags `/dev/uinput`, pointer event devices
-  that are not keyboards and the listed combined mice with `uaccess`. On EACCES report a
+  that are not keyboards, the listed combined mice and the keyboard interfaces of listed gaming
+  mice with `uaccess`. On EACCES report a
   `Status.warnings` entry naming the rule file.
 - **Testing.** Unit-test the pure parts (event translation, wheel accumulation). An
   `#[ignore]` integration test creates a fake uinput mouse, lets the backend grab it,

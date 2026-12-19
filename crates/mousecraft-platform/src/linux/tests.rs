@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use evdev::{KeyCode, RelativeAxisCode};
 use mousecraft_core::{AppInfo, Button, Key};
 
-use super::translate::DeviceTraits;
+use super::translate::{DeviceTraits, EXTRA_BUTTONS};
 use super::*;
 
 type Frames = Rc<RefCell<Vec<Vec<InputEvent>>>>;
@@ -16,6 +16,10 @@ type TickFn = Box<dyn FnMut(Timestamp) -> Vec<OutputEvent> + Send>;
 
 struct State {
     wants: bool,
+    wants_keys: bool,
+    /// Returned by the next `stop_macros`.
+    macro_releases: Vec<OutputEvent>,
+    stops: usize,
     deadline: Option<Timestamp>,
     on_input: InputFn,
     on_tick: TickFn,
@@ -26,6 +30,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             wants: true,
+            wants_keys: false,
+            macro_releases: Vec::new(),
+            stops: 0,
             deadline: None,
             on_input: Box::new(|_| (Disposition::Pass, Vec::new())),
             on_tick: Box::new(|_| Vec::new()),
@@ -60,11 +67,13 @@ impl Hooks for TestHooks {
     }
 
     fn wants_keys(&self) -> bool {
-        false
+        self.0.lock().unwrap().wants_keys
     }
 
-    fn stop_macros(&mut self, _now: mousecraft_core::Timestamp) -> Vec<OutputEvent> {
-        Vec::new()
+    fn stop_macros(&mut self, _now: Timestamp) -> Vec<OutputEvent> {
+        let mut state = self.0.lock().unwrap();
+        state.stops += 1;
+        std::mem::take(&mut state.macro_releases)
     }
 }
 
@@ -99,6 +108,7 @@ struct Fake {
     keys_down: Vec<u16>,
     /// Keys reported down once grabbed.
     keys_after_grab: Option<Vec<u16>>,
+    open_errno: Option<i32>,
     grab_errno: Option<i32>,
     grabbed: bool,
     disconnected: bool,
@@ -189,6 +199,9 @@ impl Host for FakeHost {
     }
     fn open(&mut self, path: &Path) -> io::Result<Box<dyn Source>> {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if let Some(errno) = self.0.fakes.borrow()[path].borrow().open_errno {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
         Ok(Box::new(FakeSource {
             name,
             fake: self.0.fakes.borrow()[path].clone(),
@@ -255,6 +268,30 @@ impl Rig {
             udev_ready: true,
         });
         fake
+    }
+
+    /// Plug in a fake keyboard interface of a gaming mouse.
+    fn plug_key_node(&self, n: u64, fake: Fake) -> Rc<RefCell<Fake>> {
+        let fake = self.plug(n, fake);
+        let mut candidates = self.world.candidates.borrow_mut();
+        let candidate = candidates.last_mut().unwrap();
+        candidate.desc.is_pointer = false;
+        candidate.traits = DeviceTraits {
+            udev_keyboard: true,
+            mouse_keys: true,
+            ..Default::default()
+        };
+        fake
+    }
+
+    /// Flip `wants_keys` the way the daemon does: change it, then refresh.
+    fn set_wants_keys(&mut self, wants_keys: bool) {
+        self.state.lock().unwrap().wants_keys = wants_keys;
+        self.reconcile();
+    }
+
+    fn seen(&self) -> Vec<McInput> {
+        self.state.lock().unwrap().seen.clone()
     }
 
     fn add(&mut self, n: u64, hi_res: [bool; 2]) -> Rc<RefCell<Fake>> {
@@ -866,4 +903,377 @@ fn warnings_are_rebuilt_from_current_sources() {
     rig.backend.logind_warning = None;
     rig.backend.publish_warnings();
     assert_eq!(rig.warnings(), ["static"]);
+}
+
+// Extra buttons.
+
+#[test]
+fn extra_buttons_go_in_out_and_are_released() {
+    let mut rig = Rig::new();
+    let fake = rig.add(1, HI);
+    rig.on_input(|event| match event {
+        McInput::ButtonDown(Button::Extra4) => consume(vec![out_button(Button::Extra11, true)]),
+        McInput::ButtonUp(Button::Extra4) => consume(vec![out_button(Button::Extra11, false)]),
+        _ => (Disposition::Pass, Vec::new()),
+    });
+    let (first, last) = (EXTRA_BUTTONS[0], EXTRA_BUTTONS[7]);
+    rig.frame(0, &[key(first, 1)]);
+    rig.frame(0, &[key(EXTRA_BUTTONS[1], 1)]);
+    fake.borrow_mut().disconnected = true;
+    rig.backend.handle_device_readable(0);
+    assert_eq!(
+        flat(&rig.clone_frames(1)),
+        [
+            (last.0, 1),
+            (EXTRA_BUTTONS[1].0, 1),
+            (last.0, 0),
+            (EXTRA_BUTTONS[1].0, 0)
+        ]
+    );
+}
+
+#[test]
+fn a_held_extra_button_defers_the_grab_and_is_recovered_after_syn_dropped() {
+    let mut rig = Rig::new();
+    let fake = rig.plug(
+        1,
+        Fake {
+            keys_down: vec![EXTRA_BUTTONS[7].0],
+            ..Default::default()
+        },
+    );
+    rig.reconcile();
+    assert_eq!(rig.count("event1 clone"), 0);
+    fake.borrow_mut().keys_down.clear();
+    rig.backend.handle_pending_readable(1);
+    assert_eq!(rig.count("event1 clone"), 1);
+
+    let dropped = InputEvent::new(
+        EventType::SYNCHRONIZATION.0,
+        SynchronizationCode::SYN_DROPPED.0,
+        0,
+    );
+    fake.borrow_mut()
+        .reads
+        .extend([vec![key(EXTRA_BUTTONS[7], 1), syn()], vec![dropped, syn()]]);
+    rig.backend.handle_device_readable(0);
+    assert_eq!(
+        rig.seen(),
+        [
+            McInput::ButtonDown(Button::Extra11),
+            McInput::ButtonUp(Button::Extra11)
+        ]
+    );
+}
+
+// Key triggers.
+
+const DOWN_F13: McInput = McInput::ButtonDown(Button::Key(Key::F13));
+const UP_F13: McInput = McInput::ButtonUp(Button::Key(Key::F13));
+
+fn consume_keys(rig: &Rig) {
+    rig.on_input(|event| match event {
+        McInput::ButtonDown(Button::Key(_)) | McInput::ButtonUp(Button::Key(_)) => {
+            consume(Vec::new())
+        }
+        _ => (Disposition::Pass, Vec::new()),
+    });
+}
+
+#[test]
+fn keys_are_triggers_only_while_wanted() {
+    let mut rig = Rig::new();
+    rig.add(1, HI);
+    consume_keys(&rig);
+    let f13 = KeyCode::KEY_F13;
+    rig.frame(0, &[key(f13, 1)]);
+    rig.frame(0, &[key(f13, 0)]);
+    assert!(rig.seen().is_empty());
+
+    rig.set_wants_keys(true);
+    rig.frame(0, &[key(f13, 1)]);
+    rig.frame(0, &[key(f13, 2)]);
+    rig.frame(0, &[key(f13, 0)]);
+    assert_eq!(rig.seen(), [DOWN_F13, UP_F13]);
+    assert_eq!(flat(&rig.clone_frames(1)), [(f13.0, 1), (f13.0, 0)]);
+}
+
+#[test]
+fn a_release_follows_its_press_when_wants_keys_flips() {
+    let mut rig = Rig::new();
+    rig.add(1, HI);
+    consume_keys(&rig);
+    let (f13, f14) = (KeyCode::KEY_F13, KeyCode::KEY_F14);
+    // Pressed before: forwarded to the end, autorepeat included.
+    rig.frame(0, &[key(f14, 1)]);
+    rig.set_wants_keys(true);
+    rig.frame(0, &[key(f14, 2)]);
+    rig.frame(0, &[key(f14, 0)]);
+    assert!(rig.seen().is_empty());
+    // Pressed while wanted: the engine gets the release too.
+    rig.frame(0, &[key(f13, 1)]);
+    rig.set_wants_keys(false);
+    rig.frame(0, &[key(f13, 0)]);
+    assert_eq!(rig.seen(), [DOWN_F13, UP_F13]);
+    assert_eq!(
+        flat(&rig.clone_frames(1)),
+        [(f14.0, 1), (f14.0, 2), (f14.0, 0)]
+    );
+}
+
+#[test]
+fn a_passed_trigger_keeps_its_autorepeat_and_is_released() {
+    let mut rig = Rig::new();
+    rig.set_wants_keys(true);
+    let fake = rig.add(1, HI);
+    let f13 = KeyCode::KEY_F13;
+    rig.frame(0, &[key(f13, 1)]);
+    rig.frame(0, &[key(f13, 2)]);
+    fake.borrow_mut().disconnected = true;
+    rig.backend.handle_device_readable(0);
+    assert_eq!(rig.seen(), [DOWN_F13, UP_F13]);
+    assert_eq!(
+        flat(&rig.clone_frames(1)),
+        [(f13.0, 1), (f13.0, 2), (f13.0, 0)]
+    );
+}
+
+#[test]
+fn both_modifiers_of_a_pair_are_one_trigger() {
+    let (left, right) = (KeyCode::KEY_LEFTCTRL, KeyCode::KEY_RIGHTCTRL);
+    let ctrl = [
+        McInput::ButtonDown(Button::Key(Key::Ctrl)),
+        McInput::ButtonUp(Button::Key(Key::Ctrl)),
+    ];
+    for order in [[left, right], [right, left]] {
+        let mut rig = Rig::new();
+        rig.set_wants_keys(true);
+        rig.add(1, HI);
+        for (first, second) in [(order[0], order[1]), (order[1], order[0])] {
+            rig.frame(0, &[key(order[0], 1)]);
+            rig.frame(0, &[key(order[1], 1)]);
+            rig.frame(0, &[key(first, 0)]);
+            rig.frame(0, &[key(second, 0)]);
+        }
+        // One press and release for the engine each round, all codes on the clone.
+        assert_eq!(rig.seen(), [ctrl, ctrl].concat());
+        let out = flat(&rig.clone_frames(1));
+        for code in [left.0, right.0] {
+            assert_eq!(
+                out.iter()
+                    .filter(|e| e.0 == code)
+                    .map(|e| e.1)
+                    .collect::<Vec<_>>(),
+                [1, 0, 1, 0]
+            );
+        }
+
+        consume_keys(&rig);
+        rig.frame(0, &[key(order[0], 1)]);
+        rig.frame(0, &[key(order[1], 1)]);
+        rig.frame(0, &[key(order[0], 0)]);
+        rig.frame(0, &[key(order[1], 0)]);
+        assert_eq!(flat(&rig.clone_frames(1)).len(), out.len());
+        assert!(rig.backend.devices[0].triggers.is_empty());
+    }
+}
+
+#[test]
+fn unmapped_keys_are_forwarded() {
+    let mut rig = Rig::new();
+    rig.set_wants_keys(true);
+    rig.add(1, HI);
+    consume_keys(&rig);
+    rig.frame(0, &[key(KeyCode::KEY_KATAKANA, 1)]);
+    assert!(rig.seen().is_empty());
+    assert_eq!(flat(&rig.clone_frames(1)), [(KeyCode::KEY_KATAKANA.0, 1)]);
+}
+
+#[test]
+fn a_lost_trigger_release_is_recovered_after_syn_dropped() {
+    let mut rig = Rig::new();
+    rig.set_wants_keys(true);
+    let fake = rig.add(1, HI);
+    consume_keys(&rig);
+    let dropped = InputEvent::new(
+        EventType::SYNCHRONIZATION.0,
+        SynchronizationCode::SYN_DROPPED.0,
+        0,
+    );
+    fake.borrow_mut()
+        .reads
+        .extend([vec![key(KeyCode::KEY_F13, 1), syn()], vec![dropped, syn()]]);
+    rig.backend.handle_device_readable(0);
+    assert_eq!(rig.seen(), [DOWN_F13, UP_F13]);
+}
+
+// Key nodes.
+
+#[test]
+fn only_marked_non_virtual_keyboards_are_key_nodes() {
+    let mut rig = Rig::new();
+    rig.backend.allow_virtual = true;
+    for n in 1..=3 {
+        rig.plug_key_node(n, Fake::default());
+    }
+    {
+        let mut candidates = rig.world.candidates.borrow_mut();
+        candidates[1].traits.mouse_keys = false;
+        candidates[2].is_virtual = true;
+    }
+    rig.reconcile();
+    assert_eq!(rig.backend.devices.len(), 1);
+    assert!(rig.backend.devices[0].desc.is_key_node);
+    assert_eq!(rig.count("event2 grab") + rig.count("event3 grab"), 0);
+    assert!(rig.warnings().is_empty());
+}
+
+#[test]
+fn a_key_node_is_hotplugged_and_waits_for_all_its_keys() {
+    let mut rig = Rig::new();
+    rig.set_wants_keys(true);
+    rig.reconcile();
+    let fake = rig.plug_key_node(
+        1,
+        Fake {
+            keys_down: vec![KeyCode::KEY_A.0],
+            ..Default::default()
+        },
+    );
+    let batch = InotifyBatch {
+        changed: true,
+        fresh: [path(1)].into(),
+        ..Default::default()
+    };
+    rig.backend.reconcile(&batch);
+    assert_eq!(rig.count("event1 clone"), 0);
+    rig.backend.pending_grabs[0].warn_at = 0;
+    rig.backend.run_timers();
+    assert!(rig.warnings()[0].contains("waiting for its keys"));
+    fake.borrow_mut().keys_down.clear();
+    rig.backend.handle_pending_readable(1);
+    assert_eq!(rig.count("event1 clone"), 1);
+}
+
+#[test]
+fn a_key_node_that_disappears_mid_press_releases_everything() {
+    let mut rig = Rig::new();
+    rig.set_wants_keys(true);
+    rig.add(1, HI);
+    let fake = rig.plug_key_node(2, Fake::default());
+    rig.reconcile();
+    rig.on_input(|event| match event {
+        DOWN_F13 => consume(vec![out_key(Key::A, true)]),
+        UP_F13 => consume(vec![out_key(Key::A, false)]),
+        _ => (Disposition::Pass, Vec::new()),
+    });
+    rig.frame(1, &[key(KeyCode::KEY_F13, 1)]);
+    // A key no trigger can name stays on the clone.
+    rig.frame(1, &[key(KeyCode::KEY_KATAKANA, 1)]);
+    rig.state.lock().unwrap().macro_releases = vec![out_key(Key::C, false)];
+    fake.borrow_mut().disconnected = true;
+    rig.backend.handle_device_readable(1);
+
+    let (a, b, c) = (KeyCode::KEY_A.0, KeyCode::KEY_KATAKANA.0, KeyCode::KEY_C.0);
+    assert_eq!(rig.keyboard(), [(a, 1), (a, 0), (c, 0)]);
+    assert_eq!(flat(&rig.clone_frames(2)), [(b, 1), (b, 0)]);
+    assert_eq!(rig.seen(), [DOWN_F13, UP_F13]);
+    assert_eq!(rig.backend.devices.len(), 1);
+}
+
+#[test]
+fn an_unwanted_key_node_is_ungrabbed_once_its_keys_are_up() {
+    let mut rig = Rig::new();
+    rig.set_wants_keys(true);
+    let fake = rig.plug_key_node(1, Fake::default());
+    rig.reconcile();
+    consume_keys(&rig);
+    rig.frame(0, &[key(KeyCode::KEY_F13, 1)]);
+    // A capture that ends consumes the press and unwants the node.
+    rig.state.lock().unwrap().wants = false;
+    rig.set_wants_keys(false);
+    rig.reconcile();
+    assert!(fake.borrow().grabbed);
+    fake.borrow_mut()
+        .reads
+        .push_back(vec![key(KeyCode::KEY_F13, 0), syn()]);
+    rig.backend.handle_device_readable(0);
+    assert!(!fake.borrow().grabbed);
+    assert!(rig.backend.devices.is_empty());
+    assert_eq!(rig.seen(), [DOWN_F13, UP_F13]);
+    assert!(rig.clone_frames(1).is_empty());
+    assert_eq!(rig.state.lock().unwrap().stops, 0);
+}
+
+#[test]
+fn key_node_outputs_go_to_a_mouse() {
+    let mut rig = Rig::new();
+    rig.set_wants_keys(true);
+    rig.plug_key_node(1, Fake::default());
+    rig.add(2, HI);
+    rig.on_input(|event| match event {
+        DOWN_F13 => consume(vec![out_button(Button::Left, true)]),
+        _ => consume(vec![out_button(Button::Left, false)]),
+    });
+    rig.frame(0, &[key(KeyCode::KEY_F13, 1)]);
+    rig.frame(0, &[key(KeyCode::KEY_F13, 0)]);
+    let left = KeyCode::BTN_LEFT.0;
+    assert_eq!(flat(&rig.clone_frames(2)), [(left, 1), (left, 0)]);
+    assert!(rig.clone_frames(1).is_empty());
+}
+
+// Macros.
+
+#[test]
+fn session_loss_stops_macros_before_ungrabbing() {
+    let mut rig = Rig::new();
+    rig.add(1, HI);
+    rig.state.lock().unwrap().macro_releases = vec![out_key(Key::A, false)];
+    rig.backend.set_session_active(false);
+    let a = KeyCode::KEY_A.0;
+    assert_eq!(rig.keyboard(), [(a, 0)]);
+    let events = rig.world.events.borrow().clone();
+    let position = |line: String| events.iter().position(|l| *l == line).unwrap();
+    assert!(position(format!("kbd {a}=0")) < position("event1 ungrab".into()));
+}
+
+#[test]
+fn a_removed_device_stops_macros_but_a_filtered_one_does_not() {
+    let mut rig = Rig::new();
+    rig.add(1, HI);
+    rig.add(2, HI);
+    rig.world.candidates.borrow_mut().remove(0);
+    rig.reconcile();
+    assert_eq!(rig.state.lock().unwrap().stops, 1);
+    rig.state.lock().unwrap().wants = false;
+    rig.reconcile();
+    assert!(rig.backend.devices.is_empty());
+    assert_eq!(rig.state.lock().unwrap().stops, 1);
+}
+
+// Permissions.
+
+#[test]
+fn an_attrib_event_retries_a_denied_open_at_once() {
+    use inotify::ReadFlags as Flags;
+    // A node seen first at its creation, or first by a rescan.
+    for flags in [Flags::CREATE, Flags::ATTRIB] {
+        let mut rig = Rig::new();
+        let fake = rig.plug(
+            1,
+            Fake {
+                open_errno: Some(13),
+                ..Default::default()
+            },
+        );
+        let batch = rig.backend.filter_inotify(vec![(path(1), flags)]);
+        rig.backend.reconcile(&batch);
+        assert!(rig.backend.devices.is_empty());
+
+        fake.borrow_mut().open_errno = None;
+        let batch = rig.backend.filter_inotify(vec![(path(1), Flags::ATTRIB)]);
+        rig.backend.reconcile(&batch);
+        assert_eq!(rig.backend.devices.len(), 1);
+        assert!(rig.warnings().is_empty());
+    }
 }

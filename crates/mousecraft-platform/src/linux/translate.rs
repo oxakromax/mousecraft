@@ -633,6 +633,24 @@ mod tests {
     }
 
     #[test]
+    fn key_triggers_map_every_key_and_both_modifiers() {
+        for key in Key::ALL {
+            assert_eq!(key_from_evdev(key_to_evdev(key).0), Some(key));
+        }
+        for (code, key) in [
+            (KeyCode::KEY_RIGHTCTRL, Key::Ctrl),
+            (KeyCode::KEY_RIGHTSHIFT, Key::Shift),
+            (KeyCode::KEY_RIGHTALT, Key::Alt),
+            (KeyCode::KEY_RIGHTMETA, Key::Super),
+        ] {
+            assert_eq!(key_from_evdev(code.0), Some(key));
+        }
+        for code in POINTER_BUTTONS.into_iter().chain(EXTRA_BUTTONS) {
+            assert_eq!(key_from_evdev(code.0), None);
+        }
+    }
+
+    #[test]
     fn wheel_translation() {
         assert_eq!(
             wheel_axis_from_rel(RelativeAxisCode::REL_WHEEL.0),
@@ -809,6 +827,24 @@ mod tests {
             }),
             Eligibility::Eligible
         );
+        let keyboard = DeviceTraits {
+            udev_keyboard: true,
+            mouse_keys: true,
+            ..Default::default()
+        };
+        assert_eq!(device_eligibility(keyboard), Eligibility::KeyNode);
+        for ignored in [
+            DeviceTraits {
+                mouse_keys: false,
+                ..keyboard
+            },
+            DeviceTraits {
+                udev_keyboard: false,
+                ..keyboard
+            },
+        ] {
+            assert_eq!(device_eligibility(ignored), Eligibility::NotAMouse);
+        }
     }
 
     #[test]

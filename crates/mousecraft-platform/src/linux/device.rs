@@ -405,6 +405,7 @@ mod tests {
         assert!(spec.caps.keys.contains(&KeyCode::KEY_A));
         assert!(spec.caps.keys.contains(&KeyCode::BTN_TASK));
         assert!(spec.caps.rel.contains(&RelativeAxisCode::REL_HWHEEL_HI_RES));
+        assert!(spec.caps.rel.contains(&RelativeAxisCode::REL_Y));
     }
 
     #[test]
