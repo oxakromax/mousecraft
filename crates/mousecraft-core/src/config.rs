@@ -33,9 +33,9 @@
 //!
 //! A macro (`type = "sequence"`) is a list of steps (`keys`, `key_down`, `key_up`,
 //! `click`, `button_down`, `button_up`, `wheel`, `delay`), at most 512 of them with at
-//! most 60000 ms of delay per run. `playback` is `once` (default; `times` runs it 1 to
-//! 1000 times), `while_held` or `toggle`, and `gap_ms` (at most 60000) is the pause
-//! between two runs.
+//! most 60000 ms of delay per run. A `keys` chord has at most 16 distinct keys.
+//! `playback` is `once` (default; `times` runs it 1 to 1000 times), `while_held` or
+//! `toggle`, and `gap_ms` (at most 60000) is the pause between two runs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write as _;
@@ -52,6 +52,7 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_LAYERS: usize = 10;
 
 const MAX_SEQUENCE_STEPS: usize = 512;
+const MAX_KEYS_PER_CHORD: usize = 16;
 const MAX_SEQUENCE_DELAY_MS: u64 = 60_000;
 const MAX_SEQUENCE_TIMES: u32 = 1000;
 const MAX_GAP_MS: u32 = 60_000;
@@ -704,7 +705,8 @@ impl Config {
     /// - Layer numbers in `LayerHold`/`LayerToggle` are 1..=that profile's layer count.
     /// - `Button`/`DoubleClick` targets and `Click`/`ButtonDown`/`ButtonUp` steps are
     ///   neither wheel directions nor key triggers.
-    /// - `Keys` and `Sequence::Keys` non-empty; `Run.argv` non-empty with non-empty argv[0].
+    /// - `Keys` and `Sequence::Keys` non-empty, at most 16 keys and no duplicates;
+    ///   `Run.argv` non-empty with non-empty argv[0].
     /// - Scroll: 0 < speed <= max_speed <= 1000, 0 <= acceleration <= 10_000, all
     ///   finite; inertia_ms <= 5000; rate_hz in 30..=1000; steps in 1..=100;
     ///   repeat_ms 0 or >= 10.
@@ -839,11 +841,7 @@ fn validate_action(action: &Action, at: &str, layer_count: usize) -> Result<(), 
                 ));
             }
         }
-        Action::Keys { keys, .. } => {
-            if keys.is_empty() {
-                return Err(invalid(at, "Keys must not be empty"));
-            }
-        }
+        Action::Keys { keys, .. } => validate_keys(keys, at, "Keys")?,
         Action::Scroll {
             mode: _,
             speed,
@@ -923,9 +921,7 @@ fn validate_action(action: &Action, at: &str, layer_count: usize) -> Result<(), 
                 let step_at = format!("{at}.steps[{si}]");
                 match step {
                     SequenceStep::Keys { keys } => {
-                        if keys.is_empty() {
-                            return Err(invalid(step_at, "Sequence::Keys must not be empty"));
-                        }
+                        validate_keys(keys, &step_at, "Sequence::Keys")?;
                     }
                     SequenceStep::Click { button }
                     | SequenceStep::ButtonDown { button }
@@ -955,6 +951,26 @@ fn validate_action(action: &Action, at: &str, layer_count: usize) -> Result<(), 
                 return Err(invalid(at, "sequence total delay must not exceed 60000 ms"));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_keys(keys: &[Key], at: &str, name: &str) -> Result<(), ConfigError> {
+    if keys.is_empty() {
+        return Err(invalid(at, format!("{name} must not be empty")));
+    }
+    if keys.len() > MAX_KEYS_PER_CHORD {
+        return Err(invalid(
+            at,
+            format!("{name} must have at most {MAX_KEYS_PER_CHORD} keys"),
+        ));
+    }
+    let mut seen = HashSet::new();
+    if let Some(key) = keys.iter().find(|key| !seen.insert(**key)) {
+        return Err(invalid(
+            at,
+            format!("{name} must not contain duplicate key {key:?}"),
+        ));
     }
     Ok(())
 }
@@ -1621,6 +1637,83 @@ steps = []
             sequence(vec![SequenceStep::Keys { keys: vec![] }]),
         );
         assert_invalid_at(&c, "profiles[0].layers[0].bindings.back.steps[0]");
+    }
+
+    #[test]
+    fn validate_keys_max_and_no_duplicates() {
+        let keys16 = Key::ALL[..16].to_vec();
+        let mut keys17 = keys16.clone();
+        keys17.push(Key::ALL[16]);
+        let at = "profiles[0].layers[0].bindings.back";
+        let step_at = "profiles[0].layers[0].bindings.back.steps[0]";
+
+        let mut c = base_config();
+        set_binding(
+            &mut c,
+            0,
+            0,
+            Button::Back,
+            Action::Keys {
+                keys: keys16.clone(),
+                mode: KeyMode::Tap,
+            },
+        );
+        c.validate().unwrap();
+        set_binding(
+            &mut c,
+            0,
+            0,
+            Button::Back,
+            sequence(vec![SequenceStep::Keys {
+                keys: keys16.clone(),
+            }]),
+        );
+        c.validate().unwrap();
+
+        set_binding(
+            &mut c,
+            0,
+            0,
+            Button::Back,
+            Action::Keys {
+                keys: keys17.clone(),
+                mode: KeyMode::Tap,
+            },
+        );
+        let message = assert_error_at(c.validate().unwrap_err(), at);
+        assert!(message.contains("at most 16"), "{message}");
+        set_binding(
+            &mut c,
+            0,
+            0,
+            Button::Back,
+            sequence(vec![SequenceStep::Keys { keys: keys17 }]),
+        );
+        let message = assert_error_at(c.validate().unwrap_err(), step_at);
+        assert!(message.contains("at most 16"), "{message}");
+
+        let duplicate = vec![Key::A, Key::B, Key::A];
+        set_binding(
+            &mut c,
+            0,
+            0,
+            Button::Back,
+            Action::Keys {
+                keys: duplicate.clone(),
+                mode: KeyMode::Tap,
+            },
+        );
+        let message = assert_error_at(c.validate().unwrap_err(), at);
+        assert!(message.contains("duplicate"), "{message}");
+        set_binding(
+            &mut c,
+            0,
+            0,
+            Button::Back,
+            sequence(vec![SequenceStep::Keys { keys: duplicate }]),
+        );
+        let message = assert_error_at(c.validate().unwrap_err(), step_at);
+        assert!(message.contains("duplicate"), "{message}");
     }
 
     #[test]
