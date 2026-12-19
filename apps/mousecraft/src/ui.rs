@@ -38,6 +38,10 @@ use widgets::{NewProfileForm, Widgets};
 const CAPTURE_MS: u32 = 5000;
 /// A call still unanswered after this shows "daemon not responding".
 const SLOW: Duration = Duration::from_secs(2);
+/// How long an identified row stays lit before it fades.
+const GLOW: Duration = Duration::from_secs(3);
+const FADE: Duration = Duration::from_secs(1);
+const FADE_STEPS: u32 = 25;
 /// Starting the daemon waits for it to answer, so it may take longer.
 const STARTING: Duration = Duration::from_secs(8);
 
@@ -125,6 +129,10 @@ pub struct SettingsView {
     capturing: bool,
     capture_watch: Option<Arc<Mutex<CaptureState>>>,
     identified: Option<Button>,
+    /// How strongly the row of `identified` is lit, from 1 to 0.
+    glow: f32,
+    /// Fades `glow`; replacing it stops the previous fade.
+    _fade: gpui::Task<()>,
     recording: Option<KeyTarget>,
     /// What was being recorded when the mouse went down; the Record button uses
     /// it to toggle.
@@ -248,6 +256,8 @@ impl SettingsView {
             capturing: false,
             capture_watch: None,
             identified: None,
+            glow: 0.,
+            _fade: gpui::Task::ready(()),
             recording: None,
             recording_before_click: None,
             unrecordable: false,
@@ -862,6 +872,7 @@ impl SettingsView {
                 match result.and_then(|result| result) {
                     Ok(Some(button)) => {
                         this.identified = Some(button);
+                        this.light_up(cx);
                         this.add_button(button, window, cx);
                     }
                     Ok(None) => this.fail(this.lang.identify_timeout().into()),
@@ -871,6 +882,24 @@ impl SettingsView {
         )
         .detach();
         cx.notify();
+    }
+
+    /// Light the identified row long enough to find it, then fade it out.
+    fn light_up(&mut self, cx: &mut Context<Self>) {
+        self.glow = 1.;
+        self._fade = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(GLOW).await;
+            for step in (0..FADE_STEPS).rev() {
+                cx.background_executor().timer(FADE / FADE_STEPS).await;
+                let faded = this.update(cx, |this, cx| {
+                    this.glow = step as f32 / FADE_STEPS as f32;
+                    cx.notify();
+                });
+                if faded.is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     pub(super) fn cancel_capture(&mut self) {

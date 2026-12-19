@@ -767,7 +767,7 @@ impl SettingsView {
             });
 
         let theme = cx.theme();
-        let identified = self.identified == Some(button);
+        let lit = self.identified == Some(button) && self.glow > 0.;
         let line = row()
             .items_start()
             .gap_3()
@@ -806,7 +806,7 @@ impl SettingsView {
             .py_1()
             .border_b_1()
             .border_color(theme.border)
-            .when(identified, |this| this.bg(theme.accent))
+            .when(lit, |this| this.bg(theme.accent.opacity(self.glow)))
             .child(line)
             .children(editor)
     }

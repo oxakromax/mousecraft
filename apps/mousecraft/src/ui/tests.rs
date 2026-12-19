@@ -716,6 +716,34 @@ fn an_identified_button_gets_a_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_identified_row_fades_out(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let glow = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.glow);
+    let wait = |ms, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    view.update(cx, |view, cx| view.light_up(cx));
+    wait(2900, cx);
+    assert_eq!(glow(cx), 1.);
+    // Another press starts over.
+    view.update(cx, |view, cx| view.light_up(cx));
+    wait(2900, cx);
+    assert_eq!(glow(cx), 1.);
+    let mut last = 1.;
+    let mut dimmer = 0;
+    for _ in 0..40 {
+        wait(40, cx);
+        let now = glow(cx);
+        assert!(now <= last, "{now} after {last}");
+        dimmer += u32::from(now < last);
+        last = now;
+    }
+    assert!(dimmer > 10, "it went out in {dimmer} steps");
+    assert_eq!(last, 0.);
+}
+
+#[gpui::test]
 fn recording_a_macro(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     record_macro(&view, cx);
