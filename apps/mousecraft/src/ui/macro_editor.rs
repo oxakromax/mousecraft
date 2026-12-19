@@ -25,7 +25,8 @@ use super::widgets::WidgetId;
 use super::{KeyTarget, SettingsView};
 use crate::model::recorder::{RECORD_LIMIT_MS, Recorder, Recording};
 use crate::model::{
-    ALL_KEYS, MAX_STEPS, Place, RunMode, StepEdit, StepKind, parse_delay, recorded_key,
+    ALL_KEYS, MAX_DELAY_MS, MAX_STEPS, Place, RunMode, StepEdit, StepKind, parse_delay,
+    recorded_key,
 };
 
 /// Heights of a step row. A chord may wrap, and recording one adds a hint.
@@ -97,10 +98,15 @@ impl SettingsView {
     pub(super) fn step_edit(&mut self, button: Button, edit: StepEdit, cx: &mut Context<Self>) {
         let mut at = None;
         self.edit_steps(button, cx, |steps| at = edit.apply(steps));
-        if let Some(at) = at
-            && matches!(edit, StepEdit::Insert(_) | StepEdit::Duplicate(_))
-        {
-            self.step_scroll.scroll_to_item(at, ScrollStrategy::Center);
+        if let Some(at) = at {
+            match edit {
+                StepEdit::Up(_) => self.step_focus = Some((button, "step-up", at)),
+                StepEdit::Down(_) => self.step_focus = Some((button, "step-down", at)),
+                StepEdit::Insert(_) | StepEdit::Duplicate(_) => {
+                    self.step_scroll.scroll_to_item(at, ScrollStrategy::Center);
+                }
+                StepEdit::Remove(_) => {}
+            }
         }
     }
 
@@ -217,7 +223,7 @@ impl SettingsView {
             fields.push((
                 WidgetId::Gap(button),
                 gap_ms,
-                0..=60_000,
+                0..=MAX_DELAY_MS,
                 lang.pause_between(),
             ));
         }
@@ -429,15 +435,25 @@ impl SettingsView {
             },
         );
         let parameter = self.step_parameter(button, index, &step, window, cx);
-        let action = |name: &'static str, icon: IconName, label: &'static str, edit: StepEdit| {
-            Btn::new(id(name, button, index))
-                .xsmall()
-                .ghost()
-                .icon(icon)
-                .tooltip(label)
-                .accessibility_label(format!("{label}: {}", lang.step_number(index + 1)))
-                .on_click(cx.listener(move |this, _, _, cx| this.step_edit(button, edit, cx)))
-        };
+        let pending_focus = self.step_focus;
+        let mut action =
+            |name: &'static str, icon: IconName, label: &'static str, edit: StepEdit| {
+                let handle = window
+                    .use_keyed_state(id(name, button, index), cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone();
+                if pending_focus == Some((button, name, index)) {
+                    handle.focus(window, cx);
+                }
+                Btn::new(id(name, button, index))
+                    .xsmall()
+                    .ghost()
+                    .track_focus(&handle)
+                    .icon(icon)
+                    .tooltip(label)
+                    .accessibility_label(format!("{label}: {}", lang.step_number(index + 1)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.step_edit(button, edit, cx)))
+            };
         let buttons = row()
             .gap_0p5()
             .flex_shrink_0()
@@ -483,8 +499,14 @@ impl SettingsView {
                 lang.remove(),
                 StepEdit::Remove(index),
             ));
+        if pending_focus.is_some_and(|(b, name, i)| {
+            b == button && i == index && matches!(name, "step-up" | "step-down")
+        }) {
+            self.step_focus = None;
+        }
         let theme = cx.theme();
         row()
+            .debug_selector(|| "step-row".into())
             .items_start()
             .w_full()
             .h(px(height))
@@ -634,7 +656,13 @@ impl SettingsView {
                     this.steps(button).and_then(|s| s.get(index)),
                     Some(SequenceStep::Wheel { .. })
                 );
-                let value = parse_delay(text).filter(|n| !wheel || (1..=100).contains(n));
+                let value = parse_delay(text).filter(|n| {
+                    if wheel {
+                        (1..=100).contains(n)
+                    } else {
+                        *n <= MAX_DELAY_MS
+                    }
+                });
                 let Some(value) = value else {
                     this.widgets.invalid.insert(field);
                     cx.notify();

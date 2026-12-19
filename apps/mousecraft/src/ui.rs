@@ -17,8 +17,8 @@ use mousecraft_ipc::Status;
 
 use crate::Options;
 use crate::backend::{
-    Backend, BackendError, BackendKind, Link, Result, Risk, SaveRequest, Saved, Session, Snapshot,
-    connect_for_capture, guard, lock, monitor,
+    Backend, BackendError, BackendKind, CaptureState, Link, Result, Risk, SaveRequest, Saved,
+    Session, Snapshot, connect_for_capture, guard, lock, monitor,
 };
 use crate::model::presets::Preset;
 use crate::model::{Editor, left_still_clicks, recorded_key};
@@ -118,6 +118,7 @@ pub struct SettingsView {
     widgets: Widgets,
     new_profile: Option<NewProfileForm>,
     capturing: bool,
+    capture_watch: Option<Arc<Mutex<CaptureState>>>,
     identified: Option<Button>,
     recording: Option<KeyTarget>,
     /// What was being recorded when the mouse went down; the Record button uses
@@ -133,6 +134,8 @@ pub struct SettingsView {
     /// The row whose macro editor is open.
     open_macro: Option<Button>,
     step_scroll: VirtualListScrollHandle,
+    /// A moved step's button to focus on the next frame.
+    step_focus: Option<(Button, &'static str, usize)>,
     /// The row whose playback is "N times" even while the number is 1.
     counting: Option<Button>,
     recorder: Option<MacroRecorder>,
@@ -236,6 +239,7 @@ impl SettingsView {
             widgets: Widgets::default(),
             new_profile: None,
             capturing: false,
+            capture_watch: None,
             identified: None,
             recording: None,
             recording_before_click: None,
@@ -246,6 +250,7 @@ impl SettingsView {
             add_panel: None,
             open_macro: None,
             step_scroll: VirtualListScrollHandle::new(),
+            step_focus: None,
             counting: None,
             recorder: None,
             record_timing: true,
@@ -482,10 +487,20 @@ impl SettingsView {
 
     /// Change the draft. Clears the "Saved." note.
     pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Editor)) {
+        let mut unset = Vec::new();
         if let Some(editor) = &mut self.editor {
             let before = default_left(editor);
             let selected = editor.layer_index();
+            let profile = editor.profile_index();
+            let bound: Vec<Button> = editor.layer().bindings.keys().copied().collect();
             change(editor);
+            if editor.profile_index() == profile && editor.layer_index() == selected {
+                unset.extend(
+                    bound
+                        .into_iter()
+                        .filter(|&button| editor.action(button).is_none()),
+                );
+            }
             let after = default_left(editor);
             self.track_left(&before, &after, selected);
             self.message = None;
@@ -494,6 +509,7 @@ impl SettingsView {
             self.confirm_overwrite = None;
             cx.notify();
         }
+        self.added.extend(unset);
     }
 
     /// Ask about a Left button of Default that an edit took the click from.
@@ -553,6 +569,7 @@ impl SettingsView {
         self.recording = None;
         self.confirm_remove_layer = false;
         self.open_macro = None;
+        self.step_focus = None;
         self.counting = None;
         self.recorder = None;
     }
@@ -778,13 +795,36 @@ impl SettingsView {
         self.capturing = true;
         self.identified = None;
         self.message = None;
+        let watch = CaptureState::new();
+        self.capture_watch = Some(watch.clone());
+        let request = watch.clone();
+        let done = watch.clone();
         self.call(
             Duration::from_millis(CAPTURE_MS.into()) + SLOW,
             window,
             cx,
-            move |_| connect_for_capture(kind)?.capture_button(CAPTURE_MS),
-            |this, result, window, cx| {
-                this.capturing = false;
+            move |_| {
+                if CaptureState::is_cancelled(&request) {
+                    return Ok(None);
+                }
+                let (mut backend, cancel) = connect_for_capture(kind)?;
+                if !CaptureState::register(&request, cancel) {
+                    return Ok(None);
+                }
+                backend.capture_button(CAPTURE_MS)
+            },
+            move |this, result, window, cx| {
+                let current = this
+                    .capture_watch
+                    .as_ref()
+                    .is_some_and(|watch| Arc::ptr_eq(watch, &done));
+                if current {
+                    this.capture_watch = None;
+                    this.capturing = false;
+                }
+                if !current || CaptureState::is_cancelled(&done) {
+                    return;
+                }
                 match result.and_then(|result| result) {
                     Ok(Some(button)) => {
                         this.identified = Some(button);
@@ -797,6 +837,12 @@ impl SettingsView {
         )
         .detach();
         cx.notify();
+    }
+
+    pub(super) fn cancel_capture(&mut self) {
+        if let Some(watch) = &self.capture_watch {
+            CaptureState::cancel(watch);
+        }
     }
 
     fn open_new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {

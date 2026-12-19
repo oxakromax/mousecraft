@@ -23,6 +23,7 @@ pub struct AddPanel {
 impl SettingsView {
     pub(super) fn open_add_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_recording(cx);
+        self.message = None;
         let placeholder = self.lang.search_buttons();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(
@@ -49,6 +50,7 @@ impl SettingsView {
 
     pub(super) fn close_add_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.add_panel = None;
+        self.cancel_capture();
         self.focus.focus(window, cx);
         cx.notify();
     }

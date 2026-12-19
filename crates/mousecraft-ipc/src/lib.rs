@@ -926,6 +926,19 @@ impl Client {
         self.conn.request(body)
     }
 
+    /// A handle that closes this client's connection from another thread,
+    /// unblocking a request in progress.
+    pub fn cancel_handle(&self) -> io::Result<CancelHandle> {
+        let stream = self
+            .conn
+            .stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(not_connected)?;
+        Ok(CancelHandle { stream })
+    }
+
     /// Send `Subscribe` and turn this client into an event [`Subscription`].
     pub fn subscribe(mut self) -> io::Result<Subscription> {
         match self.conn.request(RequestBody::Subscribe)? {
@@ -938,6 +951,19 @@ impl Client {
                 error.message
             ))),
         }
+    }
+}
+
+/// Closes a [`Client`] connection from another thread.
+#[derive(Clone)]
+pub struct CancelHandle {
+    stream: Arc<LocalSocketStream>,
+}
+
+impl CancelHandle {
+    /// Stop the connection. A request waiting on it returns an I/O error.
+    pub fn cancel(&self) {
+        shutdown_stream(&self.stream);
     }
 }
 

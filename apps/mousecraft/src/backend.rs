@@ -5,13 +5,13 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
 use mousecraft_core::config::{ConfigError, default_path};
 use mousecraft_core::{AppInfo, Button, Config};
-use mousecraft_ipc::{Client, IpcError, RequestBody, ResponseBody, Status};
+use mousecraft_ipc::{CancelHandle, Client, IpcError, RequestBody, ResponseBody, Status};
 
 use crate::model::normalize;
 
@@ -80,6 +80,7 @@ pub trait Backend: Send {
 #[derive(Default)]
 pub struct IpcBackend {
     client: Option<Client>,
+    no_retry: bool,
 }
 
 impl IpcBackend {
@@ -107,7 +108,9 @@ impl IpcBackend {
         let answer = match self.send(body.clone()) {
             // The daemon may have restarted since the last request. Every
             // request can safely be sent again.
-            Err(e) if reused && e.kind() != io::ErrorKind::TimedOut => self.send(body),
+            Err(e) if !self.no_retry && reused && e.kind() != io::ErrorKind::TimedOut => {
+                self.send(body)
+            }
             answer => answer,
         };
         answer
@@ -256,7 +259,10 @@ pub type Dial = Box<dyn Fn() -> io::Result<Box<dyn Backend>> + Send>;
 
 fn dial_daemon() -> io::Result<Box<dyn Backend>> {
     let client = Some(Client::connect()?);
-    Ok(Box::new(IpcBackend { client }))
+    Ok(Box::new(IpcBackend {
+        client,
+        no_retry: false,
+    }))
 }
 
 /// The backend in use: the daemon while [`monitor`] is connected to it, the
@@ -409,13 +415,67 @@ fn file_risk(path: &Path, known: &Config) -> Option<Risk> {
     }
 }
 
+/// State shared between a capture request and the window that can cancel it.
+#[derive(Default)]
+pub struct CaptureState {
+    cancelled: bool,
+    cancel: Option<CancelHandle>,
+}
+
+impl CaptureState {
+    pub fn new() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::default()))
+    }
+
+    fn lock(watch: &Arc<Mutex<Self>>) -> MutexGuard<'_, Self> {
+        watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn is_cancelled(watch: &Arc<Mutex<Self>>) -> bool {
+        Self::lock(watch).cancelled
+    }
+
+    /// Remember the connection's cancel handle; `false` if already cancelled.
+    pub fn register(watch: &Arc<Mutex<Self>>, handle: Option<CancelHandle>) -> bool {
+        let mut state = Self::lock(watch);
+        if state.cancelled {
+            if let Some(handle) = handle {
+                handle.cancel();
+            }
+            return false;
+        }
+        state.cancel = handle;
+        true
+    }
+
+    pub fn cancel(watch: &Arc<Mutex<Self>>) {
+        let mut state = Self::lock(watch);
+        state.cancelled = true;
+        if let Some(handle) = state.cancel.take() {
+            handle.cancel();
+        }
+    }
+}
+
 /// A connection of its own for `CaptureButton`, which blocks for seconds and
-/// must not hold up the shared one. Dropping it cancels the capture.
-pub fn connect_for_capture(kind: BackendKind) -> Result<Box<dyn Backend>> {
+/// must not hold up the shared one. Dropping or cancelling it cancels the capture.
+pub fn connect_for_capture(kind: BackendKind) -> Result<(Box<dyn Backend>, Option<CancelHandle>)> {
     match kind {
-        BackendKind::Demo => Ok(Box::new(demo::DemoBackend::new())),
+        BackendKind::Demo => Ok((Box::new(demo::DemoBackend::new()), None)),
         BackendKind::File => Err(BackendError::NotRunning),
-        BackendKind::Ipc => Ok(Box::new(IpcBackend::default())),
+        BackendKind::Ipc => {
+            let client = Client::connect().map_err(io_error)?;
+            let cancel = client.cancel_handle().map_err(io_error)?;
+            Ok((
+                Box::new(IpcBackend {
+                    client: Some(client),
+                    no_retry: true,
+                }),
+                Some(cancel),
+            ))
+        }
     }
 }
 

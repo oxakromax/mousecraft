@@ -1085,6 +1085,7 @@ impl SettingsView {
         let picker = Btn::new(id("add-key", target.button, index))
             .small()
             .ghost()
+            .debug_selector(|| "add-key".into())
             .icon(IconName::Plus)
             .tooltip(lang.add_key())
             .accessibility_label(lang.add_key())
@@ -1209,6 +1210,11 @@ impl SettingsView {
             let profile = invalid.profile.and_then(|i| e.draft.profiles.get(i));
             Some(lang.invalid(&invalid, profile.map(|p| p.name.as_str())))
         });
+        let empty_warning = self.editor.as_ref().and_then(|e| {
+            let invalid = e.empty_macro_warning()?;
+            let profile = invalid.profile.and_then(|i| e.draft.profiles.get(i));
+            Some(lang.invalid(&invalid, profile.map(|p| p.name.as_str())))
+        });
 
         // Most urgent first.
         let (text, color) = if let Some(error) = &self.load_error {
@@ -1228,6 +1234,8 @@ impl SettingsView {
             (lang.applying().into(), muted)
         } else if let Some(notice) = &self.notice {
             (notice.clone(), warning)
+        } else if let Some(empty_warning) = empty_warning {
+            (empty_warning, warning)
         } else if dirty {
             (lang.unsaved().into(), muted)
         } else {

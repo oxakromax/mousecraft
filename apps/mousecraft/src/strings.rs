@@ -98,7 +98,8 @@ strings! {
     button_column: "Button", "Botón";
     action_column: "Action", "Acción";
     identify: "Identify button", "Identificar botón";
-    identifying: "Press a button on your mouse…", "Pulsa un botón del ratón…";
+    identifying: "The next press or scroll is captured, whatever it is.",
+        "Se captura la siguiente pulsación o desplazamiento, sea cual sea.";
     identify_timeout: "No button was pressed.", "No se pulsó ningún botón.";
     identified: "You pressed:", "Pulsaste:";
     apply: "Apply", "Aplicar";
@@ -202,6 +203,23 @@ strings! {
     move_down: "Down", "Bajar";
     insert_below: "Insert below", "Insertar debajo";
     empty_macro: "The macro has no steps.", "La macro no tiene pasos.";
+    empty_chord: "The chord has no keys.", "La combinación no tiene teclas.";
+    duplicate_key: "A key appears twice in the chord.",
+        "Una tecla aparece dos veces en la combinación.";
+    bad_step_button: "A step can only press a mouse button, not a wheel direction or key trigger.",
+        "Un paso solo puede pulsar un botón del ratón, no una rueda ni una tecla.";
+    total_delay: "The macro's delays add up to more than 60000 ms.",
+        "Las esperas de la macro suman más de 60000 ms.";
+    too_many_steps: "A macro can have at most 512 steps.",
+        "Una macro puede tener como máximo 512 pasos.";
+    times_range: "The number of times must be between 1 and 1000.",
+        "El número de veces debe estar entre 1 y 1000.";
+    gap_range: "The pause between runs cannot be more than 60000 ms.",
+        "La pausa entre repeticiones no puede superar los 60000 ms.";
+    wheel_range: "Wheel notches must be between 1 and 100.",
+        "Las muescas de la rueda deben estar entre 1 y 100.";
+    run_empty: "Program and arguments cannot be empty.",
+        "El programa y los argumentos no pueden estar vacíos.";
 }
 
 impl Lang {
@@ -576,10 +594,31 @@ impl Lang {
 
     pub fn invalid_message(self, invalid: &Invalid) -> String {
         if invalid.empty_macro {
-            self.empty_macro().into()
-        } else {
-            invalid.message.clone()
+            return self.empty_macro().into();
         }
+        let message = invalid.message.as_str();
+        let text = match message {
+            "Keys must not be empty" | "Sequence::Keys must not be empty" => self.empty_chord(),
+            "Keys must have at most 16 keys" | "Sequence::Keys must have at most 16 keys" => {
+                self.chord_full()
+            }
+            m if m.starts_with("Keys must not contain duplicate key")
+                || m.starts_with("Sequence::Keys must not contain duplicate key") =>
+            {
+                self.duplicate_key()
+            }
+            "Sequence button steps must name mouse buttons, not wheel directions or key triggers" => {
+                self.bad_step_button()
+            }
+            "sequence total delay must not exceed 60000 ms" => self.total_delay(),
+            "a Sequence may have at most 512 steps" => self.too_many_steps(),
+            "sequence times must be in 1..=1000" => self.times_range(),
+            "sequence gap_ms must be <= 60000" => self.gap_range(),
+            "Sequence::Wheel notches must be in 1..=100" => self.wheel_range(),
+            "Run.argv must not be empty and argv[0] must not be empty" => self.run_empty(),
+            _ => return invalid.message.clone(),
+        };
+        text.into()
     }
 
     /// A footer message for an invalid number in a binding or macro step.
@@ -696,5 +735,53 @@ mod tests {
         let es = Lang::Es.record_limits();
         assert!(es.contains("ya tienen una acción"), "{es}");
         assert!(es.contains("siguen ejecutando"), "{es}");
+    }
+
+    #[test]
+    fn capture_hint_says_the_next_press_or_scroll_is_captured() {
+        assert!(Lang::En.identifying().contains("press or scroll"));
+        assert!(
+            Lang::Es
+                .identifying()
+                .contains("pulsación o desplazamiento")
+        );
+    }
+
+    #[test]
+    fn macro_errors_are_written_in_both_languages() {
+        let invalid = |message: &str| Invalid {
+            profile: Some(0),
+            place: Place::Binding {
+                layer: 0,
+                button: Button::Back,
+                step: Some(3),
+            },
+            message: message.into(),
+            empty_macro: false,
+        };
+        for message in [
+            "Keys must not be empty",
+            "Sequence::Keys must not be empty",
+            "Keys must have at most 16 keys",
+            "Sequence::Keys must have at most 16 keys",
+            "Keys must not contain duplicate key A",
+            "Sequence::Keys must not contain duplicate key F13",
+            "sequence total delay must not exceed 60000 ms",
+            "a Sequence may have at most 512 steps",
+            "sequence times must be in 1..=1000",
+            "sequence gap_ms must be <= 60000",
+            "Sequence::Wheel notches must be in 1..=100",
+            "Sequence button steps must name mouse buttons, not wheel directions or key triggers",
+            "Run.argv must not be empty and argv[0] must not be empty",
+        ] {
+            let invalid = invalid(message);
+            let en = Lang::En.invalid_message(&invalid);
+            let es = Lang::Es.invalid_message(&invalid);
+            assert_ne!(en, message, "English kept the core message");
+            assert_ne!(es, message, "Spanish kept the core message");
+            assert!(!en.contains("::"), "{en}");
+            assert!(!es.contains("::"), "{es}");
+            assert!(!es.contains("must "), "{es}");
+        }
     }
 }

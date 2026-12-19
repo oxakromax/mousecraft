@@ -318,6 +318,7 @@ impl StepKind {
 
 pub const MAX_STEPS: usize = 512;
 pub const MAX_CHORD_KEYS: usize = 16;
+pub const MAX_DELAY_MS: u32 = 60_000;
 
 /// A typed delay; `None` unless it is a whole number of milliseconds.
 pub fn parse_delay(text: &str) -> Option<u32> {
@@ -362,10 +363,7 @@ impl RunMode {
     /// Change how the macro `action` runs.
     pub fn apply(self, action: &mut Action) {
         let Action::Sequence {
-            playback,
-            times,
-            gap_ms,
-            ..
+            playback, times, ..
         } = action
         else {
             return;
@@ -376,7 +374,7 @@ impl RunMode {
             Self::Toggle => Playback::Toggle,
         };
         match self {
-            Self::Once => (*times, *gap_ms) = (1, 0),
+            Self::Once => *times = 1,
             Self::Times => *times = (*times).max(2),
             Self::WhileHeld | Self::Toggle => *times = 1,
         }
@@ -809,10 +807,10 @@ impl Editor {
     }
 
     /// The first thing wrong with the draft: what `mousecraft-core` rejects,
-    /// or else a macro with nothing to do.
+    /// or else an empty macro in the selected profile and layer.
     pub fn invalid(&self) -> Option<Invalid> {
         let Err(error) = self.draft.validate() else {
-            return self.empty_macro();
+            return self.find_empty_macro(true);
         };
         let ((profile, place), message) = match error {
             ConfigError::Invalid { at, message } => (locate(&at), message),
@@ -826,28 +824,36 @@ impl Editor {
         })
     }
 
-    fn empty_macro(&self) -> Option<Invalid> {
-        let profiles = self.draft.profiles.iter().enumerate();
-        profiles
-            .flat_map(|(p, profile)| {
-                let layers = profile.layers.iter().enumerate();
-                layers.flat_map(move |(l, layer)| {
-                    layer.bindings.iter().map(move |b| (p, l, b))
-                })
-            })
-            .find(|(.., (_, action))| {
-                matches!(action, Action::Sequence { steps, .. } if steps.is_empty())
-            })
-            .map(|(profile, layer, (&button, _))| Invalid {
-                profile: Some(profile),
-                place: Place::Binding {
-                    layer,
-                    button,
-                    step: None,
-                },
-                message: String::new(),
-                empty_macro: true,
-            })
+    /// An empty macro outside the selected profile and layer, which is only a
+    /// warning and does not block Apply.
+    pub fn empty_macro_warning(&self) -> Option<Invalid> {
+        self.find_empty_macro(false)
+    }
+
+    fn find_empty_macro(&self, selected: bool) -> Option<Invalid> {
+        let here = (self.profile, self.layer);
+        for (profile, p) in self.draft.profiles.iter().enumerate() {
+            for (layer, l) in p.layers.iter().enumerate() {
+                if selected != ((profile, layer) == here) {
+                    continue;
+                }
+                for (&button, action) in &l.bindings {
+                    if matches!(action, Action::Sequence { steps, .. } if steps.is_empty()) {
+                        return Some(Invalid {
+                            profile: Some(profile),
+                            place: Place::Binding {
+                                layer,
+                                button,
+                                step: None,
+                            },
+                            message: String::new(),
+                            empty_macro: true,
+                        });
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -1652,7 +1658,7 @@ mod tests {
         RunMode::Toggle.apply(&mut action);
         assert_eq!(state(&action, false), (RunMode::Toggle, 1, 30));
         RunMode::Once.apply(&mut action);
-        assert_eq!(state(&action, false), (RunMode::Once, 1, 0));
+        assert_eq!(state(&action, false), (RunMode::Once, 1, 30));
     }
 
     #[test]

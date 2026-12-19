@@ -751,7 +751,7 @@ fn recording_a_macro(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_recorder_takes_clicks_and_stops_without_focus(cx: &mut TestAppContext) {
+fn the_recorder_stops_without_focus_and_closes_the_held_key(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
@@ -1054,6 +1054,273 @@ fn config_pushed_while_recording_keeps_it(cx: &mut TestAppContext) {
             "pushed"
         );
     });
+}
+
+#[gpui::test]
+fn chord_picker_is_visible_at_900_in_spanish_with_six_keys(cx: &mut TestAppContext) {
+    let (view, cx) = open_lang(cx, Lang::Es);
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| {
+            let layer = &mut e.draft.profiles[0].layers[0];
+            layer.bindings.clear();
+            layer.bindings.insert(
+                MACRO,
+                Action::Sequence {
+                    steps: vec![SequenceStep::Keys {
+                        keys: vec![
+                            Key::Ctrl,
+                            Key::Shift,
+                            Key::Alt,
+                            Key::Super,
+                            Key::PageDown,
+                            Key::F12,
+                        ],
+                    }],
+                    playback: Playback::Once,
+                    times: 1,
+                    gap_ms: 0,
+                },
+            );
+        });
+        view.reset_widgets();
+        view.open_macro_editor(MACRO);
+    });
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(560.)));
+    draw(cx);
+    let bounds = cx.debug_bounds("add-key").expect("key picker");
+    let row = cx.debug_bounds("step-row").expect("step row");
+    assert!(bounds.left() >= gpui::px(0.), "{bounds:?}");
+    assert!(bounds.right() <= gpui::px(900.), "{bounds:?}");
+    assert!(bounds.bottom() <= gpui::px(560.), "{bounds:?}");
+    assert!(bounds.size.width > gpui::px(0.), "{bounds:?}");
+    assert!(
+        bounds.top() >= row.top() && bounds.bottom() <= row.bottom(),
+        "{bounds:?} outside {row:?}"
+    );
+}
+
+#[gpui::test]
+fn closing_the_add_panel_mid_capture_ignores_the_result(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_add_button(window, cx)));
+    draw(cx);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.identify(window, cx);
+            view.close_add_button(window, cx);
+            assert!(view.capturing, "still armed");
+            assert!(view.added.is_empty());
+        })
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.added.is_empty(), "cancelled, yet added {:?}", v.added)
+    });
+}
+
+#[gpui::test]
+fn escape_closes_the_add_panel_and_cancels_capture(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_add_button(window, cx)));
+    draw(cx);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.identify(window, cx)));
+    cx.simulate_keystrokes("escape");
+    view.read_with(cx, |v, _| assert!(v.add_panel.is_none()));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.added.is_empty(), "cancelled, yet added {:?}", v.added)
+    });
+}
+
+#[gpui::test]
+fn choosing_from_the_add_list_cancels_capture(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let chosen = Button::Key(Key::F14);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_add_button(window, cx)));
+    draw(cx);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.identify(window, cx);
+            view.add_button(chosen, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.added, std::collections::BTreeSet::from([chosen]));
+    });
+}
+
+#[gpui::test]
+fn unsetting_a_bound_button_keeps_its_row(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let b = Button::Extra3;
+    let before = rows(&view, cx).contains(&b);
+    view.update(cx, |v, cx| {
+        v.edit(cx, |e| e.set_action_kind(b, ActionKind::Unset))
+    });
+    assert!(
+        before && rows(&view, cx).contains(&b),
+        "row vanished while editing it"
+    );
+}
+
+#[gpui::test]
+fn step_delay_over_sixty_seconds_is_marked_in_place(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| {
+            e.set_action(
+                MACRO,
+                Some(Action::Sequence {
+                    steps: vec![SequenceStep::Delay { ms: 0 }, SequenceStep::Delay { ms: 1 }],
+                    playback: Playback::Once,
+                    times: 1,
+                    gap_ms: 0,
+                }),
+            )
+        });
+        view.widgets.forget_parameters(MACRO);
+        view.open_macro_editor(MACRO);
+    });
+    draw(cx);
+    let id = WidgetId::StepDelay(MACRO, 1);
+    let input = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.input(id, "", "", window, cx, |_, _, _| {})
+        })
+    });
+    for (text, marked) in [
+        ("", true),
+        ("0", false),
+        ("-5", true),
+        ("99999999999", true),
+        ("60001", true),
+        ("60000", false),
+    ] {
+        cx.update(|window, cx| input.focus_handle(cx).focus(window, cx));
+        cx.simulate_keystrokes("ctrl-a backspace");
+        if !text.is_empty() {
+            cx.simulate_input(text);
+        }
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.widgets.invalid.contains(&id),
+                marked,
+                "{text} marked={:?} step={:?}",
+                v.widgets.invalid.contains(&id),
+                v.steps(MACRO).unwrap()[1]
+            );
+            assert!(v.invalid_here().is_none(), "{text} marked in the draft");
+        });
+    }
+}
+
+#[gpui::test]
+fn empty_macro_elsewhere_does_not_block_apply(cx: &mut TestAppContext) {
+    let mut config = Config::default();
+    let mut other = config.profiles[0].clone();
+    other.name = "Other".into();
+    other.matches = vec![mousecraft_core::config::AppMatch {
+        class: Some("x".into()),
+        ..Default::default()
+    }];
+    other.layers[0].bindings.insert(
+        MACRO,
+        Action::Sequence {
+            steps: vec![],
+            playback: Playback::Once,
+            times: 1,
+            gap_ms: 0,
+        },
+    );
+    config.profiles.push(other);
+    let editor = crate::model::Editor::new(config);
+    assert!(editor.invalid().is_none());
+    assert!(editor.empty_macro_warning().is_some());
+    let _ = cx;
+}
+
+#[gpui::test]
+fn once_round_trip_keeps_the_pause(cx: &mut TestAppContext) {
+    use crate::model::RunMode;
+    let mut a = Action::Sequence {
+        steps: vec![SequenceStep::Delay { ms: 1 }],
+        playback: Playback::Toggle,
+        times: 1,
+        gap_ms: 50,
+    };
+    RunMode::Once.apply(&mut a);
+    RunMode::Toggle.apply(&mut a);
+    assert!(matches!(a, Action::Sequence { gap_ms: 50, .. }), "{a:?}");
+    let _ = cx;
+}
+
+#[gpui::test]
+fn opening_the_add_panel_clears_an_old_error(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.fail("unrelated".into());
+            view.open_add_button(window, cx);
+            assert!(view.message.is_none(), "panel shows an unrelated old error");
+        })
+    });
+}
+
+#[gpui::test]
+fn moving_a_step_with_its_button_keeps_focus_on_the_moved_step(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| {
+            if let Some(Action::Sequence { steps, .. }) = e.action_mut(MACRO) {
+                *steps = [1, 2, 3].map(|ms| SequenceStep::Delay { ms }).to_vec();
+            }
+        });
+        view.widgets.forget_parameters(MACRO);
+        view.open_macro_editor(MACRO);
+    });
+    draw(cx);
+    view.update(cx, |view, cx| view.step_edit(MACRO, StepEdit::Down(0), cx));
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: Keystroke::parse("enter").expect("keystroke"),
+    });
+    draw(cx);
+    let delays = |cx: &mut VisualTestContext| -> Vec<u32> {
+        view.read_with(cx, |v, _| {
+            v.steps(MACRO)
+                .unwrap()
+                .iter()
+                .map(|step| match step {
+                    SequenceStep::Delay { ms } => *ms,
+                    _ => 0,
+                })
+                .collect()
+        })
+    };
+    assert_eq!(delays(cx), [2, 3, 1]);
+}
+
+#[gpui::test]
+fn keys_held_at_the_sixty_second_limit_are_released_first(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    record_macro(&view, cx);
+    view.update(cx, |view, cx| {
+        view.macro_key_down(&Keystroke::parse("w").unwrap(), false, false, cx);
+        view.macro_key_down(&Keystroke::parse("a").unwrap(), false, false, cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(61));
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.is_listening()));
+    assert_eq!(
+        steps(&view, cx),
+        [
+            SequenceStep::KeyDown { key: Key::W },
+            SequenceStep::Keys { keys: vec![Key::A] },
+            SequenceStep::KeyUp { key: Key::W }
+        ]
+    );
 }
 
 #[gpui::test]
