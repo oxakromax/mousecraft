@@ -356,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn wheel_output_clamps_large_delta_to_one_event() {
+    fn wheel_output_sends_a_large_delta_in_one_event() {
         let mut router = OutputRouter::new();
         router.set_primary(Some(1));
         let routed = router.route(
@@ -371,7 +371,7 @@ mod tests {
             routed[1].event.code(),
             evdev::RelativeAxisCode::REL_HWHEEL.0
         );
-        assert_eq!(routed[1].event.value(), 32);
+        assert_eq!(routed[1].event.value(), 100);
     }
 
     fn button(pressed: bool) -> OutputEvent {

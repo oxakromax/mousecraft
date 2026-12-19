@@ -227,9 +227,6 @@ pub struct WheelOutputAcc {
     rem: [i32; 2],
 }
 
-/// Maximum classic notches emitted in one REL_WHEEL/REL_HWHEEL event.
-pub const MAX_WHEEL_NOTCHES: i32 = 32;
-
 impl WheelOutputAcc {
     fn index(axis: WheelAxis) -> usize {
         match axis {
@@ -239,13 +236,12 @@ impl WheelOutputAcc {
     }
 
     /// Feed `delta` hi-res units for `axis`; returns the single classic
-    /// REL_WHEEL/REL_HWHEEL value to emit (clamped to ±32), or 0 for no event.
+    /// REL_WHEEL/REL_HWHEEL value to emit, or 0 for no event.
     pub fn push(&mut self, axis: WheelAxis, delta: i32) -> i32 {
         let idx = Self::index(axis);
         let total = i64::from(self.rem[idx]) + i64::from(delta);
-        let notches = total / 120;
         self.rem[idx] = (total % 120) as i32;
-        notches.clamp(i64::from(-MAX_WHEEL_NOTCHES), i64::from(MAX_WHEEL_NOTCHES)) as i32
+        (total / 120) as i32
     }
 }
 
@@ -767,9 +763,10 @@ mod tests {
         // Vertical and horizontal accumulators are independent.
         assert_eq!(acc.push(WheelAxis::Vertical, 120), 1);
         assert_eq!(acc.push(WheelAxis::Vertical, 240), 2);
-        // A single frame is clamped to ±32 notches.
-        assert_eq!(acc.push(WheelAxis::Vertical, 120 * 100), 32);
-        assert_eq!(acc.push(WheelAxis::Vertical, -120 * 100), -32);
+        // A macro step of 100 notches keeps all of them, like its hi-res event.
+        assert_eq!(acc.push(WheelAxis::Vertical, 120 * 100), 100);
+        assert_eq!(acc.push(WheelAxis::Vertical, -120 * 100), -100);
+        assert_eq!(acc.push(WheelAxis::Vertical, i32::MAX), i32::MAX / 120);
     }
 
     #[test]

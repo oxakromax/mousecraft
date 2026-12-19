@@ -126,8 +126,8 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   `SYN_DROPPED` the key state is read again and the lost releases are fed to the engine.
 - **Wheel.** A hi-res wheel sends both `REL_WHEEL_HI_RES` and `REL_WHEEL`; feed the
   engine the hi-res value and drop the matching low-res event when consumed. Output:
-  write `REL_WHEEL_HI_RES = delta` and, per axis, accumulate and write `REL_WHEEL = ±1`
-  each time the sum crosses a multiple of 120, all in one SYN frame.
+  write `REL_WHEEL_HI_RES = delta` and, per axis, accumulate and write in `REL_WHEEL`
+  every whole notch (120) of the sum, without a limit, all in one SYN frame.
 - **Hotplug.** Watch `/dev/input` (inotify) and grab/release as devices come and go.
   A device that disappears mid-press must not leave outputs held (ask the engine for
   ButtonUp of everything it had down from that device).
