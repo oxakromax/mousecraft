@@ -95,6 +95,10 @@ impl Hooks for Fake {
     fn wants_keys(&self) -> bool {
         false
     }
+
+    fn stop_macros(&mut self, _now: Timestamp) -> Vec<OutputEvent> {
+        Vec::new()
+    }
 }
 
 type Log = Mutex<Vec<(u32, i16, bool)>>;
