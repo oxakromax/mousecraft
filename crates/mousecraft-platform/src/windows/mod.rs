@@ -65,7 +65,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use self::health::{Fault, Health, Recovery, STALL, Sample};
 use self::hook::{KeyboardHook, MouseHook, State, StateGuard};
-use self::output::Message;
+use self::output::{Batch, Message};
 use self::session::{EventHook, Priority, SessionWindow};
 use crate::{BackendStatus, Control, DeviceDescriptor, Hooks, PlatformError};
 
@@ -85,12 +85,32 @@ struct Shared {
 }
 
 impl Shared {
-    fn push(&self, events: Vec<OutputEvent>) {
-        if events.is_empty() {
+    fn push_input(&self, events: Vec<OutputEvent>) {
+        self.push_batch(Batch::input(events));
+    }
+
+    fn push_app(&self, events: Vec<OutputEvent>) {
+        self.push_batch(Batch::app(events));
+    }
+
+    fn push_inject(&self, events: Vec<OutputEvent>) {
+        self.push_batch(Batch::inject(events));
+    }
+
+    fn push_other(&self, events: Vec<OutputEvent>) {
+        self.push_batch(Batch::other(events));
+    }
+
+    fn push_tick(&self, events: Vec<OutputEvent>, due: Instant) {
+        self.push_batch(Batch::tick(events, due));
+    }
+
+    fn push_batch(&self, batch: Batch) {
+        if batch.events.is_empty() {
             return;
         }
         let mut held = lock(&self.held);
-        for event in &events {
+        for event in &batch.events {
             match *event {
                 OutputEvent::Button {
                     button,
@@ -111,7 +131,7 @@ impl Shared {
             }
         }
         drop(held);
-        self.send(Message::Events(events));
+        self.send(Message::Events(batch));
     }
 
     fn output_holds(&self, button: Button) -> bool {
@@ -136,7 +156,7 @@ impl Control for Shared {
     }
 
     fn inject(&self, events: Vec<OutputEvent>) {
-        self.push(events);
+        self.push_inject(events);
     }
 
     fn wake(&self) {
@@ -336,13 +356,14 @@ fn event_loop(
             None => wait = Duration::from_millis(1),
             Some(mut locked) => {
                 let stop = state.take_stop_macros(&mut locked);
-                state.shared.push(stop);
+                state.shared.push_other(stop);
                 state.router.borrow_mut().drain(&mut locked);
                 let now = state.now();
                 match locked.hooks.next_deadline() {
                     Some(due) if due <= now => {
+                        let due_at = state.instant(due);
                         let output = locked.hooks.on_tick(now);
-                        state.shared.push(output);
+                        state.shared.push_tick(output, due_at);
                         state.retry();
                         continue;
                     }

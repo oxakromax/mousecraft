@@ -43,13 +43,13 @@ pub(super) struct Locked<'a> {
 impl Core for Locked<'_> {
     fn input(&mut self, event: InputEvent) -> Disposition {
         let (disposition, output) = self.hooks.on_input(event, self.state.now());
-        self.state.shared.push(output);
+        self.state.shared.push_input(output);
         disposition
     }
 
     fn app(&mut self, info: AppInfo) {
         let output = self.hooks.on_active_app(info, self.state.now());
-        self.state.shared.push(output);
+        self.state.shared.push_app(output);
     }
 }
 
@@ -93,6 +93,11 @@ impl State {
 
     pub fn now(&self) -> Timestamp {
         Timestamp::from_micros(self.epoch.elapsed().as_micros() as u64)
+    }
+
+    /// The monotonic instant of a timestamp from [`Self::now`].
+    pub fn instant(&self, timestamp: Timestamp) -> Instant {
+        self.epoch + Duration::from_micros(timestamp.as_micros())
     }
 
     pub fn try_hooks(&self) -> Option<Locked<'_>> {
@@ -167,7 +172,7 @@ impl State {
         let now = self.now();
         if let Some(mut locked) = self.try_hooks() {
             let output = locked.hooks.stop_macros(now);
-            self.shared.push(output);
+            self.shared.push_other(output);
         } else {
             self.stop_macros_pending.set(true);
             self.shared.signal();

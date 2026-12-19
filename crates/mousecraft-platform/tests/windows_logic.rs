@@ -22,7 +22,7 @@ use buttons::{Core, Router};
 use health::{Fault, Focus, Health, Recovery, Sample};
 use keys::{KeyAction, Keys};
 use mousecraft_core::{AppInfo, Button, Disposition, InputEvent, Key, OutputEvent, WheelAxis};
-use output::{Injector, Message, Os, coalesce, serve};
+use output::{Injector, Message, Origin, Os, coalesce, is_late, serve};
 
 use Disposition::{Consume, Pass};
 use InputEvent::{ButtonDown, ButtonUp};
@@ -436,23 +436,121 @@ fn owed_releases_are_retried_without_being_asked() {
     assert_eq!(retried, Ok(ctrl(false)));
 }
 
+fn tagged(events: Vec<OutputEvent>, late: bool) -> Vec<(OutputEvent, bool)> {
+    events.into_iter().map(|event| (event, late)).collect()
+}
+
+#[test]
+fn lateness_is_more_than_100ms_after_due() {
+    let due = Instant::now();
+    assert!(!is_late(due, due + Duration::from_millis(99)));
+    assert!(!is_late(due, due + Duration::from_millis(100)));
+    assert!(is_late(due, due + Duration::from_millis(101)));
+    let tick = Origin::Tick { due };
+    assert!(!tick.is_late(due + Duration::from_millis(100)));
+    assert!(tick.is_late(due + Duration::from_millis(101)));
+    // Non-tick origins are never capped, however late they are injected.
+    for origin in [Origin::Input, Origin::App, Origin::Inject, Origin::Other] {
+        assert!(!origin.is_late(due + Duration::from_secs(10)));
+    }
+}
+
 #[test]
 fn scroll_is_merged_capped_and_fits_the_message() {
     let other = ctrl(true);
+    // On-time batches merge and are never capped.
     assert_eq!(
-        coalesce(vec![wheel(1), wheel(2), other.clone(), wheel(3)]),
+        coalesce(tagged(
+            vec![wheel(1), wheel(2), other.clone(), wheel(3)],
+            false
+        )),
         [wheel(3), other.clone(), wheel(3)]
     );
-    assert_eq!(coalesce(vec![wheel(5), wheel(-5)]), []);
-    // A backlog is capped; one large event is not.
-    assert_eq!(coalesce(vec![wheel(600); 60]), [wheel(1_200)]);
-    assert_eq!(coalesce(vec![wheel(-600); 60]), [wheel(-1_200)]);
     assert_eq!(
-        coalesce(vec![wheel(1_200), other.clone(), wheel(120)]),
+        coalesce(tagged(vec![wheel(5), wheel(-5)], false)),
+        [wheel(5), wheel(-5)]
+    );
+    assert_eq!(
+        coalesce(tagged(vec![wheel(12_000)], false)),
+        [wheel(12_000)]
+    );
+    assert_eq!(
+        coalesce(tagged(vec![wheel(40_000)], false)),
+        [wheel(32_760), wheel(7_240)]
+    );
+    // A late backlog is capped; one large event is not.
+    assert_eq!(coalesce(tagged(vec![wheel(600); 60], true)), [wheel(1_200)]);
+    assert_eq!(
+        coalesce(tagged(vec![wheel(-600); 60], true)),
+        [wheel(-1_200)]
+    );
+    assert_eq!(
+        coalesce(tagged(vec![wheel(1_200), other.clone(), wheel(120)], true)),
         [wheel(1_200), other]
     );
-    assert_eq!(coalesce(vec![wheel(12_000)]), [wheel(12_000)]);
-    assert_eq!(coalesce(vec![wheel(40_000)]), [wheel(32_760), wheel(7_240)]);
+    assert_eq!(coalesce(tagged(vec![wheel(12_000)], true)), [wheel(12_000)]);
+    assert_eq!(
+        coalesce(tagged(vec![wheel(40_000)], true)),
+        [wheel(32_760), wheel(7_240)]
+    );
+    // Opposite directions are never netted, late included.
+    assert_eq!(
+        coalesce(tagged(vec![wheel(600), wheel(-600)], true)),
+        [wheel(600), wheel(-600)]
+    );
+}
+
+#[test]
+fn on_time_macro_wheel_output_is_not_capped_or_netted() {
+    let other = ctrl(true);
+    let due = Instant::now();
+    let injected_at = due + Duration::from_millis(50);
+    // On-time `on_tick` output and `on_input` output behave the same: no cap.
+    for origin in [Origin::Tick { due }, Origin::Input] {
+        let late = origin.is_late(injected_at);
+        assert!(!late);
+        assert_eq!(
+            coalesce(tagged(vec![wheel(1_200); 3], late)),
+            [wheel(3_600)]
+        );
+        assert_eq!(
+            coalesce(tagged(vec![wheel(120), wheel(-120)], late)),
+            [wheel(120), wheel(-120)]
+        );
+        assert_eq!(
+            coalesce(tagged(
+                vec![wheel(1_200), other.clone(), wheel(1_200)],
+                late
+            )),
+            [wheel(1_200), other.clone(), wheel(1_200)]
+        );
+    }
+}
+
+#[test]
+fn a_late_backlog_does_not_cap_an_on_time_macro_wheel() {
+    let due = Instant::now();
+    let late = Origin::Tick { due }.is_late(due + Duration::from_millis(150));
+    assert!(late);
+    // `Origin::Input` is on-time even if injected much later.
+    let macro_late = Origin::Input.is_late(due + Duration::from_secs(10));
+    assert!(!macro_late);
+    let backlog = || tagged(vec![wheel(600); 60], late);
+    let macro_wheel = || tagged(vec![wheel(1_200); 3], macro_late);
+    let mut both = backlog();
+    both.extend(macro_wheel());
+    assert_eq!(
+        coalesce(both),
+        [wheel(1_200), wheel(3_600)],
+        "late backlog is capped and not merged with the on-time macro wheel"
+    );
+    let mut both = macro_wheel();
+    both.extend(backlog());
+    assert_eq!(
+        coalesce(both),
+        [wheel(3_600), wheel(1_200)],
+        "order is kept and the late backlog is still capped"
+    );
 }
 
 #[derive(Default)]
