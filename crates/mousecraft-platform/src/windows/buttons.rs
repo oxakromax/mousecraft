@@ -104,9 +104,10 @@ impl Router {
     }
 
     /// An autorepeat of a key that is already down. It never goes to `Hooks`:
-    /// it is swallowed when the original press was consumed and passed otherwise.
+    /// it is swallowed when the original press was consumed or released on the
+    /// engine's behalf, and passed otherwise.
     pub fn repeat(&mut self, button: Button) -> Disposition {
-        if self.consumed.contains(&button) {
+        if self.consumed.contains(&button) || self.released.contains(&button) {
             Disposition::Consume
         } else {
             Disposition::Pass

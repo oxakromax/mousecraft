@@ -191,11 +191,12 @@ impl State {
         }
     }
 
-    /// Input may have been taken away: stop macros, release, and send again what
-    /// got lost.
+    /// Input may have been taken away: stop macros, release, forget keys whose
+    /// Ups are lost, and send again what got lost.
     pub fn on_desktop_switch(&self) {
         self.request_stop_macros();
         self.release_consumed();
+        self.keys.borrow_mut().reset();
         self.retry();
     }
 
@@ -203,6 +204,7 @@ impl State {
     pub fn on_session_loss(&self) {
         self.request_stop_macros();
         self.release_consumed();
+        self.keys.borrow_mut().reset();
     }
 
     pub fn retry(&self) {
@@ -218,6 +220,7 @@ impl State {
         }
         if focus == Focus::Higher {
             self.release_consumed();
+            self.keys.borrow_mut().reset();
         }
         self.window.set(window);
         self.title_pid.set(app::process_of(window));

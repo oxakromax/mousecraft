@@ -960,6 +960,16 @@ impl World {
         self.core.out.extend(out);
         self.flush();
         self.release_all();
+        self.keys.reset();
+    }
+
+    fn desktop_switch(&mut self) {
+        self.session_loss();
+    }
+
+    fn elevated_focus(&mut self) {
+        self.release_all();
+        self.keys.reset();
     }
 
     fn remove_keyboard_hook(&mut self) {
@@ -1117,4 +1127,40 @@ fn keys_without_keypad_twins_ignore_the_extended_flag() {
         assert_eq!(keys::decode(vk, true, 0), Some(key), "extended {vk:#x}");
         assert_eq!(keys::decode(vk, false, 0), None, "keypad {vk:#x}");
     }
+}
+
+#[test]
+fn a_lost_up_on_lock_desktop_switch_or_elevated_focus_forgets_the_key() {
+    for loss in [
+        World::session_loss,
+        World::desktop_switch,
+        World::elevated_focus,
+    ] {
+        let mut w = World::new(bind(&[(F13, tap(Key::A))]));
+        assert_eq!(w.key(VK_F13, 0x64, false), Consume);
+        loss(&mut w); // the Up goes to the lock screen / secure desktop / UAC
+        w.seen.clear();
+        assert_eq!(
+            w.key(VK_F13, 0x64, false),
+            Consume,
+            "the trigger reached the application"
+        );
+        assert_eq!(
+            w.seen,
+            [(Button::Key(Key::A), true), (Button::Key(Key::A), false)]
+        );
+    }
+}
+
+#[test]
+fn repeats_stay_swallowed_after_a_forced_release() {
+    let mut w = World::new(bind(&[(F13, tap(Key::A))]));
+    w.key(VK_F13, 0x64, false);
+    assert_eq!(w.key(VK_F13, 0x64, false), Consume);
+    w.release_all(); // a 200 ms stall; the key is still held
+    assert_eq!(
+        w.key(VK_F13, 0x64, false),
+        Consume,
+        "the autorepeat reached the application"
+    );
 }
