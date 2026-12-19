@@ -87,6 +87,9 @@ impl ActionKind {
             Self::Run => Action::Run { argv: vec![] },
             Self::Sequence => Action::Sequence {
                 steps: vec![SequenceStep::Keys { keys: vec![] }],
+                playback: Default::default(),
+                times: 1,
+                gap_ms: 0,
             },
         })
     }
@@ -255,15 +258,21 @@ pub enum StepKind {
     KeyUp,
     Click,
     Delay,
+    ButtonDown,
+    ButtonUp,
+    Wheel,
 }
 
 impl StepKind {
-    pub const ALL: [StepKind; 5] = [
+    pub const ALL: [StepKind; 8] = [
         StepKind::Keys,
         StepKind::KeyDown,
         StepKind::KeyUp,
         StepKind::Click,
         StepKind::Delay,
+        StepKind::ButtonDown,
+        StepKind::ButtonUp,
+        StepKind::Wheel,
     ];
 
     pub fn of(step: &SequenceStep) -> Self {
@@ -273,6 +282,9 @@ impl StepKind {
             SequenceStep::KeyUp { .. } => Self::KeyUp,
             SequenceStep::Click { .. } => Self::Click,
             SequenceStep::Delay { .. } => Self::Delay,
+            SequenceStep::ButtonDown { .. } => Self::ButtonDown,
+            SequenceStep::ButtonUp { .. } => Self::ButtonUp,
+            SequenceStep::Wheel { .. } => Self::Wheel,
         }
     }
 
@@ -285,11 +297,21 @@ impl StepKind {
                 button: Button::Left,
             },
             Self::Delay => SequenceStep::Delay { ms: 50 },
+            Self::ButtonDown => SequenceStep::ButtonDown {
+                button: Button::Left,
+            },
+            Self::ButtonUp => SequenceStep::ButtonUp {
+                button: Button::Left,
+            },
+            Self::Wheel => SequenceStep::Wheel {
+                direction: ScrollDirection::Down,
+                notches: 1,
+            },
         }
     }
 }
 
-pub const MAX_STEPS: usize = 64;
+pub const MAX_STEPS: usize = 512;
 
 /// A typed delay; `None` unless it is a whole number of milliseconds.
 pub fn parse_delay(text: &str) -> Option<u32> {
@@ -350,22 +372,10 @@ fn locate(at: &str) -> (Option<usize>, Place) {
 
 /// The names bindings have in the config file.
 fn button_from_key(key: &str) -> Option<Button> {
-    use Button::*;
-    Some(match key {
-        "left" => Left,
-        "right" => Right,
-        "middle" => Middle,
-        "back" => Back,
-        "forward" => Forward,
-        "extra1" => Extra1,
-        "extra2" => Extra2,
-        "extra3" => Extra3,
-        "wheel_up" => WheelUp,
-        "wheel_down" => WheelDown,
-        "wheel_left" => WheelLeft,
-        "wheel_right" => WheelRight,
-        _ => return None,
-    })
+    Button::ALL
+        .into_iter()
+        .chain(ALL_KEYS.into_iter().map(Button::Key))
+        .find(|button| button.name() == key)
 }
 
 /// The profile to offer for a recently used app: its name and match. `None` if

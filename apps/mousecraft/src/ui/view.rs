@@ -973,7 +973,7 @@ impl SettingsView {
                         .child(Input::new(&input).small().aria_label(lang.program())),
                 )
             }
-            Action::Sequence { steps } => self.sequence_editor(button, steps, window, cx),
+            Action::Sequence { steps, .. } => self.sequence_editor(button, steps, window, cx),
         }
     }
 
@@ -1098,7 +1098,7 @@ impl SettingsView {
         change: impl FnOnce(&mut Vec<SequenceStep>),
     ) {
         self.edit(cx, |editor| {
-            if let Some(Action::Sequence { steps }) = editor.action_mut(button) {
+            if let Some(Action::Sequence { steps, .. }) = editor.action_mut(button) {
                 change(steps);
             }
         });
@@ -1157,7 +1157,8 @@ impl SettingsView {
                         cx,
                         move |this, picked, _, cx| {
                             this.edit(cx, |editor| {
-                                if let Some(Action::Sequence { steps }) = editor.action_mut(button)
+                                if let Some(Action::Sequence { steps, .. }) =
+                                    editor.action_mut(button)
                                     && let Some(
                                         SequenceStep::KeyDown { key } | SequenceStep::KeyUp { key },
                                     ) = steps.get_mut(index)
@@ -1169,7 +1170,9 @@ impl SettingsView {
                     );
                     row().child(div().w(px(140.)).child(Select::new(&select).small()))
                 }
-                SequenceStep::Click { button: clicked } => {
+                SequenceStep::Click { button: clicked }
+                | SequenceStep::ButtonDown { button: clicked }
+                | SequenceStep::ButtonUp { button: clicked } => {
                     let clicked = *clicked;
                     let select = self.dropdown(
                         WidgetId::StepButton(button, index),
@@ -1179,9 +1182,13 @@ impl SettingsView {
                         cx,
                         move |this, picked, _, cx| {
                             this.edit(cx, |editor| {
-                                if let Some(Action::Sequence { steps }) = editor.action_mut(button)
-                                    && let Some(SequenceStep::Click { button }) =
-                                        steps.get_mut(index)
+                                if let Some(Action::Sequence { steps, .. }) =
+                                    editor.action_mut(button)
+                                    && let Some(
+                                        SequenceStep::Click { button }
+                                        | SequenceStep::ButtonDown { button }
+                                        | SequenceStep::ButtonUp { button },
+                                    ) = steps.get_mut(index)
                                 {
                                     *button = targets()[picked];
                                 }
@@ -1189,6 +1196,77 @@ impl SettingsView {
                         },
                     );
                     row().child(div().w(px(180.)).child(Select::new(&select).small()))
+                }
+                SequenceStep::Wheel { direction, notches } => {
+                    let wheel = [
+                        (ScrollDirection::Up, Button::WheelUp),
+                        (ScrollDirection::Down, Button::WheelDown),
+                        (ScrollDirection::Left, Button::WheelLeft),
+                        (ScrollDirection::Right, Button::WheelRight),
+                    ];
+                    let select = self.dropdown(
+                        WidgetId::StepButton(button, index),
+                        || wheel.iter().map(|&(_, b)| lang.button(b).into()).collect(),
+                        wheel.iter().position(|(d, _)| d == direction),
+                        window,
+                        cx,
+                        move |this, picked, _, cx| {
+                            this.edit(cx, |editor| {
+                                if let Some(Action::Sequence { steps, .. }) =
+                                    editor.action_mut(button)
+                                    && let Some(SequenceStep::Wheel { direction, .. }) =
+                                        steps.get_mut(index)
+                                {
+                                    *direction = wheel[picked].0;
+                                }
+                            });
+                        },
+                    );
+                    let input = self.input(
+                        WidgetId::StepDelay(button, index),
+                        &notches.to_string(),
+                        lang.notches(),
+                        window,
+                        cx,
+                        move |this, value, cx| {
+                            let id = WidgetId::StepDelay(button, index);
+                            let Some(value) = parse_delay(value).filter(|n| (1..=100).contains(n))
+                            else {
+                                this.widgets.invalid.insert(id);
+                                cx.notify();
+                                return;
+                            };
+                            this.widgets.invalid.remove(&id);
+                            this.edit(cx, |editor| {
+                                if let Some(Action::Sequence { steps, .. }) =
+                                    editor.action_mut(button)
+                                    && let Some(SequenceStep::Wheel { notches, .. }) =
+                                        steps.get_mut(index)
+                                {
+                                    *notches = value;
+                                }
+                            });
+                        },
+                    );
+                    let invalid = self
+                        .widgets
+                        .invalid
+                        .contains(&WidgetId::StepDelay(button, index));
+                    row()
+                        .child(div().w(px(180.)).child(Select::new(&select).small()))
+                        .child(
+                            div()
+                                .w(px(80.))
+                                .child(Input::new(&input).small().aria_label(lang.notches())),
+                        )
+                        .when(invalid, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child(lang.invalid_number()),
+                            )
+                        })
                 }
                 SequenceStep::Delay { ms } => {
                     let input = self.input(
@@ -1206,7 +1284,8 @@ impl SettingsView {
                             };
                             this.widgets.invalid.remove(&id);
                             this.edit(cx, |editor| {
-                                if let Some(Action::Sequence { steps }) = editor.action_mut(button)
+                                if let Some(Action::Sequence { steps, .. }) =
+                                    editor.action_mut(button)
                                     && let Some(SequenceStep::Delay { ms }) = steps.get_mut(index)
                                 {
                                     *ms = value;

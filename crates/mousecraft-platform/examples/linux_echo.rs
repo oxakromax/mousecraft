@@ -34,6 +34,14 @@ impl Hooks for EchoHooks {
     fn wants_device(&self, device: &DeviceDescriptor) -> bool {
         device.name.contains(&self.filter)
     }
+
+    fn wants_keys(&self) -> bool {
+        false
+    }
+
+    fn stop_macros(&mut self, _now: Timestamp) -> Vec<OutputEvent> {
+        Vec::new()
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

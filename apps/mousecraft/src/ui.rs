@@ -768,7 +768,7 @@ impl SettingsView {
             target.step,
         ) {
             (Action::Keys { keys, .. }, None) => Some(keys),
-            (Action::Sequence { steps }, Some(step)) => match steps.get_mut(step)? {
+            (Action::Sequence { steps, .. }, Some(step)) => match steps.get_mut(step)? {
                 SequenceStep::Keys { keys } => Some(keys),
                 _ => None,
             },

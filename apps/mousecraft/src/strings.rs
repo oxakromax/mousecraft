@@ -164,6 +164,7 @@ strings! {
     start_at_login: "Start at login", "Iniciar con la sesión";
     start_failed: "Could not start the daemon:", "No se pudo iniciar el daemon:";
     autostart_failed: "Could not change start at login:", "No se pudo cambiar el inicio con la sesión:";
+    notches: "Notches", "Muescas";
 }
 
 impl Lang {
@@ -183,6 +184,16 @@ impl Lang {
             (Extra1, _) => "Extra 1",
             (Extra2, _) => "Extra 2",
             (Extra3, _) => "Extra 3",
+            (Extra4, _) => "Extra 4",
+            (Extra5, _) => "Extra 5",
+            (Extra6, _) => "Extra 6",
+            (Extra7, _) => "Extra 7",
+            (Extra8, _) => "Extra 8",
+            (Extra9, _) => "Extra 9",
+            (Extra10, _) => "Extra 10",
+            (Extra11, _) => "Extra 11",
+            // The config name; the GUI work on key triggers replaces this.
+            (Key(_), _) => button.name(),
             (WheelUp, Lang::En) => "Wheel up",
             (WheelUp, Lang::Es) => "Rueda arriba",
             (WheelDown, Lang::En) => "Wheel down",
@@ -236,6 +247,12 @@ impl Lang {
             (StepKind::Click, Lang::Es) => "Clic",
             (StepKind::Delay, Lang::En) => "Delay",
             (StepKind::Delay, Lang::Es) => "Esperar",
+            (StepKind::ButtonDown, Lang::En) => "Button down",
+            (StepKind::ButtonDown, Lang::Es) => "Mantener botón",
+            (StepKind::ButtonUp, Lang::En) => "Button up",
+            (StepKind::ButtonUp, Lang::Es) => "Soltar botón",
+            (StepKind::Wheel, Lang::En) => "Wheel",
+            (StepKind::Wheel, Lang::Es) => "Rueda",
         }
     }
 

@@ -320,7 +320,16 @@ fn button_input(button: Button, pressed: bool) -> Option<INPUT> {
         | Button::WheelUp
         | Button::WheelDown
         | Button::WheelLeft
-        | Button::WheelRight => return None,
+        | Button::WheelRight
+        | Button::Extra4
+        | Button::Extra5
+        | Button::Extra6
+        | Button::Extra7
+        | Button::Extra8
+        | Button::Extra9
+        | Button::Extra10
+        | Button::Extra11
+        | Button::Key(_) => return None,
     };
     Some(mouse_input(
         if pressed { down } else { up },

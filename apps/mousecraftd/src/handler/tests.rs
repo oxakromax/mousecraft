@@ -384,6 +384,7 @@ fn list_devices_marks_grabbed_devices() {
                 vendor_id: 1,
                 product_id: 2,
                 is_pointer: true,
+                is_key_node: false,
             },
             DeviceDescriptor {
                 name: "Mouse B".into(),
@@ -391,6 +392,7 @@ fn list_devices_marks_grabbed_devices() {
                 vendor_id: 3,
                 product_id: 4,
                 is_pointer: true,
+                is_key_node: false,
             },
             DeviceDescriptor {
                 name: "Keyboard".into(),
@@ -398,6 +400,7 @@ fn list_devices_marks_grabbed_devices() {
                 vendor_id: 5,
                 product_id: 6,
                 is_pointer: false,
+                is_key_node: false,
             },
         ];
         state.status.grabbed_devices = vec!["/dev/input/event0".into()];

@@ -27,6 +27,19 @@ pub const WHEEL_AXES: [RelativeAxisCode; 4] = [
     RelativeAxisCode::REL_HWHEEL_HI_RES,
 ];
 
+/// Mouse buttons 9 to 16, where the kernel's HID driver maps them: `Extra4` through
+/// `Extra11`, codes without a name in `BTN_MISC` style.
+pub const EXTRA_BUTTONS: [KeyCode; 8] = [
+    KeyCode(0x118),
+    KeyCode(0x119),
+    KeyCode(0x11a),
+    KeyCode(0x11b),
+    KeyCode(0x11c),
+    KeyCode(0x11d),
+    KeyCode(0x11e),
+    KeyCode(0x11f),
+];
+
 /// Names starting with this prefix belong to mousecraft's own uinput devices.
 pub const VIRTUAL_PREFIX: &str = "mousecraft:";
 
@@ -41,11 +54,19 @@ pub fn button_from_evdev(code: u16) -> Option<Button> {
         c if c == KeyCode::BTN_FORWARD.0 => Some(Button::Extra1),
         c if c == KeyCode::BTN_BACK.0 => Some(Button::Extra2),
         c if c == KeyCode::BTN_TASK.0 => Some(Button::Extra3),
+        0x118 => Some(Button::Extra4),
+        0x119 => Some(Button::Extra5),
+        0x11a => Some(Button::Extra6),
+        0x11b => Some(Button::Extra7),
+        0x11c => Some(Button::Extra8),
+        0x11d => Some(Button::Extra9),
+        0x11e => Some(Button::Extra10),
+        0x11f => Some(Button::Extra11),
         _ => None,
     }
 }
 
-/// Map a mousecraft button (Left..=Extra3) back to its Linux key code.
+/// Map a mousecraft button (Left..=Extra11) back to its Linux key code.
 pub fn button_to_evdev(button: Button) -> Option<KeyCode> {
     match button {
         Button::Left => Some(KeyCode::BTN_LEFT),
@@ -56,7 +77,19 @@ pub fn button_to_evdev(button: Button) -> Option<KeyCode> {
         Button::Extra1 => Some(KeyCode::BTN_FORWARD),
         Button::Extra2 => Some(KeyCode::BTN_BACK),
         Button::Extra3 => Some(KeyCode::BTN_TASK),
-        Button::WheelUp | Button::WheelDown | Button::WheelLeft | Button::WheelRight => None,
+        Button::Extra4 => Some(EXTRA_BUTTONS[0]),
+        Button::Extra5 => Some(EXTRA_BUTTONS[1]),
+        Button::Extra6 => Some(EXTRA_BUTTONS[2]),
+        Button::Extra7 => Some(EXTRA_BUTTONS[3]),
+        Button::Extra8 => Some(EXTRA_BUTTONS[4]),
+        Button::Extra9 => Some(EXTRA_BUTTONS[5]),
+        Button::Extra10 => Some(EXTRA_BUTTONS[6]),
+        Button::Extra11 => Some(EXTRA_BUTTONS[7]),
+        Button::WheelUp
+        | Button::WheelDown
+        | Button::WheelLeft
+        | Button::WheelRight
+        | Button::Key(_) => None,
     }
 }
 
@@ -565,12 +598,15 @@ mod tests {
             (KeyCode::BTN_FORWARD, Button::Extra1),
             (KeyCode::BTN_BACK, Button::Extra2),
             (KeyCode::BTN_TASK, Button::Extra3),
+            (KeyCode(0x118), Button::Extra4),
+            (KeyCode(0x11f), Button::Extra11),
         ] {
             assert_eq!(button_from_evdev(code.0), Some(button));
             assert_eq!(button_to_evdev(button), Some(code));
         }
         assert_eq!(button_from_evdev(KeyCode::KEY_A.0), None);
         assert_eq!(button_to_evdev(Button::WheelUp), None);
+        assert_eq!(button_to_evdev(Button::Key(Key::F13)), None);
     }
 
     #[test]
