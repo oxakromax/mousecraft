@@ -84,9 +84,11 @@
 //!   Between two runs the engine waits `gap_ms`, and never starts a run less than
 //!   10 ms after the previous one started. A late `tick` does not catch up: the
 //!   schedule restarts from the time of that tick. One engine call emits at most
-//!   32 output events from one macro: when the next zero-delay step would exceed
-//!   that, it waits until `now + 2 ms` and continues there. A step is never split,
-//!   and releases at the end of a run or on stop are never delayed.
+//!   24 output events from one macro: when the next step would exceed that, it waits
+//!   until `now + 2 ms` and continues there. A step is never split (a larger one goes
+//!   alone), and releases at the end of a run or on stop are never delayed. A wheel
+//!   notch that arrives during such a wait does not restart the macro: it adds its
+//!   runs after the current one, at most 16 for a macro that runs once.
 //!
 //! **Stopping.** `stop_macros` is for a lost session or device: it stops every
 //! sequence, releasing what it holds, and every scroll (held, repeating or coasting),
@@ -113,8 +115,12 @@ const KEY_COUNT: usize = Key::COUNT;
 const ALL_KEYS: [Key; KEY_COUNT] = Key::ALL;
 /// A looping macro never starts a run sooner than this after the previous one.
 const MIN_RUN_INTERVAL_US: u64 = 10_000;
-/// At most this many output events may come from one macro in one engine call.
-const MAX_MACRO_EVENTS_PER_CALL: usize = 32;
+/// At most this many output events may come from one macro in one engine call, unless a
+/// single step is larger. The kernel drops everything a reader has pending once 64
+/// events wait for it on a keyboard, and each tap of one key takes four with its SYNs.
+const MAX_MACRO_EVENTS_PER_CALL: usize = 24;
+/// Wheel notches waiting to run a macro again.
+const MAX_QUEUED_RUNS: u32 = 16;
 /// A paced macro continues after this delay.
 const MACRO_PACE_DELAY_US: u64 = 2_000;
 
@@ -210,6 +216,10 @@ struct SequenceRun {
     run_start: Timestamp,
     next_step: usize,
     deadline: Option<Timestamp>,
+    /// The deadline is a pause for pacing, not a step or a gap of the macro.
+    paced: bool,
+    /// The runs left were queued by wheel notches.
+    queued: bool,
     /// What the current run holds down, in press order.
     held: Vec<HeldOutput>,
 }
@@ -395,8 +405,8 @@ impl Engine {
             };
             match activity {
                 Activity::Sequence(i) => {
-                    let budget = MAX_MACRO_EVENTS_PER_CALL.saturating_sub(sequence_emitted[i]);
-                    sequence_emitted[i] += self.tick_sequence_at(i, now, &mut out, budget);
+                    let used = sequence_emitted[i];
+                    sequence_emitted[i] += self.tick_sequence_at(i, now, &mut out, used);
                 }
                 Activity::Scroll(i) => self.tick_scroll_at(i, &mut out),
             }
@@ -954,6 +964,22 @@ impl Engine {
             Playback::WhileHeld | Playback::Toggle => (playback, None),
         };
         let idx = source.index();
+        // The notches of one wheel event share the limit of one call.
+        let used = if from_wheel { out.len() } else { 0 };
+        if from_wheel
+            && let Some(run) = self.sequences[idx].as_mut()
+            && run.action == aref
+            && (run.paced || run.queued)
+            && let (Some(left), Some(times)) = (&mut run.runs_left, runs_left)
+        {
+            if times == 1 {
+                *left = left.saturating_add(1).min(1 + MAX_QUEUED_RUNS);
+                run.queued = true;
+            } else {
+                *left = times.saturating_add(1);
+            }
+            return;
+        }
         self.finish_sequence(idx, out);
         self.sequences[idx] = Some(SequenceRun {
             action: aref,
@@ -963,9 +989,11 @@ impl Engine {
             run_start: now,
             next_step: 0,
             deadline: None,
+            paced: false,
+            queued: false,
             held: Vec::new(),
         });
-        self.advance_sequence(idx, now, out, MAX_MACRO_EVENTS_PER_CALL);
+        self.advance_sequence(idx, now, out, used);
     }
 
     /// Stop the macro on `idx`, releasing what it holds.
@@ -997,7 +1025,9 @@ impl Engine {
                 return;
             }
         }
-        let after_gap = now.0.saturating_add(run.gap_ms as u64 * 1000);
+        // Wheel notches do not wait for the gap between repetitions.
+        let gap_ms = if run.queued { 0 } else { run.gap_ms };
+        let after_gap = now.0.saturating_add(gap_ms as u64 * 1000);
         let floor = run.run_start.0.saturating_add(MIN_RUN_INTERVAL_US);
         run.next_step = 0;
         run.deadline = Some(Timestamp(after_gap.max(floor)));
@@ -1038,7 +1068,7 @@ impl Engine {
         idx: usize,
         now: Timestamp,
         out: &mut Vec<OutputEvent>,
-        budget: usize,
+        used: usize,
     ) -> usize {
         let due = self.sequences[idx]
             .as_ref()
@@ -1049,16 +1079,19 @@ impl Engine {
         }
         if let Some(run) = self.sequences[idx].as_mut() {
             run.deadline = None;
+            run.paced = false;
         }
-        self.advance_sequence(idx, now, out, budget)
+        self.advance_sequence(idx, now, out, used)
     }
 
+    /// Run steps until a delay, the end or the limit of one call, of which `used` events
+    /// are already spent. Returns how many events the steps added.
     fn advance_sequence(
         &mut self,
         idx: usize,
         now: Timestamp,
         out: &mut Vec<OutputEvent>,
-        budget: usize,
+        used: usize,
     ) -> usize {
         if let Some(run) = self.sequences[idx].as_mut()
             && run.next_step == 0
@@ -1072,15 +1105,16 @@ impl Engine {
             };
             let aref = run.action;
             let next_step = run.next_step;
-            let (has_next_step, step_bound) = match aref.action(&self.config) {
-                Some(Action::Sequence { steps, .. }) => match steps.get(next_step) {
-                    None => (false, 0),
-                    Some(step) => (true, step_event_bound(step)),
-                },
-                _ => (false, 0),
+            let step_bound = match aref.action(&self.config) {
+                Some(Action::Sequence { steps, .. }) => {
+                    steps.get(next_step).map_or(0, step_event_bound)
+                }
+                _ => 0,
             };
-            if has_next_step && (emitted >= budget || step_bound > budget.saturating_sub(emitted)) {
+            let spent = used + emitted;
+            if step_bound > 0 && spent > 0 && spent + step_bound > MAX_MACRO_EVENTS_PER_CALL {
                 if let Some(run) = self.sequences[idx].as_mut() {
+                    run.paced = true;
                     run.deadline = Some(Timestamp(now.0.saturating_add(MACRO_PACE_DELAY_US)));
                 }
                 return emitted;
@@ -4448,11 +4482,11 @@ mod tests {
     }
 
     #[test]
-    fn long_zero_delay_sequence_is_paced_in_chunks_of_at_most_32_events() {
+    fn long_zero_delay_sequence_is_paced_in_chunks() {
         let steps = vec![SequenceStep::Keys { keys: vec![Key::A] }; 100];
         let mut engine = one_binding(Button::Back, macro_of(steps, Playback::Once, 1, 0));
         let out = press(&mut engine, Button::Back, 5000);
-        assert!(out.events.len() <= 32);
+        assert!(out.events.len() <= MAX_MACRO_EVENTS_PER_CALL);
         let mut all = out.events;
         let mut now_ms = 5000;
         for _ in 0..10 {
@@ -4461,7 +4495,11 @@ mod tests {
             };
             assert_eq!(deadline, ts((now_ms + 2) * MS));
             let out = engine.tick(deadline);
-            assert!(out.len() <= 32, "chunk too large: {}", out.len());
+            assert!(
+                out.len() <= MAX_MACRO_EVENTS_PER_CALL,
+                "chunk too large: {}",
+                out.len()
+            );
             all.extend(out);
             now_ms += 2;
         }
@@ -4509,6 +4547,64 @@ mod tests {
         assert!(engine.next_deadline().is_none());
     }
 
+    /// Feed wheel events at the given ms and run every deadline that is due in between.
+    fn wheel_taps(engine: &mut Engine, wheel: &[(u64, i32)]) -> (Vec<OutputEvent>, u64) {
+        let mut all = Vec::new();
+        let mut last = 0;
+        for at in 0..1_000 {
+            for &(_, notches) in wheel.iter().filter(|(ms, _)| *ms == at) {
+                let delta = notches * 120;
+                let axis = WheelAxis::Vertical;
+                let out = engine.handle(InputEvent::Wheel { axis, delta }, ts(at * MS));
+                assert!(out.events.len() <= MAX_MACRO_EVENTS_PER_CALL);
+                all.extend(out.events);
+            }
+            let out = engine.tick(ts(at * MS));
+            assert!(out.len() <= MAX_MACRO_EVENTS_PER_CALL);
+            if !out.is_empty() {
+                last = at;
+            }
+            all.extend(out);
+        }
+        (all, last)
+    }
+
+    #[test]
+    fn wheel_notches_do_not_cut_a_paced_macro() {
+        let letters: Vec<Key> = Key::ALL[..20].to_vec();
+        let steps: Vec<_> = letters
+            .iter()
+            .map(|&key| SequenceStep::Keys { keys: vec![key] })
+            .collect();
+        // Both notches in one event, one during the pause, and one between two runs.
+        for wheel in [&[(0, 2)][..], &[(0, 1), (1, 1)], &[(0, 2), (4, 1)]] {
+            // A long gap is for repetitions, not for notches.
+            let action = macro_of(steps.clone(), Playback::Once, 1, 60_000);
+            let mut engine = one_binding(Button::WheelUp, action);
+            let (events, _) = wheel_taps(&mut engine, wheel);
+            let runs = wheel.iter().map(|(_, notches)| *notches as usize).sum();
+            assert_eq!(pressed_keys(&events), letters.repeat(runs), "{wheel:?}");
+            assert!(engine.next_deadline().is_none());
+        }
+    }
+
+    #[test]
+    fn queued_wheel_runs_are_limited() {
+        let steps = vec![SequenceStep::Keys { keys: vec![Key::A] }; 20];
+        let mut engine = one_binding(Button::WheelUp, macro_of(steps, Playback::Once, 1, 0));
+        let (events, last) = wheel_taps(&mut engine, &[(0, 16), (1, 16), (2, 16)]);
+        assert_eq!(pressed_keys(&events).len(), 20 * 17);
+        assert!(last < 200, "still running at {last} ms");
+    }
+
+    #[test]
+    fn a_notch_during_pacing_restarts_a_repeated_macro_after_the_current_run() {
+        let steps = vec![SequenceStep::Keys { keys: vec![Key::A] }; 20];
+        let mut engine = one_binding(Button::WheelUp, macro_of(steps, Playback::Once, 2, 0));
+        let (events, _) = wheel_taps(&mut engine, &[(0, 1), (1, 1)]);
+        assert_eq!(pressed_keys(&events).len(), 20 * 3);
+    }
+
     #[test]
     fn stopping_a_paced_sequence_halfway_leaves_nothing_held() {
         let mut steps = vec![
@@ -4524,7 +4620,7 @@ mod tests {
         );
         let out = press(&mut engine, Button::Back, 0);
         assert!(!out.events.is_empty());
-        assert!(out.events.len() <= 32);
+        assert!(out.events.len() <= MAX_MACRO_EVENTS_PER_CALL);
         assert!(engine.next_deadline().is_some());
         let out = release(&mut engine, Button::Back, 1);
         assert_eq!(out.disposition, Disposition::Consume);
@@ -4535,7 +4631,7 @@ mod tests {
 
         let mut engine = one_binding(Button::Back, macro_of(steps, Playback::Toggle, 1, 0));
         let out = press(&mut engine, Button::Back, 0);
-        assert!(out.events.len() <= 32);
+        assert!(out.events.len() <= MAX_MACRO_EVENTS_PER_CALL);
         release(&mut engine, Button::Back, 1);
         let out = press(&mut engine, Button::Back, 2);
         assert_eq!(out.disposition, Disposition::Consume);

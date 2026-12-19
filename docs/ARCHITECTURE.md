@@ -50,7 +50,7 @@ Fully specified in `crates/mousecraft-core/src/engine.rs`. Key decisions:
 - Macros (`Action::Sequence`) play once (`times` runs), while held, or as a toggle, with
   `gap_ms` between runs and at least 10 ms between run starts, at most one run per call;
   a `Keys` chord has at most 16 distinct keys and a zero-delay run pauses before the next
-  step after 32 output events per call, resuming 2 ms later.
+  step after 24 output events per call, resuming 2 ms later.
   Pause and a new config stop every macro; a toggle also stops on a profile change.
 - `Hooks::stop_macros` stops every macro and all scrolling. Backends call it when the
   session becomes inactive or locked and when a grabbed device disappears.
