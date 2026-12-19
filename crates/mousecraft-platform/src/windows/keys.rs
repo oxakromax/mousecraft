@@ -21,6 +21,8 @@ const VK_RCONTROL: u16 = 0xA3;
 const VK_LMENU: u16 = 0xA4;
 const VK_LWIN: u16 = 0x5B;
 const VK_RWIN: u16 = 0x5C;
+/// `KEYEVENTF_UNICODE` input: scan code holds a character, not a scan code.
+const VK_PACKET: u16 = 0xE7;
 
 /// What a keyboard hook event means for the router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +86,9 @@ fn punctuation_from_vk(vk: u16) -> Option<Key> {
 /// its scan code wins over the layout's virtual key; the virtual key is used only
 /// when the scan code is 0.
 pub(super) fn decode(vk: u16, extended: bool, scan_code: u32) -> Option<Key> {
+    if vk == VK_PACKET {
+        return None;
+    }
     if scan_code & SYNTHETIC_SCAN != 0
         && matches!(
             vk,
@@ -252,6 +257,9 @@ impl Keys {
         up: bool,
         system_down: bool,
     ) -> KeyAction {
+        if vk == VK_PACKET {
+            return KeyAction::Ignore;
+        }
         if scan_code & SYNTHETIC_SCAN != 0
             && matches!(
                 vk,

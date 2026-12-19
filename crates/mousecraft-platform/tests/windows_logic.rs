@@ -1541,3 +1541,33 @@ fn a_key_down_because_our_output_holds_it_was_not_held_before() {
     assert!(!keys::held_before(false, false));
     assert!(!keys::held_before(false, true));
 }
+
+#[test]
+fn unicode_packet_events_are_not_punctuation_keys() {
+    for ch in "'()+345\r".chars() {
+        assert_eq!(
+            keys::decode(0xE7, false, ch as u32),
+            None,
+            "{ch:?} decodes as a key"
+        );
+    }
+}
+
+#[test]
+fn unicode_packet_text_is_not_eaten_by_a_punctuation_trigger() {
+    let mut w = World::new(bind(&[(Button::Key(Key::Comma), tap(Key::A))]));
+    assert_eq!(w.key(0xE7, '3' as u32, false), Pass, "a typed 3 was eaten");
+    assert_eq!(w.key(0xE7, '3' as u32, true), Pass);
+}
+
+#[test]
+fn unicode_packet_text_is_not_a_repeat_of_a_held_trigger() {
+    let mut w = World::new(bind(&[(F13, hold(Key::Ctrl))]));
+    assert_eq!(w.key(VK_F13, 0x64, false), Consume);
+    assert_eq!(w.key(0xE7, 'd' as u32, false), Pass, "a typed d was eaten");
+    assert_eq!(w.key(0xE7, 'd' as u32, true), Pass);
+    assert!(
+        w.down.contains(&Button::Key(Key::Ctrl)),
+        "a typed d ended the Hold of F13"
+    );
+}
