@@ -191,8 +191,8 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   keyboard because Windows does not say which device sent a key. Losing the session
   (lock, disconnect, secure desktop) stops running macros and releases what they hold
   before consumed buttons are released on the engine's behalf; an elevated window
-  taking the focus or a hook-thread stall only releases consumed buttons, so a Toggle
-  macro keeps running. A keyboard hook that Windows removes on its own is not detected
+  taking the focus or a hook-thread stall only releases buttons on the engine's behalf,
+  so a Toggle macro keeps running. A keyboard hook that Windows removes on its own is not detected
   separately: health sampling watches mouse callbacks, cursor movement and
   `GetLastInputInfo`, not key callbacks.
 - **Testing.** Pure mapping, key decoding, AltGr, autorepeat and hook-health logic is

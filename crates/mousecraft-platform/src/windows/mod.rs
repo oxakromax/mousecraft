@@ -15,9 +15,9 @@
 //! releases are fed later. Keyboard autorepeats never reach `Hooks`. When physical
 //! releases may never arrive (lock screen, secure desktop, session switch) running
 //! macros are stopped and consumed buttons are released on the engine's behalf; an
-//! elevated window taking the focus or a hook-thread stall only releases consumed
-//! buttons, so a Toggle macro keeps running (a stall keeps a passed button the
-//! system still reports down). An Up the system waits for is never swallowed unless
+//! elevated window taking the focus or a hook-thread stall only releases buttons
+//! on the engine's behalf, so a Toggle macro keeps running (a stall keeps a passed
+//! button the system still reports down). An Up the system waits for is never swallowed unless
 //! a binding still holds the button. The mouse hook is reinstalled when it seems to
 //! have been removed; the keyboard hook exists while `Hooks::wants_keys()` is true
 //! or a consumed key waits for its Up.
