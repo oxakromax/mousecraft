@@ -102,7 +102,7 @@ unsafe extern "system" fn window_proc(
             };
             match wparam as u32 {
                 WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => {
-                    state.release_consumed();
+                    state.on_session_loss();
                 }
                 WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => state.retry(),
                 _ => {}

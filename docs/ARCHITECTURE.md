@@ -113,8 +113,7 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   keys are up, and when no longer wanted it is ungrabbed once they are up again. It has
   its own clone (LEDs are not forwarded back). Outputs its events cause go to the last mouse
   node that sent any button or wheel event (consumed or passed), or to its own clone if no
-  mouse is grabbed; if that mouse is gone, the main mouse fallback applies. Windows does not
-  install a keyboard hook yet.
+  mouse is grabbed; if that mouse is gone, the main mouse fallback applies. Windows uses `WH_KEYBOARD_LL` instead.
 - **Release.** A button or key is released on the source device's clone if that clone holds
   it, otherwise on the clone that does, otherwise the last mouse / primary fallback. The
   engine counts holders across all mice, so one release ends the button for every clone: any
@@ -159,11 +158,25 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   right) to `InputEvent`. Return 1 to consume, else `CallNextHookEx`. Ignore events with
   `LLMHF_INJECTED` whose `dwExtraInfo` carries our signature (pass them through).
   The callback must return within a few ms (Windows silently drops slow LL hooks).
+- **Key triggers.** While `Hooks::wants_keys()` is true (or a consumed key still waits
+  for its Up), `WH_KEYBOARD_LL` is installed on the same hook thread; it is removed when
+  neither applies (re-checked on `Control::refresh_devices`) and reinstalled on stalls
+  with the mouse hook. Map VK plus the extended flag to `Key` (main Enter, extended
+  arrows/Home/End/Insert/Delete/PageUp/Down, left-hand modifiers), feed
+  `ButtonDown/ButtonUp(Button::Key(k))` through the same `Router`, and return 1 only when
+  the engine consumed the event. Autorepeat keydowns
+  (a key already down) never reach `Hooks`: the router swallows them if the original
+  press was consumed and passes them otherwise. Ignore our own injected events by
+  `LLKHF_INJECTED` + `dwExtraInfo`. Windows cannot tell which device sent a key, so a
+  key trigger also fires from the keyboard, not only from a mouse's key node. Right Alt
+  and AltGr's synthetic Ctrl (`VK_LCONTROL` with scan code bit `0x200`) are ignored so
+  AltGr typing stays intact even with bindings on Ctrl or Alt.
 - **Inject.** `SendInput` with `dwExtraInfo = MOUSECRAFT_SIGNATURE`. Mouse buttons via
   MOUSEEVENTF_*; wheel via MOUSEEVENTF_WHEEL/HWHEEL with `mouseData = delta` (partial
   notches are valid); keys via KEYBDINPUT with virtual keys (set
   KEYEVENTF_EXTENDEDKEY where needed: arrows, Home/End, Insert/Delete, PageUp/Down,
-  media keys).
+  media keys). The icon is embedded in both executables as Windows resource id 1
+  (`gpui_platform_windows` loads its window icon from that id).
 - **Timer.** A high-resolution waitable timer (`CreateWaitableTimerExW` with
   `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) on the hook thread's loop
   (`MsgWaitForMultipleObjectsEx`), so ticks run on the same thread as `on_input`.
@@ -172,10 +185,20 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   from `GetWindowTextW`. Elevated windows may hide their process; then use the class.
 - **Spawn.** `CreateProcessW` with `DETACHED_PROCESS | CREATE_NO_WINDOW`... or
   `std::process::Command` with `creation_flags`.
-- **Limits.** Without admin rights the hook does not see input aimed at elevated
-  windows; report that in docs, not as a warning.
-- **Testing.** Unit tests for the pure mapping tables (Key → VK, message → InputEvent)
-  run on the Windows CI job. The coordinator cannot run Windows locally.
+- **Limits.** Without admin rights the hooks do not see input aimed at elevated
+  windows; report that in docs, not as a warning. Extra1..Extra11 have no Windows
+  equivalent and are ignored on input and output. A key trigger fires from any
+  keyboard because Windows does not say which device sent a key. Losing the session
+  (lock, disconnect, secure desktop) stops running macros and releases what they hold
+  before consumed buttons are released on the engine's behalf; an elevated window
+  taking the focus or a hook-thread stall only releases buttons on the engine's behalf,
+  so a Toggle macro keeps running. A keyboard hook that Windows removes on its own is not detected
+  separately: health sampling watches mouse callbacks, cursor movement and
+  `GetLastInputInfo`, not key callbacks.
+- **Testing.** Pure mapping, key decoding, AltGr, autorepeat and hook-health logic is
+  tested on every platform through `tests/windows_logic.rs`; the Windows CI job also
+  runs the Key → VK / decode roundtrip and integration tests. The coordinator cannot
+  run Windows locally.
 
 ## Settings app
 

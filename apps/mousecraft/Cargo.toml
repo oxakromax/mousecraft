@@ -24,3 +24,7 @@ image = { version = "0.25", default-features = false }
 [dev-dependencies]
 # Headless window and keystroke simulation for the keyboard tests.
 gpui = { version = "0.3", features = ["test-support"] }
+
+[build-dependencies]
+# Embeds the icon into Windows executables; build.rs skips it on other targets.
+embed-resource = "3.0"

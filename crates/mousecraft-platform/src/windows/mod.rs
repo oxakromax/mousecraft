@@ -1,32 +1,37 @@
-//! Windows backend: WH_MOUSE_LL hook + SendInput + foreground-window events.
-//! See docs/ARCHITECTURE.md, "Windows backend".
+//! Windows backend: WH_MOUSE_LL and WH_KEYBOARD_LL hooks + SendInput +
+//! foreground-window events. See docs/ARCHITECTURE.md, "Windows backend".
 //!
-//! Everything runs on the thread that calls [`run`]: the low-level mouse hook and the
+//! Everything runs on the thread that calls [`run`]: the low-level hooks and the
 //! foreground-window callback are delivered while that thread pumps messages, and
 //! `Hooks::on_tick` runs between pumps, woken by a high-resolution waitable timer.
 //!
-//! The hook callback only asks `Hooks` what to do and queues the output; `SendInput`
-//! and process creation happen on an injector thread. That keeps the callback short
+//! The hook callbacks only ask `Hooks` what to do and queue the output; `SendInput`
+//! and process creation happen on an injector thread. That keeps the callbacks short
 //! (Windows silently drops slow hooks) and leaves the hook thread free to answer
-//! the hook while input is being injected.
+//! the hooks while input is being injected.
 //!
 //! The hook thread never blocks on the `Hooks` lock. The mouse hook waits for it
 //! briefly; if it stays busy, events pass, except releases of consumed buttons, and
-//! releases are fed later. When physical releases may never
-//! arrive (lock screen, secure desktop, session switch, an elevated window taking
-//! the focus, or the hook thread stalling) the consumed buttons are released on
-//! the engine's behalf. An Up the system waits for is never swallowed. A hook that
-//! seems to have been removed is reinstalled.
+//! releases are fed later. Keyboard autorepeats never reach `Hooks`. When physical
+//! releases may never arrive (lock screen, secure desktop, session switch) running
+//! macros are stopped and consumed buttons are released on the engine's behalf; an
+//! elevated window taking the focus or a hook-thread stall only releases buttons
+//! on the engine's behalf, so a Toggle macro keeps running (a stall keeps a passed
+//! button the system still reports down). An Up the system waits for is never swallowed unless
+//! a binding still holds the button. The mouse hook is reinstalled when it seems to
+//! have been removed; the keyboard hook exists while `Hooks::wants_keys()` is true
+//! or a consumed key waits for its Up.
 //!
 //! Limits:
-//! - Without admin rights the hook does not see input aimed at elevated windows, and
+//! - Without admin rights the hooks do not see input aimed at elevated windows, and
 //!   `SendInput` cannot reach them. Releases lost that way are sent again once the
 //!   focus is back on a window we can reach.
-//! - The hook sees every mouse, so `Hooks::wants_device` is never called and
-//!   [`Control::list_devices`] is empty.
+//! - Windows does not say which device sent a key, so a key trigger also fires from
+//!   the keyboard. The hooks see every mouse and keyboard, so `Hooks::wants_device`
+//!   is never called and [`Control::list_devices`] is empty.
 //! - A release that is sent again can lift a key the user is holding physically.
 //! - A burst of scroll is capped: see `output::MAX_WHEEL_PER_BATCH`.
-//! - Extra1..Extra3 have no Windows equivalent and are ignored on output.
+//! - Extra1..Extra11 have no Windows equivalent and are ignored on input and output.
 //! - `Spawn` runs `argv` without a shell, except that Windows runs a `.bat` or
 //!   `.cmd` `argv[0]` through `cmd.exe`, which interprets the arguments.
 
@@ -35,6 +40,7 @@ mod buttons;
 mod health;
 mod hook;
 mod inject;
+mod keys;
 mod map;
 mod output;
 mod session;
@@ -61,8 +67,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use self::health::{Fault, Health, Recovery, STALL, Sample};
-use self::hook::{MouseHook, State, StateGuard};
-use self::output::Message;
+use self::hook::{KeyboardHook, MouseHook, State, StateGuard};
+use self::output::{Batch, Message};
 use self::session::{EventHook, Priority, SessionWindow};
 use crate::{BackendStatus, Control, DeviceDescriptor, Hooks, PlatformError};
 
@@ -82,12 +88,32 @@ struct Shared {
 }
 
 impl Shared {
-    fn push(&self, events: Vec<OutputEvent>) {
-        if events.is_empty() {
+    fn push_input(&self, events: Vec<OutputEvent>) {
+        self.push_batch(Batch::input(events));
+    }
+
+    fn push_app(&self, events: Vec<OutputEvent>) {
+        self.push_batch(Batch::app(events));
+    }
+
+    fn push_inject(&self, events: Vec<OutputEvent>) {
+        self.push_batch(Batch::inject(events));
+    }
+
+    fn push_other(&self, events: Vec<OutputEvent>) {
+        self.push_batch(Batch::other(events));
+    }
+
+    fn push_tick(&self, events: Vec<OutputEvent>, due: Instant) {
+        self.push_batch(Batch::tick(events, due));
+    }
+
+    fn push_batch(&self, batch: Batch) {
+        if batch.events.is_empty() {
             return;
         }
         let mut held = lock(&self.held);
-        for event in &events {
+        for event in &batch.events {
             match *event {
                 OutputEvent::Button {
                     button,
@@ -98,15 +124,34 @@ impl Shared {
                 OutputEvent::Button { button, .. } => {
                     held.remove(&button);
                 }
+                OutputEvent::Key { key, pressed: true } => {
+                    held.insert(Button::Key(key));
+                }
+                OutputEvent::Key { key, .. } => {
+                    held.remove(&Button::Key(key));
+                }
                 _ => {}
             }
         }
         drop(held);
-        self.send(Message::Events(events));
+        self.send(Message::Events(batch));
     }
 
     fn output_holds(&self, button: Button) -> bool {
         lock(&self.held).contains(&button)
+    }
+
+    /// Whether our output holds the key whose virtual key is `vk`.
+    fn output_holds_vk(&self, vk: u16) -> bool {
+        lock(&self.held).iter().any(|button| match *button {
+            Button::Key(key) => map::output_vk(key) == vk,
+            _ => false,
+        })
+    }
+
+    /// The physical Up passed: whatever output held this button no longer does.
+    fn forget_held(&self, button: Button) {
+        lock(&self.held).remove(&button);
     }
 
     fn send(&self, message: Message) {
@@ -121,10 +166,13 @@ impl Shared {
 }
 
 impl Control for Shared {
-    fn refresh_devices(&self) {}
+    fn refresh_devices(&self) {
+        // The hook thread re-reads `wants_keys` when it wakes.
+        self.signal();
+    }
 
     fn inject(&self, events: Vec<OutputEvent>) {
-        self.push(events);
+        self.push_inject(events);
     }
 
     fn wake(&self) {
@@ -216,6 +264,7 @@ fn sample(state: &State) -> Option<Sample> {
 struct Recover<'a> {
     state: &'a State,
     mouse_hook: &'a mut MouseHook,
+    keyboard_hook: &'a mut Option<KeyboardHook>,
     session: &'a mut SessionWindow,
 }
 
@@ -234,8 +283,32 @@ impl Recovery for Recover<'_> {
         }
     }
 
+    fn install_keyboard_hook(&mut self) -> bool {
+        match KeyboardHook::install() {
+            Ok(hook) => {
+                if self.keyboard_hook.is_none() {
+                    self.state.keys.borrow_mut().reset();
+                }
+                log::debug!("keyboard hook installed");
+                *self.keyboard_hook = Some(hook);
+                true
+            }
+            Err(error) => {
+                log::warn!("cannot install the keyboard hook: {error}");
+                false
+            }
+        }
+    }
+
+    fn remove_keyboard_hook(&mut self) {
+        *self.keyboard_hook = None;
+        self.state.keys.borrow_mut().reset();
+        self.state.router.borrow_mut().remove_keyboard_hook();
+        self.state.shared.signal();
+    }
+
     fn release_buttons(&mut self) {
-        self.state.release_consumed();
+        self.state.release_stall();
     }
 
     fn register_session(&mut self) -> bool {
@@ -245,6 +318,7 @@ impl Recovery for Recover<'_> {
     fn warn(&mut self, fault: Fault, active: bool) {
         let text = match fault {
             Fault::Hook => "the mouse hook is missing; retrying",
+            Fault::Keyboard => "the keyboard hook is missing; retrying",
             Fault::Session => "cannot watch for the lock screen; a button held then may stay held",
         };
         let mut status = lock(&self.state.shared.status);
@@ -275,6 +349,12 @@ fn event_loop(
 
         let now = Instant::now();
         health.run(now, recover);
+        let wanted = state
+            .try_hooks()
+            .map(|locked| locked.hooks.wants_keys())
+            .unwrap_or_else(|| health.keyboard_wanted())
+            || state.router.borrow().has_consumed_key();
+        health.sync_keyboard(now, wanted, recover);
         if health.sample_due(now) {
             health.observe(now, sample(state), recover);
         }
@@ -294,12 +374,15 @@ fn event_loop(
             // Another thread has the lock: look again shortly, still pumping.
             None => wait = Duration::from_millis(1),
             Some(mut locked) => {
+                let stop = state.take_stop_macros(&mut locked);
+                state.shared.push_other(stop);
                 state.router.borrow_mut().drain(&mut locked);
                 let now = state.now();
                 match locked.hooks.next_deadline() {
                     Some(due) if due <= now => {
+                        let due_at = state.instant(due);
                         let output = locked.hooks.on_tick(now);
-                        state.shared.push(output);
+                        state.shared.push_tick(output, due_at);
                         state.retry();
                         continue;
                     }
@@ -407,9 +490,11 @@ pub fn run(
         }
     }
 
+    let mut keyboard_hook: Option<KeyboardHook> = None;
     let mut recover = Recover {
         state: &state,
         mouse_hook: &mut mouse_hook,
+        keyboard_hook: &mut keyboard_hook,
         session: &mut session,
     };
     event_loop(&state, &timer, &mut recover)

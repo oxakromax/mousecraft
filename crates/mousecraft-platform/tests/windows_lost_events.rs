@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mousecraft_core::{AppInfo, Disposition, InputEvent, OutputEvent, Timestamp, WheelAxis};
+use mousecraft_core::{
+    AppInfo, Button, Disposition, InputEvent, OutputEvent, Timestamp, WheelAxis,
+};
 use mousecraft_platform::{Control, DeviceDescriptor, Hooks, run};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::XBUTTON1;
@@ -17,6 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::XBUTTON1;
 struct Fake {
     buttons: usize,
     echo: bool,
+    stop_macros_calls: usize,
 }
 
 impl Hooks for Fake {
@@ -51,7 +54,11 @@ impl Hooks for Fake {
     }
 
     fn stop_macros(&mut self, _now: Timestamp) -> Vec<OutputEvent> {
-        Vec::new()
+        self.stop_macros_calls += 1;
+        vec![OutputEvent::Button {
+            button: Button::Left,
+            pressed: false,
+        }]
     }
 }
 
@@ -100,6 +107,7 @@ fn no_events_are_lost() {
         println!("backend injecting: {echo}; received {got} of 1000");
         received.push(got);
     }
+    assert_eq!(fake.lock().unwrap().stop_macros_calls, 0);
     control.shutdown();
     backend.join().unwrap().unwrap();
     assert_eq!(received, [1000, 1000]);

@@ -5,9 +5,10 @@ use std::ptr::null_mut;
 use mousecraft_core::{Button, InputEvent, Key, OutputEvent, WheelAxis};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, LLMHF_INJECTED, SM_SWAPBUTTON,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, LLKHF_INJECTED,
+    LLMHF_INJECTED, SM_SWAPBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    XBUTTON1, XBUTTON2,
 };
 
 use super::MOUSECRAFT_SIGNATURE;
@@ -15,6 +16,11 @@ use super::MOUSECRAFT_SIGNATURE;
 /// Injected by us (not merely injected: other programs' input is remapped too).
 pub(super) fn is_own_event(flags: u32, extra_info: usize) -> bool {
     flags & LLMHF_INJECTED != 0 && extra_info == MOUSECRAFT_SIGNATURE
+}
+
+/// The same for the keyboard hook, whose injected bit has another value.
+pub(super) fn is_own_keyboard_event(flags: u32, extra_info: usize) -> bool {
+    flags & LLKHF_INJECTED != 0 && extra_info == MOUSECRAFT_SIGNATURE
 }
 
 fn high_word(value: u32) -> u16 {
@@ -268,6 +274,16 @@ pub(super) fn button_is_down(button: Button) -> bool {
     button_vk(physical(button, buttons_swapped())).is_some_and(is_down)
 }
 
+/// Whether the system holds the virtual key of this keyboard event down.
+pub(super) fn key_is_down(vk: u16) -> bool {
+    is_down(vk as VIRTUAL_KEY)
+}
+
+/// The virtual key our output sends for `key`.
+pub(super) fn output_vk(key: Key) -> u16 {
+    key_code(key).vk
+}
+
 fn key_input(vk: VIRTUAL_KEY, scan: u16, extended: bool, pressed: bool) -> INPUT {
     let mut flags = 0;
     if extended {
@@ -389,6 +405,10 @@ mod tests {
         assert!(!is_own_event(LLMHF_INJECTED, 0));
         assert!(!is_own_event(0, MOUSECRAFT_SIGNATURE));
         assert!(!is_own_event(0, 0));
+        assert!(is_own_keyboard_event(LLKHF_INJECTED, MOUSECRAFT_SIGNATURE));
+        assert!(!is_own_keyboard_event(LLKHF_INJECTED, 0));
+        assert!(!is_own_keyboard_event(0, MOUSECRAFT_SIGNATURE));
+        assert!(!is_own_keyboard_event(LLMHF_INJECTED, MOUSECRAFT_SIGNATURE));
     }
 
     #[test]
@@ -455,8 +475,35 @@ mod tests {
         let left = mouse(button_input(Button::Left, true).unwrap());
         assert_eq!((left.dwFlags, left.mouseData), (MOUSEEVENTF_LEFTDOWN, 0));
         assert_eq!(left.dwExtraInfo, MOUSECRAFT_SIGNATURE);
-        assert!(button_input(Button::Extra1, true).is_none());
+        for button in [
+            Button::Extra1,
+            Button::Extra2,
+            Button::Extra3,
+            Button::Extra4,
+            Button::Extra5,
+            Button::Extra6,
+            Button::Extra7,
+            Button::Extra8,
+            Button::Extra9,
+            Button::Extra10,
+            Button::Extra11,
+        ] {
+            assert!(button_input(button, true).is_none());
+            assert!(button_input(button, false).is_none());
+        }
         assert!(button_input(Button::WheelUp, true).is_none());
+    }
+
+    #[test]
+    fn every_key_decodes_back_to_itself() {
+        for key in Key::ALL {
+            let code = key_code(key);
+            assert_eq!(
+                super::super::keys::decode(code.vk, code.extended, 0),
+                Some(key),
+                "{key:?}"
+            );
+        }
     }
 
     #[test]

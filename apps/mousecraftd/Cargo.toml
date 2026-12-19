@@ -17,3 +17,7 @@ ctrlc = { version = "3", features = ["termination"] }
 
 [dev-dependencies]
 interprocess = "2"
+
+[build-dependencies]
+# Embeds the icon into Windows executables; build.rs skips it on other targets.
+embed-resource = "3.0"
