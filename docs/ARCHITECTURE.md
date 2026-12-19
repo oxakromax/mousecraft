@@ -48,7 +48,9 @@ Fully specified in `crates/mousecraft-core/src/engine.rs`. Key decisions:
   triggers (`Button::Key`, `key_f13` in the config) for side buttons that send keyboard
   keys. A key trigger is an input only.
 - Macros (`Action::Sequence`) play once (`times` runs), while held, or as a toggle, with
-  `gap_ms` between runs and at least 10 ms between run starts, at most one run per call.
+  `gap_ms` between runs and at least 10 ms between run starts, at most one run per call;
+  a `Keys` chord has at most 16 distinct keys and a zero-delay run pauses before the next
+  step after 32 output events per call, resuming 2 ms later.
   Pause and a new config stop every macro; a toggle also stops on a profile change.
 - `Hooks::stop_macros` stops every macro and all scrolling. Backends call it when the
   session becomes inactive or locked and when a grabbed device disappears.
