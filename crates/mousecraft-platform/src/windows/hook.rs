@@ -149,7 +149,13 @@ impl State {
 
     /// A physical event from the keyboard hook.
     fn on_key(&self, vk: u16, extended: bool, scan_code: u32, up: bool) -> Disposition {
-        let action = self.keys.borrow_mut().event(vk, extended, scan_code, up);
+        // The callback runs before the asynchronous key state is updated, so a
+        // key already down here was held before this event (and before the hook).
+        let system_down = map::key_is_down(vk);
+        let action = self
+            .keys
+            .borrow_mut()
+            .event(vk, extended, scan_code, up, system_down);
         match action {
             KeyAction::Press(key) => self.on_input(InputEvent::ButtonDown(Button::Key(key))),
             KeyAction::Release(key) => {

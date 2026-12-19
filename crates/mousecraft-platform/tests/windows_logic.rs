@@ -792,22 +792,31 @@ fn keys_decode_extended_keys_and_ignore_keypad_duplicates() {
 fn altgr_ctrl_and_right_alt_never_become_key_triggers() {
     let mut keys = Keys::default();
     // AltGr arrives as a synthetic Left Ctrl (scan code bit 9 set) and Right Alt.
-    assert_eq!(keys.event(0xA2, false, 0x21D, false), KeyAction::Ignore);
-    assert_eq!(keys.event(0xA5, true, 0x38, false), KeyAction::Ignore);
+    assert_eq!(
+        keys.event(0xA2, false, 0x21D, false, false),
+        KeyAction::Ignore
+    );
+    assert_eq!(
+        keys.event(0xA5, true, 0x38, false, false),
+        KeyAction::Ignore
+    );
     // Typing the character still passes as an ordinary key.
     assert_eq!(
-        keys.event(0x45, false, 0x12, false),
+        keys.event(0x45, false, 0x12, false, false),
         KeyAction::Press(Key::E)
     );
-    assert_eq!(keys.event(0xA5, true, 0x38, true), KeyAction::Ignore);
-    assert_eq!(keys.event(0xA2, false, 0x21D, true), KeyAction::Ignore);
+    assert_eq!(keys.event(0xA5, true, 0x38, true, false), KeyAction::Ignore);
+    assert_eq!(
+        keys.event(0xA2, false, 0x21D, true, false),
+        KeyAction::Ignore
+    );
     // A real left Ctrl press is still a trigger.
     assert_eq!(
-        keys.event(0xA2, false, 0x1D, false),
+        keys.event(0xA2, false, 0x1D, false, false),
         KeyAction::Press(Key::Ctrl)
     );
     assert_eq!(
-        keys.event(0xA2, false, 0x1D, true),
+        keys.event(0xA2, false, 0x1D, true, false),
         KeyAction::Release(Key::Ctrl)
     );
 }
@@ -816,15 +825,15 @@ fn altgr_ctrl_and_right_alt_never_become_key_triggers() {
 fn autorepeat_is_classified_and_never_fed_to_the_engine() {
     let mut keys = Keys::default();
     assert_eq!(
-        keys.event(0x7C, false, 0, false),
+        keys.event(0x7C, false, 0, false, false),
         KeyAction::Press(Key::F13)
     );
     assert_eq!(
-        keys.event(0x7C, false, 0, false),
+        keys.event(0x7C, false, 0, false, false),
         KeyAction::Repeat(Key::F13)
     );
     assert_eq!(
-        keys.event(0x7C, false, 0, true),
+        keys.event(0x7C, false, 0, true, false),
         KeyAction::Release(Key::F13)
     );
 
@@ -933,7 +942,9 @@ impl World {
     }
 
     fn key(&mut self, vk: u16, scan: u32, up: bool) -> Disposition {
-        match self.keys.event(vk, false, scan, up) {
+        let system_down =
+            keys::decode(vk, false, scan).is_some_and(|key| self.down.contains(&Button::Key(key)));
+        match self.keys.event(vk, false, scan, up, system_down) {
             KeyAction::Press(k) => self.input(ButtonDown(Button::Key(k))),
             KeyAction::Release(k) => self.input(ButtonUp(Button::Key(k))),
             KeyAction::Repeat(k) => {
@@ -1163,4 +1174,18 @@ fn repeats_stay_swallowed_after_a_forced_release() {
         Consume,
         "the autorepeat reached the application"
     );
+}
+
+#[test]
+fn a_key_already_down_when_the_hook_installs_is_a_passed_repeat() {
+    let mut w = World::new(bind(&[(F13, tap(Key::A))]));
+    w.down.insert(F13); // pressed before the hook existed: the system has it down
+    assert_eq!(w.key(VK_F13, 0x64, false), Pass);
+    assert_eq!(w.core.out, []);
+    assert!(
+        !w.seen.contains(&(Button::Key(Key::A), true)),
+        "a binding ran: {:?}",
+        w.seen
+    );
+    assert_eq!(w.key(VK_F13, 0x64, true), Pass);
 }

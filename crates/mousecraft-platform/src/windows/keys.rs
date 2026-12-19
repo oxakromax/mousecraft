@@ -233,8 +233,18 @@ pub(super) struct Keys {
 }
 
 impl Keys {
-    /// Classify one keyboard hook event.
-    pub fn event(&mut self, vk: u16, extended: bool, scan_code: u32, up: bool) -> KeyAction {
+    /// Classify one keyboard hook event. `system_down` is `GetAsyncKeyState` for
+    /// the event's virtual key before the callback updates it (the docs say the
+    /// callback runs before the asynchronous state changes): a key already held
+    /// when the hook is installed arrives as a repeat, not a press.
+    pub fn event(
+        &mut self,
+        vk: u16,
+        extended: bool,
+        scan_code: u32,
+        up: bool,
+        system_down: bool,
+    ) -> KeyAction {
         if scan_code & SYNTHETIC_SCAN != 0
             && matches!(
                 vk,
@@ -265,7 +275,7 @@ impl Keys {
             };
             let held = self.down.values().any(|&other| other == key);
             self.down.insert(id, key);
-            if held {
+            if system_down || held {
                 KeyAction::Repeat(key)
             } else {
                 KeyAction::Press(key)
