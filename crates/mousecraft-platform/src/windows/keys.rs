@@ -256,18 +256,29 @@ fn physical(vk: u16, extended: bool, scan_code: u32) -> Physical {
     }
 }
 
+/// Windows' longest keyboard repeat delay is about 1 s (`SPI_GETKEYBOARDDELAY`);
+/// a Down more than 2 s after the last one is a new press after a lost Up.
+const REPEAT_GAP_MS: u32 = 2_000;
+
+#[derive(Debug, Clone, Copy)]
+struct HeldKey {
+    key: Key,
+    last_down: u32,
+}
+
 /// Which physical keys this hook has already seen go down, and the trigger each
 /// press resolved to.
 #[derive(Debug, Default)]
 pub(super) struct Keys {
-    down: BTreeMap<Physical, Key>,
+    down: BTreeMap<Physical, HeldKey>,
 }
 
 impl Keys {
     /// Classify one keyboard hook event. `system_down` is `GetAsyncKeyState` for
     /// the event's virtual key before the callback updates it (the docs say the
     /// callback runs before the asynchronous state changes): a key already held
-    /// when the hook is installed arrives as a repeat, not a press.
+    /// when the hook is installed arrives as a repeat, not a press. `time` is
+    /// `KBDLLHOOKSTRUCT.time`, wrapping milliseconds.
     pub fn event(
         &mut self,
         vk: u16,
@@ -275,6 +286,7 @@ impl Keys {
         scan_code: u32,
         up: bool,
         system_down: bool,
+        time: u32,
     ) -> KeyAction {
         if vk == VK_PACKET {
             return KeyAction::Ignore;
@@ -290,25 +302,48 @@ impl Keys {
         let id = physical(vk, extended, scan_code);
         if up {
             let key = match self.down.remove(&id) {
-                Some(key) => key,
+                Some(held) => held.key,
                 None => match decode(vk, extended, scan_code) {
                     Some(key) => key,
                     None => return KeyAction::Ignore,
                 },
             };
-            if self.down.values().any(|&held| held == key) {
+            if self.down.values().any(|held| held.key == key) {
                 KeyAction::Repeat(key)
             } else {
                 KeyAction::Release(key)
             }
-        } else if let Some(&key) = self.down.get(&id) {
-            KeyAction::Repeat(key)
+        } else if self.down.contains_key(&id) {
+            let elapsed = time.wrapping_sub(self.down[&id].last_down);
+            if elapsed > REPEAT_GAP_MS {
+                let key = decode(vk, extended, scan_code).unwrap_or(self.down[&id].key);
+                self.down.insert(
+                    id,
+                    HeldKey {
+                        key,
+                        last_down: time,
+                    },
+                );
+                KeyAction::Press(key)
+            } else {
+                let key = self.down[&id].key;
+                if let Some(held) = self.down.get_mut(&id) {
+                    held.last_down = time;
+                }
+                KeyAction::Repeat(key)
+            }
         } else {
             let Some(key) = decode(vk, extended, scan_code) else {
                 return KeyAction::Ignore;
             };
-            let held = self.down.values().any(|&other| other == key);
-            self.down.insert(id, key);
+            let held = self.down.values().any(|other| other.key == key);
+            self.down.insert(
+                id,
+                HeldKey {
+                    key,
+                    last_down: time,
+                },
+            );
             if system_down || held {
                 KeyAction::Repeat(key)
             } else {

@@ -154,7 +154,7 @@ impl State {
     }
 
     /// A physical event from the keyboard hook.
-    fn on_key(&self, vk: u16, extended: bool, scan_code: u32, up: bool) -> Disposition {
+    fn on_key(&self, vk: u16, extended: bool, scan_code: u32, up: bool, time: u32) -> Disposition {
         // The callback runs before the asynchronous key state is updated, so a
         // key already down here was held before this event (and before the hook),
         // except when our own injected output is what holds it.
@@ -164,7 +164,7 @@ impl State {
         let action = self
             .keys
             .borrow_mut()
-            .event(vk, extended, scan_code, up, system_down);
+            .event(vk, extended, scan_code, up, system_down, time);
         let up_passes = up && pass_up(map::key_is_down(vk), self.shared.output_holds_vk(vk));
         match action {
             KeyAction::Press(key) => self.on_input(InputEvent::ButtonDown(Button::Key(key))),
@@ -353,8 +353,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if up || down {
                 let extended = data.flags & LLKHF_EXTENDED != 0;
                 let disposition = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    current_state()
-                        .map(|state| state.on_key(data.vkCode as u16, extended, data.scanCode, up))
+                    current_state().map(|state| {
+                        state.on_key(data.vkCode as u16, extended, data.scanCode, up, data.time)
+                    })
                 }));
                 if matches!(disposition, Ok(Some(Disposition::Consume))) {
                     return 1;

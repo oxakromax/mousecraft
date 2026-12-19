@@ -793,30 +793,33 @@ fn altgr_ctrl_and_right_alt_never_become_key_triggers() {
     let mut keys = Keys::default();
     // AltGr arrives as a synthetic Left Ctrl (scan code bit 9 set) and Right Alt.
     assert_eq!(
-        keys.event(0xA2, false, 0x21D, false, false),
+        keys.event(0xA2, false, 0x21D, false, false, 0),
         KeyAction::Ignore
     );
     assert_eq!(
-        keys.event(0xA5, true, 0x38, false, false),
+        keys.event(0xA5, true, 0x38, false, false, 0),
         KeyAction::Ignore
     );
     // Typing the character still passes as an ordinary key.
     assert_eq!(
-        keys.event(0x45, false, 0x12, false, false),
+        keys.event(0x45, false, 0x12, false, false, 0),
         KeyAction::Press(Key::E)
     );
-    assert_eq!(keys.event(0xA5, true, 0x38, true, false), KeyAction::Ignore);
     assert_eq!(
-        keys.event(0xA2, false, 0x21D, true, false),
+        keys.event(0xA5, true, 0x38, true, false, 0),
+        KeyAction::Ignore
+    );
+    assert_eq!(
+        keys.event(0xA2, false, 0x21D, true, false, 0),
         KeyAction::Ignore
     );
     // A real left Ctrl press is still a trigger.
     assert_eq!(
-        keys.event(0xA2, false, 0x1D, false, false),
+        keys.event(0xA2, false, 0x1D, false, false, 0),
         KeyAction::Press(Key::Ctrl)
     );
     assert_eq!(
-        keys.event(0xA2, false, 0x1D, true, false),
+        keys.event(0xA2, false, 0x1D, true, false, 0),
         KeyAction::Release(Key::Ctrl)
     );
 }
@@ -825,15 +828,15 @@ fn altgr_ctrl_and_right_alt_never_become_key_triggers() {
 fn autorepeat_is_classified_and_never_fed_to_the_engine() {
     let mut keys = Keys::default();
     assert_eq!(
-        keys.event(0x7C, false, 0, false, false),
+        keys.event(0x7C, false, 0, false, false, 0),
         KeyAction::Press(Key::F13)
     );
     assert_eq!(
-        keys.event(0x7C, false, 0, false, false),
+        keys.event(0x7C, false, 0, false, false, 0),
         KeyAction::Repeat(Key::F13)
     );
     assert_eq!(
-        keys.event(0x7C, false, 0, true, false),
+        keys.event(0x7C, false, 0, true, false, 0),
         KeyAction::Release(Key::F13)
     );
 
@@ -916,6 +919,7 @@ struct World {
     ran: Vec<(Key, bool)>,
     busy: bool,
     hook: bool,
+    time: u32,
 }
 
 impl World {
@@ -932,7 +936,12 @@ impl World {
             ran: Vec::new(),
             busy: false,
             hook: true,
+            time: 0,
         }
+    }
+
+    fn advance(&mut self, ms: u32) {
+        self.time = self.time.wrapping_add(ms);
     }
 
     fn flush(&mut self) {
@@ -1009,7 +1018,7 @@ impl World {
         let decoded = keys::decode(vk, ext, scan);
         let own_output = decoded.is_some_and(|key| self.held.contains(&Button::Key(key)));
         let system_down = keys::held_before(self.os.contains(&vk), own_output);
-        let action = self.keys.event(vk, ext, scan, up, system_down);
+        let action = self.keys.event(vk, ext, scan, up, system_down, self.time);
         let output_holds_vk = self.held.iter().any(|button| match *button {
             Button::Key(key) => out_vk(key) == vk,
             _ => false,
@@ -1555,12 +1564,12 @@ fn a_passed_physical_up_clears_the_output_hold() {
 fn keys_reset_forgets_held_physical_keys() {
     let mut keys = Keys::default();
     assert_eq!(
-        keys.event(0x7C, false, 0, false, false),
+        keys.event(0x7C, false, 0, false, false, 0),
         KeyAction::Press(Key::F13)
     );
     keys.reset();
     assert_eq!(
-        keys.event(0x7C, false, 0, false, false),
+        keys.event(0x7C, false, 0, false, false, 0),
         KeyAction::Press(Key::F13),
         "a reset key still repeated"
     );
@@ -2031,4 +2040,50 @@ fn letters_and_digits_decode_by_virtual_key_not_punctuation_scan() {
     assert_eq!(keys::decode(0x56, false, 0x2B), Some(Key::V));
     assert_eq!(keys::decode(0x5A, false, 0x33), Some(Key::Z));
     assert_eq!(keys::decode(0x31, false, 0x27), Some(Key::Digit1));
+}
+
+#[test]
+fn a_new_press_after_a_lost_up_in_a_stall_runs() {
+    let mut w = World::new(bind(&[(F13, tap(Key::A))]));
+    w.down(PHYS_F13);
+    w.stall(); // the hook timed out on the Up: it was never called
+    w.ran.clear();
+    w.advance(2001);
+    w.down(PHYS_F13);
+    assert_eq!(w.ran.len(), 2, "the press was swallowed and nothing ran");
+}
+
+#[test]
+fn an_unbound_key_after_a_lost_up_is_not_eaten() {
+    let mut w = World::new(bind(&[(F13, tap(Key::A))]));
+    w.down(PHYS_F13); // its Up is lost without a detected stall
+    w.set_config(mousecraft_core::Config::default());
+    assert!(w.hook, "kept for the Up");
+    w.advance(2001);
+    assert_eq!(w.down(PHYS_F13), Pass, "an unbound key was eaten");
+}
+
+#[test]
+fn a_down_after_the_wrapping_time_counter_is_a_new_press() {
+    let mut keys = Keys::default();
+    let start = u32::MAX - 999;
+    assert_eq!(
+        keys.event(0x7C, false, 0x64, false, false, start),
+        KeyAction::Press(Key::F13)
+    );
+    // 1500 ms later across the wrap: still a repeat.
+    assert_eq!(
+        keys.event(0x7C, false, 0x64, false, false, 500),
+        KeyAction::Repeat(Key::F13)
+    );
+    // Exactly 2000 ms after the last Down: still a repeat.
+    assert_eq!(
+        keys.event(0x7C, false, 0x64, false, false, 2500),
+        KeyAction::Repeat(Key::F13)
+    );
+    // 2001 ms after the last Down: a new press.
+    assert_eq!(
+        keys.event(0x7C, false, 0x64, false, false, 4501),
+        KeyAction::Press(Key::F13)
+    );
 }
