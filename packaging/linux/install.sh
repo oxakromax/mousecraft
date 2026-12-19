@@ -102,7 +102,9 @@ if [ "$new_rule" = 1 ]; then
     sudo install -m 0644 "$here/70-mousecraft.rules" "$rule"
     sudo modprobe uinput || true
     sudo udevadm control --reload-rules
-    sudo udevadm trigger --action=change --subsystem-match=input --property-match=ID_INPUT_MOUSE=1
+    # Mice, and the keyboard nodes that some gaming mice have.
+    sudo udevadm trigger --action=change --subsystem-match=input \
+        --property-match=ID_INPUT_MOUSE=1 --property-match=ID_INPUT_KEYBOARD=1
     sudo udevadm trigger --action=change --sysname-match=uinput
     sudo udevadm settle
 fi
