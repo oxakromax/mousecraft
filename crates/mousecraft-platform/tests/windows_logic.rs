@@ -982,10 +982,6 @@ impl World {
         self.release_all();
         self.keys.reset();
     }
-
-    fn remove_keyboard_hook(&mut self) {
-        self.keys.reset();
-    }
 }
 
 fn bind(bindings: &[(Button, mousecraft_core::Action)]) -> mousecraft_core::Config {
@@ -1009,6 +1005,12 @@ fn hold(key: Key) -> mousecraft_core::Action {
     mousecraft_core::Action::Keys {
         keys: vec![key],
         mode: mousecraft_core::config::KeyMode::Hold,
+    }
+}
+
+fn left() -> mousecraft_core::Action {
+    mousecraft_core::Action::Button {
+        button: Button::Left,
     }
 }
 
@@ -1188,4 +1190,103 @@ fn a_key_already_down_when_the_hook_installs_is_a_passed_repeat() {
         w.seen
     );
     assert_eq!(w.key(VK_F13, 0x64, true), Pass);
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// Random sequences with the real engine. `faults` adds busy locks and forced releases.
+fn fuzz(faults: bool, check_early: bool) {
+    const SEEDS: u64 = 10_000;
+    let buttons = [
+        Button::Left,
+        Button::Right,
+        Button::Back,
+        Button::Forward,
+        Button::Middle,
+    ];
+    for seed in 1..=SEEDS {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut w = World::new(bind(&[
+            (Button::Back, left()),
+            (Button::Forward, left()),
+            (
+                Button::Middle,
+                mousecraft_core::Action::Button {
+                    button: Button::Right,
+                },
+            ),
+            (F13, tap(Key::A)),
+        ]));
+        let mut phys: BTreeSet<Button> = BTreeSet::new();
+        let mut trace = Vec::new();
+        for _ in 0..30 {
+            w.busy = faults && rng.below(5) == 0;
+            match rng.below(if faults { 12 } else { 10 }) {
+                0..=9 => {
+                    let b = buttons[rng.below(5) as usize];
+                    if phys.remove(&b) {
+                        trace.push(format!("up {b:?} busy={}", w.busy));
+                        w.input(ButtonUp(b));
+                    } else {
+                        phys.insert(b);
+                        trace.push(format!("down {b:?} busy={}", w.busy));
+                        w.input(ButtonDown(b));
+                    }
+                }
+                _ => {
+                    trace.push("release_all".into());
+                    w.release_all();
+                }
+            }
+            if check_early {
+                let want = [Button::Left, Button::Back, Button::Forward]
+                    .iter()
+                    .any(|b| phys.contains(b));
+                assert_eq!(
+                    w.down.contains(&Button::Left),
+                    want,
+                    "seed {seed}: {trace:#?}"
+                );
+                let want = [Button::Right, Button::Middle]
+                    .iter()
+                    .any(|b| phys.contains(b));
+                assert_eq!(
+                    w.down.contains(&Button::Right),
+                    want,
+                    "seed {seed}: {trace:#?}"
+                );
+            }
+        }
+        w.busy = false;
+        for b in phys {
+            trace.push(format!("up {b:?}"));
+            w.input(ButtonUp(b));
+        }
+        w.router.drain(&mut w.core);
+        w.flush();
+        assert!(
+            w.down.is_empty(),
+            "seed {seed}: stuck {:?}: {trace:#?}",
+            w.down
+        );
+    }
+}
+
+#[test]
+fn random_sequences_without_faults_match_the_expected_button_state() {
+    fuzz(false, true);
+}
+
+#[test]
+fn random_sequences_with_faults_never_leave_a_button_stuck() {
+    fuzz(true, false);
 }
