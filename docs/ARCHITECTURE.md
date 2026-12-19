@@ -97,7 +97,9 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
 - **Extra buttons.** Codes `0x118`..`0x11f` are `Extra4`..`Extra11`; every clone has them.
 - **Key triggers.** While `wants_keys` (read at each reconcile, so keys cost no lock without
   it), an `EV_KEY` press of a code that has a `Key` becomes `ButtonDown(Button::Key)`. The
-  release goes where its press went, whatever `wants_keys` says by then. Autorepeat is
+  release goes where its press went, whatever `wants_keys` says by then. A release whose press
+  was forwarded (`Pass`) is always forwarded too, whatever `on_input` answers; the engine
+  still receives the release. Autorepeat is
   dropped after a consumed press and forwarded otherwise; it never reaches the engine. Left
   and right modifiers are one trigger, down while either is held on a device, so the engine
   sees one press and one release, and both codes share the first press's disposition. Other
@@ -107,11 +109,15 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   virtual (even with `MOUSECRAFT_ALLOW_VIRTUAL`). `DeviceDescriptor::is_key_node` marks
   it; other keyboards are ignored. It is grabbed when `wants_device` says so, once all its
   keys are up, and when no longer wanted it is ungrabbed once they are up again. It has
-  its own clone (LEDs are not forwarded back). Outputs its events cause go to the mouse
-  that acted last, or to its own clone if no mouse is grabbed. Windows does not install a
-  keyboard hook yet.
+  its own clone (LEDs are not forwarded back). Outputs its events cause go to the last mouse
+  node that sent any button or wheel event (consumed or passed), or to its own clone if no
+  mouse is grabbed; if that mouse is gone, the main mouse fallback applies. Windows does not
+  install a keyboard hook yet.
 - **Release.** A button or key is released on the source device's clone if that clone holds
-  it, otherwise on the clone that does. When the logind session becomes inactive the queue is
+  it, otherwise on the clone that does, otherwise the last mouse / primary fallback. The
+  engine counts holders across all mice, so one release ends the button for every clone: any
+  other clone that still has it down releases it too, unless its own mouse holds it. When the
+  logind session becomes inactive the queue is
   drained, every macro is stopped (`Hooks::stop_macros`) and everything held is released before
   ungrabbing. When `LockedHint` becomes true, every macro is stopped and its releases are drained
   while devices stay grabbed. A grabbed device that disappears also stops every macro. After

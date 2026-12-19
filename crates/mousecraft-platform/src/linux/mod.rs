@@ -42,9 +42,9 @@ use crate::{BackendStatus, Control, DeviceDescriptor, Hooks, PlatformError};
 use device::{Candidate, DeviceIdentity, Host, OutputSink, Source, SystemHost};
 use output::{OutputFramer, OutputRouter, OutputTarget, RoutedEvent};
 use translate::{
-    Backoff, Eligibility, FrameSplitter, WheelRole, button_from_evdev, classic_wheel_delta,
-    classify_wheel_events, device_eligibility, hi_res_rel, is_own_virtual_name, is_syn_report,
-    key_from_evdev,
+    Backoff, Eligibility, FrameSplitter, WheelRole, button_from_evdev, button_to_evdev,
+    classic_wheel_delta, classify_wheel_events, device_eligibility, hi_res_rel,
+    is_own_virtual_name, is_syn_report, key_from_evdev,
 };
 
 const INPUT_DIR: &str = "/dev/input";
@@ -93,7 +93,8 @@ fn lock_state(shared: &Shared) -> MutexGuard<'_, SharedState> {
 enum Queued {
     /// An original event to write to the clone of the device it came from.
     Passed { device: u64, event: InputEvent },
-    /// Following outputs without an origin belong to this device.
+    /// A mouse node sent a button or wheel event; following outputs without an
+    /// origin belong to it.
     Action(u64),
     Output {
         event: OutputEvent,
@@ -537,6 +538,30 @@ impl Backend {
         self.devices.iter().position(|d| d.id == id)
     }
 
+    fn clone_holding(&self, code: u16) -> Option<u64> {
+        self.devices
+            .iter()
+            .find(|d| d.clone.down.contains(&code))
+            .map(|d| d.id)
+    }
+
+    /// Release `code` on every clone but `released`'s. The engine counts the holders of a
+    /// button across all mice and reports one release, while each clone has its own state:
+    /// a remap on one mouse and a click on another can leave the button down on both. A
+    /// clone whose own mouse still holds the button keeps it until that mouse lets go.
+    fn release_other_clones(&mut self, released: u64, code: u16) {
+        let stale: Vec<u64> = self
+            .devices
+            .iter()
+            .filter(|d| d.id != released && d.clone.down.contains(&code) && !d.down.contains(&code))
+            .map(|d| d.id)
+            .collect();
+        for id in stale {
+            let release = InputEvent::new(EventType::KEY.0, code, 0);
+            self.emit_framed(OutputTarget::Mouse(id), release);
+        }
+    }
+
     fn ensure_keyboard(&mut self) {
         if self.keyboard.is_some() {
             return;
@@ -886,12 +911,24 @@ impl Backend {
         input: McInput,
         originals: &[InputEvent],
     ) -> Disposition {
+        self.call_on_input_forwarding(device, input, originals, false)
+    }
+
+    /// Like [`Self::call_on_input`]; with `always_forward` the originals are queued
+    /// as passed even when `on_input` consumes them.
+    fn call_on_input_forwarding(
+        &mut self,
+        device: u64,
+        input: McInput,
+        originals: &[InputEvent],
+        always_forward: bool,
+    ) -> Disposition {
         let mut hooks = lock_hooks(&self.hooks);
         let now = now_timestamp();
         let (disposition, outputs) = hooks.on_input(input, now);
         let deadline = hooks.next_deadline();
         let mut state = lock_state(&self.shared);
-        if disposition == Disposition::Pass {
+        if always_forward || disposition == Disposition::Pass {
             state
                 .queue
                 .extend(originals.iter().map(|event| Queued::Passed {
@@ -905,12 +942,6 @@ impl Backend {
             .iter()
             .any(|d| d.id == device && !d.desc.is_key_node)
             .then_some(device);
-        if let Some(device) = origin
-            && (!outputs.is_empty()
-                || (disposition == Disposition::Consume && deadline != self.deadline))
-        {
-            state.queue.push_back(Queued::Action(device));
-        }
         state
             .queue
             .extend(outputs.into_iter().map(|event| Queued::Output {
@@ -940,6 +971,12 @@ impl Backend {
             match item {
                 Queued::Passed { device, event } => {
                     self.emit_framed(OutputTarget::Mouse(device), event);
+                    if event.event_type() == EventType::KEY
+                        && event.value() == 0
+                        && button_from_evdev(event.code()).is_some()
+                    {
+                        self.release_other_clones(device, event.code());
+                    }
                 }
                 Queued::Action(device) => self.router.note_action(device),
                 Queued::Output {
@@ -947,8 +984,23 @@ impl Backend {
                     ..
                 } => spawn::spawn_detached(argv),
                 Queued::Output { event, source } => {
-                    for RoutedEvent { target, event } in self.router.route(event, source) {
+                    let clone_holder = match &event {
+                        OutputEvent::Button {
+                            button,
+                            pressed: false,
+                        } => button_to_evdev(*button).and_then(|code| self.clone_holding(code.0)),
+                        _ => None,
+                    };
+                    for RoutedEvent { target, event } in
+                        self.router.route_with_holder(event, source, clone_holder)
+                    {
                         self.emit_framed(target, event);
+                        if let OutputTarget::Mouse(device) = target
+                            && event.event_type() == EventType::KEY
+                            && event.value() == 0
+                        {
+                            self.release_other_clones(device, event.code());
+                        }
                     }
                 }
             }
@@ -1013,7 +1065,13 @@ impl Backend {
                 .filter(|(_, (k, d))| *k == key && *d == Disposition::Pass)
                 .map(|(code, _)| InputEvent::new(EventType::KEY.0, *code, 0))
                 .collect();
-            self.call_on_input(id, McInput::ButtonUp(Button::Key(key)), &originals);
+            let forward = !originals.is_empty();
+            self.call_on_input_forwarding(
+                id,
+                McInput::ButtonUp(Button::Key(key)),
+                &originals,
+                forward,
+            );
         }
         self.drain_queue();
     }
@@ -1370,6 +1428,13 @@ impl Backend {
         let id = self.devices[idx].id;
         let source_hi = self.devices[idx].source_hi;
         let roles = classify_wheel_events(&frame);
+        let note_action = !self.devices[idx].desc.is_key_node
+            && frame.iter().zip(&roles).any(|(event, role)| {
+                event.event_type() == EventType::KEY || !matches!(role, WheelRole::Other)
+            });
+        if note_action {
+            lock_state(&self.shared).queue.push_back(Queued::Action(id));
+        }
         let mut hi_disposition: [Option<Disposition>; 2] = [None, None];
         let mut deferred_low: Vec<(InputEvent, WheelAxis)> = Vec::new();
 
@@ -1464,7 +1529,12 @@ impl Backend {
             (0, Some((key, disposition))) => {
                 self.devices[idx].triggers.remove(&code);
                 if !self.devices[idx].triggers.values().any(|(k, _)| *k == key) {
-                    self.call_on_input(id, McInput::ButtonUp(Button::Key(key)), &[event]);
+                    self.call_on_input_forwarding(
+                        id,
+                        McInput::ButtonUp(Button::Key(key)),
+                        &[event],
+                        disposition == Disposition::Pass,
+                    );
                 } else if disposition == Disposition::Pass {
                     self.pass(id, event);
                 }
