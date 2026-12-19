@@ -220,6 +220,12 @@ pub(super) fn held_before(raw_down: bool, own_output: bool) -> bool {
     raw_down && !own_output
 }
 
+/// A physical Up passes when the system holds the event's own virtual key down
+/// and our output does not hold that same virtual key.
+pub(super) fn pass_up(system_down: bool, output_holds_vk: bool) -> bool {
+    system_down && !output_holds_vk
+}
+
 /// A physical key: scan code and extended flag, or the virtual key when the
 /// scan code is unavailable (0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

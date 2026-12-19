@@ -141,6 +141,14 @@ impl Shared {
         lock(&self.held).contains(&button)
     }
 
+    /// Whether our output holds the key whose virtual key is `vk`.
+    fn output_holds_vk(&self, vk: u16) -> bool {
+        lock(&self.held).iter().any(|button| match *button {
+            Button::Key(key) => map::output_vk(key) == vk,
+            _ => false,
+        })
+    }
+
     /// The physical Up passed: whatever output held this button no longer does.
     fn forget_held(&self, button: Button) {
         lock(&self.held).remove(&button);

@@ -872,16 +872,51 @@ fn only_higher_or_unreadable_processes_are_out_of_reach() {
 const VK_F13: u16 = 0x7C;
 const F13: Button = Button::Key(Key::F13);
 
+/// (vk, extended, scan code)
+type Phys = (u16, bool, u32);
+const LSHIFT: Phys = (0xA0, false, 0x2A);
+const RSHIFT: Phys = (0xA1, true, 0x36);
+const LCTRL: Phys = (0xA2, false, 0x1D);
+const RCTRL: Phys = (0xA3, true, 0x1D);
+const LWIN: Phys = (0x5B, true, 0x5B);
+const RWIN: Phys = (0x5C, true, 0x5C);
+const W: Phys = (0x57, false, 0x11);
+const Q: Phys = (0x51, false, 0x10);
+const PHYS_F13: Phys = (0x7C, false, 0x64);
+const ENYE: Phys = (0xC0, false, 0x27);
+const PRTSC: Phys = (0x2C, true, 0x37);
+const ALT_PRTSC: Phys = (0x2C, false, 0x54);
+
+/// The virtual key `map::key_code` sends.
+fn out_vk(key: Key) -> u16 {
+    match key {
+        Key::Shift => 0xA0,
+        Key::Ctrl => 0xA2,
+        Key::Super => 0x5B,
+        Key::A => 0x41,
+        Key::B => 0x42,
+        Key::W => 0x57,
+        _ => panic!("{key:?}"),
+    }
+}
+
 /// `hook::State` and the system, with the inputs/apps mirrored for key tests.
 struct World {
     core: RealCore,
     router: Router,
     keys: Keys,
+    /// GetAsyncKeyState, per virtual key.
+    os: BTreeSet<u16>,
+    /// Applications' down state.
     down: BTreeSet<Button>,
-    output: BTreeSet<Button>,
+    /// Shared::held
+    held: BTreeSet<Button>,
     /// What applications get: (button, pressed).
     seen: Vec<(Button, bool)>,
+    /// Output key events: (key, pressed).
+    ran: Vec<(Key, bool)>,
     busy: bool,
+    hook: bool,
 }
 
 impl World {
@@ -891,26 +926,40 @@ impl World {
             core: RealCore::new(config),
             router: Router::default(),
             keys: Keys::default(),
+            os: BTreeSet::new(),
             down: BTreeSet::new(),
-            output: BTreeSet::new(),
+            held: BTreeSet::new(),
             seen: Vec::new(),
+            ran: Vec::new(),
             busy: false,
+            hook: true,
         }
     }
 
     fn flush(&mut self) {
         for event in std::mem::take(&mut self.core.out) {
-            let (button, pressed) = match event {
-                OutputEvent::Button { button, pressed } => (button, pressed),
-                OutputEvent::Key { key, pressed } => (Button::Key(key), pressed),
-                _ => continue,
-            };
-            if pressed {
-                self.output.insert(button);
-            } else {
-                self.output.remove(&button);
+            match event {
+                OutputEvent::Button { button, pressed } => {
+                    if pressed {
+                        self.held.insert(button);
+                    } else {
+                        self.held.remove(&button);
+                    }
+                    self.deliver(button, pressed);
+                }
+                OutputEvent::Key { key, pressed } => {
+                    self.ran.push((key, pressed));
+                    if pressed {
+                        self.held.insert(Button::Key(key));
+                        self.os.insert(out_vk(key));
+                    } else {
+                        self.held.remove(&Button::Key(key));
+                        self.os.remove(&out_vk(key));
+                    }
+                    self.deliver(Button::Key(key), pressed);
+                }
+                _ => {}
             }
-            self.deliver(button, pressed);
         }
     }
 
@@ -923,20 +972,24 @@ impl World {
         self.seen.push((button, pressed));
     }
 
-    fn input(&mut self, event: InputEvent) -> Disposition {
-        let os_down = match event {
-            ButtonUp(b) => !self.output.contains(&b) && self.down.contains(&b),
-            _ => false,
-        };
+    fn apply(&mut self, vk: u16, up: bool) {
+        if up {
+            self.os.remove(&vk);
+        } else {
+            self.os.insert(vk);
+        }
+    }
+
+    fn route(&mut self, event: InputEvent, os_down: bool) -> Disposition {
         let core = (!self.busy).then_some(&mut self.core as &mut dyn Core);
         let disposition = self.router.handle(event, core, os_down);
         if disposition == Pass {
+            if let ButtonUp(button) = event {
+                self.held.remove(&button);
+            }
             match event {
-                ButtonDown(b) => self.deliver(b, true),
-                ButtonUp(b) => {
-                    self.output.remove(&b);
-                    self.deliver(b, false);
-                }
+                ButtonDown(button) => self.deliver(button, true),
+                ButtonUp(button) => self.deliver(button, false),
                 _ => {}
             }
         }
@@ -944,23 +997,62 @@ impl World {
         disposition
     }
 
-    fn key(&mut self, vk: u16, scan: u32, up: bool) -> Disposition {
-        let decoded = keys::decode(vk, false, scan);
-        let raw_down = decoded.is_some_and(|key| self.down.contains(&Button::Key(key)));
-        let own_output = decoded.is_some_and(|key| self.output.contains(&Button::Key(key)));
-        let system_down = keys::held_before(raw_down, own_output);
-        match self.keys.event(vk, false, scan, up, system_down) {
-            KeyAction::Press(k) => self.input(ButtonDown(Button::Key(k))),
-            KeyAction::Release(k) => self.input(ButtonUp(Button::Key(k))),
-            KeyAction::Repeat(k) => {
-                let d = self.router.repeat(Button::Key(k));
+    fn input(&mut self, event: InputEvent) -> Disposition {
+        let os_down = match event {
+            ButtonUp(b) => !self.held.contains(&b) && self.down.contains(&b),
+            _ => false,
+        };
+        self.route(event, os_down)
+    }
+
+    /// `State::on_key`.
+    fn on_key(&mut self, (vk, ext, scan): Phys, up: bool) -> Disposition {
+        let decoded = keys::decode(vk, ext, scan);
+        let own_output = decoded.is_some_and(|key| self.held.contains(&Button::Key(key)));
+        let system_down = keys::held_before(self.os.contains(&vk), own_output);
+        let action = self.keys.event(vk, ext, scan, up, system_down);
+        let output_holds_vk = self.held.iter().any(|button| match *button {
+            Button::Key(key) => out_vk(key) == vk,
+            _ => false,
+        });
+        let up_passes = up && keys::pass_up(self.os.contains(&vk), output_holds_vk);
+        match action {
+            KeyAction::Press(key) => self.route(ButtonDown(Button::Key(key)), false),
+            KeyAction::Release(key) => self.route(ButtonUp(Button::Key(key)), up_passes),
+            KeyAction::Repeat(key) => {
+                let d = if up_passes {
+                    Pass
+                } else {
+                    self.router.repeat(Button::Key(key))
+                };
                 if d == Pass {
-                    self.deliver(Button::Key(k), !up);
+                    self.deliver(Button::Key(key), !up);
                 }
                 d
             }
             KeyAction::Ignore => Pass,
         }
+    }
+
+    fn key_phys(&mut self, p: Phys, up: bool) -> Disposition {
+        let d = if self.hook { self.on_key(p, up) } else { Pass };
+        if d == Pass {
+            self.apply(p.0, up);
+        }
+        self.flush();
+        d
+    }
+
+    fn key(&mut self, vk: u16, scan: u32, up: bool) -> Disposition {
+        self.key_phys((vk, false, scan), up)
+    }
+
+    fn down(&mut self, p: Phys) -> Disposition {
+        self.key_phys(p, false)
+    }
+
+    fn up(&mut self, p: Phys) -> Disposition {
+        self.key_phys(p, true)
     }
 
     fn release_all(&mut self) {
@@ -1005,6 +1097,56 @@ impl World {
             self.flush();
         }
         self.keys.reset();
+    }
+
+    /// The event loop: hooks lock free, drain, keyboard hook as `wanted`.
+    fn pump(&mut self) {
+        if !self.busy {
+            self.router.drain(&mut self.core);
+            self.flush();
+        }
+        let wanted = self
+            .core
+            .engine
+            .bound_buttons()
+            .iter()
+            .any(|button| button.is_key())
+            || self.router.has_consumed_key();
+        if self.hook && !wanted {
+            self.hook = false;
+            self.keys.reset();
+            self.router.remove_keyboard_hook();
+            if !self.busy {
+                self.router.drain(&mut self.core);
+                self.flush();
+            }
+        } else if !self.hook && wanted {
+            self.keys.reset();
+            self.hook = true;
+        }
+    }
+
+    fn stall(&mut self) {
+        let down = self.down.clone();
+        self.router
+            .release_all_keeping(|button| !button.is_key() && down.contains(&button));
+        self.pump();
+    }
+
+    fn elevated(&mut self) {
+        self.router.release_all();
+        self.keys.reset();
+        self.pump();
+    }
+
+    fn set_config(&mut self, config: mousecraft_core::Config) {
+        let out = self
+            .core
+            .engine
+            .set_config(config, mousecraft_core::Timestamp(0));
+        self.core.out.extend(out);
+        self.flush();
+        self.pump();
     }
 }
 
@@ -1205,7 +1347,7 @@ fn repeats_stay_swallowed_after_a_forced_release() {
 #[test]
 fn a_key_already_down_when_the_hook_installs_is_a_passed_repeat() {
     let mut w = World::new(bind(&[(F13, tap(Key::A))]));
-    w.down.insert(F13); // pressed before the hook existed: the system has it down
+    w.os.insert(VK_F13); // pressed before the hook existed: the system has it down
     assert_eq!(w.key(VK_F13, 0x64, false), Pass);
     assert_eq!(w.core.out, []);
     assert!(
@@ -1325,7 +1467,7 @@ fn removing_the_keyboard_hook_feeds_a_held_key_up_to_the_engine() {
     );
     w.core.out.extend(out);
     w.remove_keyboard_hook();
-    w.down.remove(&F13); // the Up is not seen
+    w.os.remove(&VK_F13); // the Up is not seen
     let out = w
         .core
         .engine
@@ -1523,7 +1665,7 @@ fn a_trigger_key_held_by_our_own_output_still_runs_on_a_physical_press() {
         (Button::Key(Key::W), tap(Key::A)),
     ]));
     assert_eq!(w.key(VK_F13, 0x64, false), Consume);
-    assert!(w.output.contains(&Button::Key(Key::W)));
+    assert!(w.held.contains(&Button::Key(Key::W)));
     w.seen.clear();
     // Physical W press (scan 0x11): our own output holds W, so GetAsyncKeyState
     // sees it down, but this is a new press and must run the binding.
@@ -1570,4 +1712,289 @@ fn unicode_packet_text_is_not_a_repeat_of_a_held_trigger() {
         w.down.contains(&Button::Key(Key::Ctrl)),
         "a typed d ended the Hold of F13"
     );
+}
+
+#[test]
+fn an_up_for_a_side_the_system_holds_passes_even_if_the_other_side_is_consumed() {
+    let mut w = World::new(bind(&[(Button::Key(Key::Shift), tap(Key::A))]));
+    w.hook = false;
+    w.down(LSHIFT);
+    w.hook = true;
+    assert_eq!(w.down(RSHIFT), Consume);
+    assert_eq!(w.up(LSHIFT), Pass, "the system waits for this Up");
+    w.up(RSHIFT);
+    assert!(w.os.is_empty(), "stuck: {:x?}", w.os);
+}
+
+#[test]
+fn an_up_passes_when_our_output_holds_the_other_sides_virtual_key() {
+    let mut w = World::new(bind(&[
+        (F13, hold(Key::Shift)),
+        (Button::Key(Key::Shift), mousecraft_core::Action::Disabled),
+    ]));
+    w.down(PHYS_F13); // output holds left Shift (VK_LSHIFT)
+    assert_eq!(w.down(RSHIFT), Consume);
+    w.os.insert(0xA1); // late answer: the system also saw right Shift down
+    assert_eq!(w.up(RSHIFT), Pass, "right Shift stayed down");
+    assert!(!w.os.contains(&0xA1));
+}
+
+fn bind_keys(bindings: &[(Key, mousecraft_core::Action)]) -> mousecraft_core::Config {
+    let mut config = mousecraft_core::Config::default();
+    for (key, action) in bindings {
+        config.profiles[0].layers[0]
+            .bindings
+            .insert(Button::Key(*key), action.clone());
+    }
+    config
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Faults {
+    busy: bool,
+    stall: bool,
+    elevated: bool,
+    config: bool,
+    /// Our answer comes too late: the system gets the event as well.
+    late: bool,
+    /// The hook is not called for an Up.
+    lost: bool,
+    /// Left and right sides of one modifier.
+    sides: bool,
+}
+
+const NO_FAULTS: Faults = Faults {
+    busy: false,
+    stall: false,
+    elevated: false,
+    config: false,
+    late: false,
+    lost: false,
+    sides: true,
+};
+
+const KEY_FUZZ_SEEDS: u64 = 5_000;
+
+fn check_key_fuzz(f: Faults) {
+    if let Err(error) = key_fuzz(f) {
+        panic!("{error}");
+    }
+}
+
+fn key_fuzz(f: Faults) -> Result<(), String> {
+    let mut pool = vec![LSHIFT, LCTRL, Q, PHYS_F13, ENYE, W, RWIN];
+    if f.sides {
+        pool.extend([RSHIFT, RCTRL]);
+    }
+    let never = [W, RWIN]; // never bound
+    let triggers = [Key::Shift, Key::Ctrl, Key::Q, Key::F13, Key::Semicolon];
+    for seed in 1..=KEY_FUZZ_SEEDS {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let random = |r: &mut Rng| {
+            let mut b = Vec::new();
+            for t in triggers {
+                match r.below(6) {
+                    0 => b.push((t, tap(Key::A))),
+                    1 => b.push((t, hold(Key::W))),
+                    2 => b.push((t, hold(Key::Shift))),
+                    3 => b.push((t, hold(Key::Ctrl))),
+                    _ => {}
+                }
+            }
+            bind_keys(&b)
+        };
+        let mut w = World::new(random(&mut r));
+        w.pump();
+        let mut phys: BTreeSet<usize> = BTreeSet::new();
+        let mut last = None;
+        let mut elevated = false;
+        let mut trace = Vec::new();
+        for _ in 0..25 {
+            w.busy = f.busy && r.below(5) == 0;
+            match r.below(16) {
+                0..=9 => {
+                    let i = r.below(pool.len() as u64) as usize;
+                    let up = phys.remove(&i);
+                    if !up {
+                        phys.insert(i);
+                        last = Some(i);
+                    } else if last == Some(i) {
+                        last = None;
+                    }
+                    let seen = !elevated;
+                    if f.lost && up && r.below(6) == 0 {
+                        trace.push(format!("LOST up {:x?}", pool[i]));
+                        w.apply(pool[i].0, true);
+                        continue;
+                    }
+                    let hook = w.hook;
+                    if !seen {
+                        w.hook = false;
+                    }
+                    let d = w.key_phys(pool[i], up);
+                    if !seen {
+                        w.hook = hook;
+                    }
+                    if d == Consume && f.late && r.below(6) == 0 {
+                        trace.push("LATE".into());
+                        w.apply(pool[i].0, up);
+                    }
+                    trace.push(format!(
+                        "up={up} {:x?} hook={} {d:?}",
+                        pool[i],
+                        w.hook && seen
+                    ));
+                    if never.contains(&pool[i]) && d == Consume {
+                        return Err(format!("seed {seed}: eaten: {trace:#?}"));
+                    }
+                }
+                10..=11 => {
+                    if let Some(i) = last
+                        && !elevated
+                    {
+                        let d = w.key_phys(pool[i], false);
+                        trace.push(format!("repeat {:x?} {d:?}", pool[i]));
+                        if never.contains(&pool[i]) && d == Consume {
+                            return Err(format!("seed {seed}: eaten: {trace:#?}"));
+                        }
+                    }
+                }
+                12 if f.stall => {
+                    trace.push("stall".into());
+                    w.stall();
+                }
+                13 if f.elevated => {
+                    elevated = !elevated;
+                    trace.push(format!("elevated={elevated}"));
+                    if elevated {
+                        w.elevated();
+                    }
+                }
+                14 if f.config => {
+                    let c = random(&mut r);
+                    trace.push(format!("config {:?}", c.profiles[0].layers[0].bindings));
+                    w.set_config(c);
+                }
+                _ => {}
+            }
+            w.pump();
+        }
+        w.busy = false;
+        w.pump();
+        if elevated {
+            trace.push("back".into());
+        }
+        for i in std::mem::take(&mut phys) {
+            let d = w.up(pool[i]);
+            trace.push(format!("final up {:x?} {d:?}", pool[i]));
+        }
+        w.pump();
+        let bindings = w.core.engine.config().profiles[0].layers[0]
+            .bindings
+            .clone();
+        if !w.os.is_empty() || !w.held.is_empty() && !f.busy {
+            return Err(format!(
+                "seed {seed}: stuck os={:x?} held={:?} {bindings:?} {trace:#?}",
+                w.os, w.held
+            ));
+        }
+        if w.router.has_consumed_key() && !f.lost {
+            return Err(format!("seed {seed}: hook kept {trace:#?}"));
+        }
+        for p in &pool {
+            let bound = bindings.contains_key(&Button::Key(keys::decode(p.0, p.1, p.2).unwrap()));
+            w.ran.clear();
+            let d = w.down(*p);
+            let hook = w.hook;
+            let ran = !w.ran.is_empty();
+            w.up(*p);
+            w.pump();
+            if (bound && hook) != (d == Consume) || bound && hook && !ran {
+                return Err(format!(
+                    "seed {seed}: later press {p:x?} bound={bound} {d:?} ran={ran} {bindings:?} {trace:#?}"
+                ));
+            }
+            if !w.os.is_empty() {
+                return Err(format!(
+                    "seed {seed}: later stuck {:x?} after {p:x?} {trace:#?}",
+                    w.os
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn random_key_sequences_without_faults_are_safe() {
+    check_key_fuzz(NO_FAULTS);
+}
+
+#[test]
+fn random_key_sequences_with_config_changes_are_safe() {
+    check_key_fuzz(Faults {
+        config: true,
+        ..NO_FAULTS
+    });
+}
+
+#[test]
+fn random_key_sequences_with_busy_locks_are_safe() {
+    check_key_fuzz(Faults {
+        busy: true,
+        config: true,
+        ..NO_FAULTS
+    });
+}
+
+#[test]
+fn random_key_sequences_with_stalls_are_safe() {
+    check_key_fuzz(Faults {
+        stall: true,
+        busy: true,
+        config: true,
+        ..NO_FAULTS
+    });
+}
+
+#[test]
+fn random_key_sequences_with_elevated_windows_are_safe() {
+    check_key_fuzz(Faults {
+        elevated: true,
+        stall: true,
+        ..NO_FAULTS
+    });
+}
+
+#[test]
+fn random_key_sequences_with_elevated_windows_one_side_are_safe() {
+    check_key_fuzz(Faults {
+        elevated: true,
+        stall: true,
+        busy: true,
+        config: true,
+        sides: false,
+        ..NO_FAULTS
+    });
+}
+
+#[test]
+fn random_key_sequences_with_late_answers_are_safe() {
+    check_key_fuzz(Faults {
+        late: true,
+        ..NO_FAULTS
+    });
+}
+
+#[test]
+fn random_key_sequences_with_late_answers_one_side_are_safe() {
+    check_key_fuzz(Faults {
+        late: true,
+        stall: true,
+        busy: true,
+        config: true,
+        elevated: true,
+        sides: false,
+        ..NO_FAULTS
+    });
 }

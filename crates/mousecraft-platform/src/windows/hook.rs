@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::buttons::{Core, Router};
 use super::health::Focus;
-use super::keys::{KeyAction, Keys, decode, held_before};
+use super::keys::{KeyAction, Keys, decode, held_before, pass_up};
 use super::output::Message;
 use super::{Shared, app, map};
 use crate::{Hooks, PlatformError};
@@ -165,15 +165,21 @@ impl State {
             .keys
             .borrow_mut()
             .event(vk, extended, scan_code, up, system_down);
+        let up_passes = up && pass_up(map::key_is_down(vk), self.shared.output_holds_vk(vk));
         match action {
             KeyAction::Press(key) => self.on_input(InputEvent::ButtonDown(Button::Key(key))),
             KeyAction::Release(key) => {
-                let os_down = !self.shared.output_holds(Button::Key(key)) && map::key_is_down(vk);
-                self.route(InputEvent::ButtonUp(Button::Key(key)), os_down)
+                self.route(InputEvent::ButtonUp(Button::Key(key)), up_passes)
             }
             // Autorepeats never reach the engine; swallow them only if the press
             // was consumed.
-            KeyAction::Repeat(key) => self.router.borrow_mut().repeat(Button::Key(key)),
+            KeyAction::Repeat(key) => {
+                if up_passes {
+                    Disposition::Pass
+                } else {
+                    self.router.borrow_mut().repeat(Button::Key(key))
+                }
+            }
             KeyAction::Ignore => Disposition::Pass,
         }
     }

@@ -279,6 +279,11 @@ pub(super) fn key_is_down(vk: u16) -> bool {
     is_down(vk as VIRTUAL_KEY)
 }
 
+/// The virtual key our output sends for `key`.
+pub(super) fn output_vk(key: Key) -> u16 {
+    key_code(key).vk
+}
+
 fn key_input(vk: VIRTUAL_KEY, scan: u16, extended: bool, pressed: bool) -> INPUT {
     let mut flags = 0;
     if extended {
