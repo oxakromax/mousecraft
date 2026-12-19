@@ -5,13 +5,20 @@
 Per-application mouse button remapping for Linux and Windows, written in Rust.
 
 Bind any mouse button to smooth scrolling with acceleration and inertia, key
-combinations, other buttons, layers or programs, with a separate profile for every
-app. A tiny daemon does the remapping; a GPUI settings app edits the profiles.
+combinations, macros, other buttons, layers or programs, with a separate profile for
+every app. A tiny daemon does the remapping; a GPUI settings app edits the profiles.
+
+- **Macros:** record keys, clicks and pauses, or build them step by step. Play them once,
+  a number of times, while the button is held, or until the next press (autoclicker).
+- **Mice with many buttons:** side buttons beyond back and forward on Linux, and gaming
+  mice whose buttons send keys. The settings app finds a button when you press it.
 
 **Status:** early. It works on Linux with KDE Plasma 6 and real mice; the Windows build passes
 its tests but has not been tried on real hardware yet.
 
 ![Settings window](docs/screenshots/settings-dark.png)
+
+![Macro editor](docs/screenshots/settings-macro-editor.png)
 
 ## Install on Linux
 
