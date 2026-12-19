@@ -69,7 +69,7 @@ while the config binds a key trigger or the app is identifying a button.
 
 The rule lists Razer Naga mice and the Logitech G600, G604, G700 and G700s; they were taken
 from the openrazer and libratbag sources and have not been tried on the hardware. After
-installing or updating the rule, replug the mouse or reboot.
+installing or updating the rule by hand, replug the mouse or reboot; `install.sh` does not need it.
 
 The wireless Naga Pro (`1532:0090`), Naga V2 Pro (`1532:00a8`) and Naga V2 HyperSpeed
 (`1532:00b4`) are not listed, because a Razer keyboard can be paired to the same receiver and
