@@ -134,5 +134,7 @@ sleep 1
 if ! systemctl --user is-active --quiet mousecraftd.service; then
     die "installed, but the service does not stay up; see: journalctl --user -u mousecraftd"
 fi
+missing=$(ldd "$bin/mousecraft" 2>/dev/null | sed -n 's/^[[:space:]]*\(.*\) => not found$/\1/p' | tr '\n' ' ')
+[ -z "$missing" ] || echo "warning: the settings window needs these libraries: $missing" >&2
 [ -w /dev/uinput ] || echo "warning: no access to /dev/uinput yet; reboot to finish" >&2
 echo "mousecraft is running and starts with your desktop. Open \"mousecraft\" from the app menu."

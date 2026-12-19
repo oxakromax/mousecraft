@@ -73,7 +73,10 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git commit -m "Release v$version" Cargo.toml Cargo.lock
-            git push origin HEAD:main
+            if ! git push origin HEAD:main; then
+              echo "::error::main has changed since this run started; start a new run, with \"none\" if Cargo.toml already says $version"
+              exit 1
+            fi
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"

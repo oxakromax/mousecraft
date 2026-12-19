@@ -1575,6 +1575,36 @@ fn picking_a_language_changes_the_window_and_is_remembered(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_language_change_keeps_an_invalid_number(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    draw(cx);
+    let id = WidgetId::ScrollNumber(Button::Back, ScrollField::Speed);
+    let input = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.input(id, "", "", window, cx, |_, _, _| {})
+        })
+    });
+    cx.update(|window, cx| input.focus_handle(cx).focus(window, cx));
+    cx.simulate_input("x");
+    view.read_with(cx, |v, _| assert!(v.widgets.invalid.contains(&id)));
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.set_language(Some(Lang::Es), window, cx))
+    });
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.widgets.invalid.contains(&id) && !v.can_apply());
+    });
+    let shown = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.input(id, "", "", window, cx, |_, _, _| {})
+        })
+        .read(cx)
+        .value()
+    });
+    assert!(shown.contains('x'), "{shown}");
+}
+
+#[gpui::test]
 fn the_language_menu_fits_at_900(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(560.)));

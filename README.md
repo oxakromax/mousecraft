@@ -37,6 +37,9 @@ its folder, run:
 ./install.sh
 ```
 
+The settings window also needs Vulkan drivers and the libxkbcommon, libxkbcommon-x11 and
+libxcb libraries, which desktops normally have; the installer tells you if one is missing.
+
 See [packaging/linux/README.md](packaging/linux/README.md) for what it installs, mice that
 need an extra line in the udev rule, and how to remove it. Per-app profiles need KDE Plasma 6.
 
@@ -59,7 +62,8 @@ How it works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 In **Actions > Release > Run workflow**, choose which part of the version to raise. The
 workflow raises it on `main`, builds the files and publishes them with the list of merged pull
-requests. It needs green tests on `main`.
+requests. It needs green tests on `main`. If a run fails after raising the version, start a
+new one with `none` instead of running the old one again.
 
 ## License
 

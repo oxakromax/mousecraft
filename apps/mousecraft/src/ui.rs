@@ -820,8 +820,7 @@ impl SettingsView {
         self.lang = language.unwrap_or_else(Lang::from_env);
         window.set_window_title(self.lang.window_title());
         gpui_component::set_locale(self.lang.code());
-        // Dropdowns and placeholders keep the text they were created with.
-        self.widgets = Widgets::default();
+        self.widgets.forget_texts();
         self.message.take_if(|message| !message.error);
         if let Some(path) = &self.language_path
             && let Err(error) = language::save(path, language)

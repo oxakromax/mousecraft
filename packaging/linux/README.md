@@ -1,14 +1,14 @@
 # mousecraft on Linux
 
-Files in this directory:
+Files in this directory (the last two are only in the repository):
 
 - `70-mousecraft.rules`: udev rule tagging `/dev/uinput`, pointer event devices, listed
   mice that also register as keyboards and the keyboard interfaces of listed gaming mice
   with `uaccess`.
 - `mousecraftd.service`: systemd user unit for the daemon.
 - `install.sh`: installs or removes all of it for the current user.
-- `package.sh`: puts a built release and these files in one archive.
 - `io.github.oxakromax.mousecraft.desktop`: app menu entry.
+- `package.sh`: puts a built release and these files in one archive.
 - `kwin/mousecraft.js`: KWin script used for active-window reporting on KDE Plasma 6.
 
 ## Install
