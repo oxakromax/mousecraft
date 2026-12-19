@@ -317,6 +317,7 @@ impl StepKind {
 }
 
 pub const MAX_STEPS: usize = 512;
+pub const MAX_CHORD_KEYS: usize = 16;
 
 /// A typed delay; `None` unless it is a whole number of milliseconds.
 pub fn parse_delay(text: &str) -> Option<u32> {

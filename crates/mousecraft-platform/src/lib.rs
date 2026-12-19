@@ -34,6 +34,10 @@ pub trait Hooks: Send + 'static {
     /// The config binds at least one `Button::Key`, or a capture is waiting. Linux
     /// also grabs allowed key nodes of mice; Windows installs the keyboard hook.
     fn wants_keys(&self) -> bool;
+    /// Stop every running macro and release what they hold. Backends call it when
+    /// the session becomes inactive or locked, and when a grabbed device disappears,
+    /// and inject the result before releasing the `Hooks` lock.
+    fn stop_macros(&mut self, now: Timestamp) -> Vec<OutputEvent>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,8 +49,9 @@ pub struct DeviceDescriptor {
     pub product_id: u16,
     /// The device reports at least one of BTN_LEFT..=BTN_TASK or a wheel.
     pub is_pointer: bool,
-    /// The keyboard node of a gaming mouse. The backends do not detect these yet
-    /// and always report `false`.
+    /// The keyboard node of a gaming mouse. Backends set at most one of
+    /// `is_pointer` and `is_key_node`. They do not detect key nodes yet and
+    /// always report `false`.
     pub is_key_node: bool,
 }
 

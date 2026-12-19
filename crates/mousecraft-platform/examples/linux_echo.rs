@@ -38,6 +38,10 @@ impl Hooks for EchoHooks {
     fn wants_keys(&self) -> bool {
         false
     }
+
+    fn stop_macros(&mut self, _now: Timestamp) -> Vec<OutputEvent> {
+        Vec::new()
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

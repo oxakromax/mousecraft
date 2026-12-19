@@ -21,7 +21,8 @@ use crate::assets::LOGO;
 use crate::backend::{BackendKind, Risk};
 use crate::model::presets::Preset;
 use crate::model::{
-    ALL_KEYS, ActionKind, Invalid, Place, ScrollField, join_command, recent_entry, split_command,
+    ALL_KEYS, ActionKind, Invalid, MAX_CHORD_KEYS, Place, ScrollField, join_command, recent_entry,
+    split_command,
 };
 
 const DIRECTIONS: [ScrollDirection; 4] = [
@@ -1055,34 +1056,50 @@ impl SettingsView {
         }
     }
 
+    /// Add `key` to the chord at `target`, unless it is already there or the
+    /// chord is full.
+    pub(super) fn add_chord_key(&mut self, target: KeyTarget, key: Key, cx: &mut Context<Self>) {
+        let Some(keys) = self.keys(target) else {
+            return;
+        };
+        if keys.len() >= MAX_CHORD_KEYS || keys.contains(&key) {
+            return;
+        }
+        self.edit_keys(target, cx, |keys| keys.push(key));
+    }
+
     /// The chord as removable key caps, plus record, pick and clear.
     pub(super) fn key_editor(
         &mut self,
         target: KeyTarget,
         keys: &[Key],
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let lang = self.lang;
         let index = target.step.unwrap_or(0);
         // A macro step has less room.
         let in_step = target.step.is_some();
-        let picker = self.dropdown(
-            WidgetId::AddKey(target),
-            || ALL_KEYS.iter().map(|&k| lang.key(k).into()).collect(),
-            None,
-            window,
-            cx,
-            move |this, picked, _, cx| {
-                this.edit_keys(target, cx, |keys| {
-                    if !keys.contains(&ALL_KEYS[picked]) {
-                        keys.push(ALL_KEYS[picked]);
-                    }
-                });
-                // Back to the placeholder for the next pick.
-                this.widgets.forget_add_key(target);
-            },
-        );
+        let full = keys.len() >= MAX_CHORD_KEYS;
+        let view = cx.weak_entity();
+        let picker = Btn::new(id("add-key", target.button, index))
+            .small()
+            .ghost()
+            .icon(IconName::Plus)
+            .tooltip(lang.add_key())
+            .accessibility_label(lang.add_key())
+            .disabled(full)
+            .dropdown_menu(move |menu, _, _| {
+                ALL_KEYS
+                    .into_iter()
+                    .fold(menu.scrollable(true).max_h(px(360.)), |menu, key| {
+                        let view = view.clone();
+                        menu.item(PopupMenuItem::new(lang.key(key)).on_click(move |_, _, cx| {
+                            view.update(cx, |view, cx| view.add_chord_key(target, key, cx))
+                                .ok();
+                        }))
+                    })
+            });
         let recording = self.recording == Some(target);
 
         let caps: Vec<_> = keys
@@ -1135,11 +1152,16 @@ impl SettingsView {
                         this.toggle_recording(target, cx);
                     })),
             )
-            .child(
-                div()
-                    .w(px(if in_step { 130. } else { 140. }))
-                    .child(Select::new(&picker).small().placeholder(lang.add_key())),
-            )
+            .child(picker)
+            .when(full, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "chord-full".into())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(lang.chord_full()),
+                )
+            })
             .when(!keys.is_empty() && !in_step, |this| {
                 this.child(
                     Btn::new(id("clear", target.button, index))

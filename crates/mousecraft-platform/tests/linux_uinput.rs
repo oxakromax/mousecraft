@@ -63,6 +63,10 @@ impl Hooks for FakeHooks {
     fn wants_keys(&self) -> bool {
         false
     }
+
+    fn stop_macros(&mut self, _now: Timestamp) -> Vec<OutputEvent> {
+        Vec::new()
+    }
 }
 
 fn find_event_node(name: &str) -> Option<PathBuf> {

@@ -48,10 +48,12 @@ Fully specified in `crates/mousecraft-core/src/engine.rs`. Key decisions:
   triggers (`Button::Key`, `key_f13` in the config) for side buttons that send keyboard
   keys. A key trigger is an input only.
 - Macros (`Action::Sequence`) play once (`times` runs), while held, or as a toggle, with
-  `gap_ms` between runs and at least 10 ms between run starts, at most one run per call.
-  Pause and a new config stop every macro; a toggle also stops on a profile change. A
-  backend that feeds `ButtonUp` for a lost device or session ends a held loop, but not a
-  toggle.
+  `gap_ms` between runs and at least 10 ms between run starts, at most one run per call;
+  a `Keys` chord has at most 16 distinct keys and a zero-delay run pauses before the next
+  step after 32 output events per call, resuming 2 ms later.
+  Pause and a new config stop every macro; a toggle also stops on a profile change.
+- `Hooks::stop_macros` stops every macro and all scrolling. Backends call it when the
+  session becomes inactive or locked and when a grabbed device disappears.
 - A button the user physically holds counts as a holder, so a macro never releases it.
 
 ## Daemon
@@ -63,8 +65,8 @@ Fully specified in `crates/mousecraft-core/src/engine.rs`. Key decisions:
 2. Wraps an `Engine` in a struct implementing `mousecraft_platform::Hooks`
    (`wants_device`: is_pointer, or a key node while `wants_keys`, and matches
    `config.devices`). `wants_keys` is true while the config binds a key trigger or a
-   capture is waiting; arming or ending a capture refreshes the devices when that
-   changes it.
+   capture is waiting. A waiting capture also wants the pointers when nothing is bound,
+   and arming or ending it refreshes the devices unless a key trigger is bound.
 3. Starts the IPC server and handles every `RequestBody`:
    `SetConfig` validates → saves → `engine.set_config` → `control.inject(releases)` →
    `control.refresh_devices()` → publishes `ConfigChanged`. `CaptureButton` puts the

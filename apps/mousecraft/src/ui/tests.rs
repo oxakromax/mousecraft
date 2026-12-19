@@ -12,7 +12,7 @@ use gpui::{
     AppContext, Entity, Focusable, Keystroke, MouseButton, TestAppContext, VisualTestContext,
 };
 use gpui_component::Root;
-use mousecraft_core::config::{Action, Playback, ScrollDirection, SequenceStep};
+use mousecraft_core::config::{Action, KeyMode, Playback, ScrollDirection, SequenceStep};
 use mousecraft_core::{AppInfo, Button, Config, Key};
 use mousecraft_ipc::Status;
 
@@ -865,6 +865,65 @@ fn clicks_in_the_box_are_recorded(cx: &mut TestAppContext) {
             SequenceStep::Keys { keys: vec![Key::A] },
         ]
     );
+}
+
+#[gpui::test]
+fn picking_a_duplicate_key_adds_nothing(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let button = Button::Back;
+    let target = KeyTarget { button, step: None };
+    view.update(cx, |v, cx| {
+        v.edit(cx, |e| {
+            e.set_action(
+                button,
+                Some(Action::Keys {
+                    keys: vec![Key::A, Key::B],
+                    mode: KeyMode::Tap,
+                }),
+            )
+        });
+        v.add_chord_key(target, Key::A, cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.editor.as_ref().unwrap().action(button),
+            Some(&Action::Keys {
+                keys: vec![Key::A, Key::B],
+                mode: KeyMode::Tap,
+            })
+        );
+    });
+}
+
+#[gpui::test]
+fn a_full_chord_disables_the_picker_and_says_why(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let button = Button::Back;
+    let target = KeyTarget { button, step: None };
+    let keys = crate::model::ALL_KEYS[..16].to_vec();
+    view.update(cx, |v, cx| {
+        v.edit(cx, |e| {
+            e.set_action(
+                button,
+                Some(Action::Keys {
+                    keys: keys.clone(),
+                    mode: KeyMode::Tap,
+                }),
+            )
+        });
+        v.add_chord_key(target, crate::model::ALL_KEYS[16], cx);
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("chord-full").is_some(), "no text says why");
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.editor.as_ref().unwrap().action(button),
+            Some(&Action::Keys {
+                keys: keys.clone(),
+                mode: KeyMode::Tap,
+            })
+        );
+    });
 }
 
 fn macro_with_steps(view: &Entity<SettingsView>, cx: &mut VisualTestContext, n: usize) {

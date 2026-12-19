@@ -4,7 +4,7 @@
 use mousecraft_core::config::{SequenceStep, simplify_steps};
 use mousecraft_core::{Button, Key};
 
-use super::MAX_STEPS;
+use super::{MAX_CHORD_KEYS, MAX_STEPS};
 
 /// A recording stops by itself after this long.
 pub const RECORD_LIMIT_MS: u64 = 60_000;
@@ -51,6 +51,16 @@ impl Recorder {
     fn press(&mut self, name: &str, held: Held, at: u64) {
         // Autorepeat sends more presses of a key that is already down.
         if self.is_held(held) || at > RECORD_LIMIT_MS {
+            return;
+        }
+        if matches!(held, Held::Key(_))
+            && self
+                .held
+                .iter()
+                .filter(|(_, h)| matches!(h, Held::Key(_)))
+                .count()
+                >= MAX_CHORD_KEYS
+        {
             return;
         }
         self.held.push((name.to_string(), held));
@@ -320,6 +330,30 @@ mod tests {
         let done = rec.finish(700, false);
         assert!(done.truncated);
         assert_eq!(done.steps.len(), MAX_STEPS);
+    }
+
+    #[test]
+    fn chords_never_exceed_sixteen_keys_or_repeat_a_key() {
+        let held_keys = |rec: &Recorder| -> Vec<Key> {
+            rec.held
+                .iter()
+                .filter_map(|(_, held)| match held {
+                    Held::Key(key) => Some(*key),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut rec = Recorder::default();
+        for (i, key) in Key::ALL.into_iter().take(17).enumerate() {
+            rec.key_down(&format!("k{i}"), key, i as u64);
+        }
+        assert_eq!(held_keys(&rec), Key::ALL[..16]);
+
+        let mut rec = Recorder::default();
+        rec.key_down("a", Key::A, 0);
+        rec.key_down("b", Key::B, 1);
+        rec.key_down("a", Key::A, 2);
+        assert_eq!(held_keys(&rec), [Key::A, Key::B]);
     }
 
     #[test]

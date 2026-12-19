@@ -121,6 +121,8 @@ strings! {
     record: "Record", "Grabar";
     recording: "Press the keys… (Esc cancels)", "Pulsa las teclas… (Esc cancela)";
     add_key: "Add key…", "Añadir tecla…";
+    chord_full: "A chord can have at most 16 keys.",
+        "Una combinación puede tener como máximo 16 teclas.";
     clear: "Clear", "Borrar";
     no_keys: "No keys", "Sin teclas";
     speed: "Speed", "Velocidad";

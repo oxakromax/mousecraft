@@ -15,7 +15,7 @@ use gpui_component::select::{SelectEvent, SelectState};
 use gpui_component::slider::{SliderEvent, SliderState, SliderValue};
 use mousecraft_core::{AppInfo, Button};
 
-use super::{KeyTarget, SettingsView};
+use super::SettingsView;
 use crate::model::ScrollField;
 use crate::strings::Lang;
 
@@ -52,7 +52,6 @@ pub enum WidgetId {
     Scroll(Button, ScrollField),
     ScrollNumber(Button, ScrollField),
     Argv(Button),
-    AddKey(KeyTarget),
     StepKind(Button, usize),
     StepKey(Button, usize),
     StepButton(Button, usize),
@@ -86,7 +85,6 @@ impl WidgetId {
             | Self::Playback(b)
             | Self::Times(b)
             | Self::Gap(b) => Some(b),
-            Self::AddKey(target) => Some(target.button),
             _ => None,
         }
     }
@@ -136,10 +134,6 @@ impl Widgets {
     #[cfg(test)]
     pub fn has_slider(&self, id: WidgetId) -> bool {
         self.sliders.contains_key(&id)
-    }
-
-    pub fn forget_add_key(&mut self, target: KeyTarget) {
-        self.dropdowns.remove(&WidgetId::AddKey(target));
     }
 }
 

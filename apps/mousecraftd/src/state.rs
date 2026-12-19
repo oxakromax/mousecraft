@@ -203,14 +203,16 @@ impl Shared {
     }
 
     /// Wait for a `CaptureButton` request, refreshing the devices when arming or
-    /// ending it changes `wants_keys`.
+    /// ending it can change which ones are wanted.
     pub fn capture_button(
         &self,
         conn: ConnectionId,
         timeout_ms: u32,
     ) -> Result<Option<Button>, CaptureError> {
         self.capture.wait(conn, timeout_ms, || {
-            // A config with key triggers wants keys with or without a capture.
+            // A config with key triggers already wants every mouse and its key
+            // node. Without one, the capture adds key nodes, and with nothing
+            // bound at all the pointers too.
             if !self.binds_keys.load(Ordering::SeqCst)
                 && let Some(control) = self.control()
             {
@@ -429,6 +431,11 @@ impl Hooks for DaemonHooks {
         {
             return (Disposition::Consume, Vec::new());
         }
+        if let InputEvent::ButtonDown(button) = event {
+            // The release of a captured press never came: its device was ungrabbed
+            // when the capture ended. Do not swallow this press's release.
+            self.swallow_up.remove(&button);
+        }
         let captured = match event {
             InputEvent::ButtonDown(button) => self.shared.capture.try_capture(button),
             InputEvent::Wheel { axis, delta } if delta != 0 => {
@@ -491,11 +498,8 @@ impl Hooks for DaemonHooks {
     }
 
     fn wants_device(&self, device: &DeviceDescriptor) -> bool {
-        let eligible = if device.is_key_node {
-            self.wants_keys()
-        } else {
-            device.is_pointer
-        };
+        let wants_keys = self.wants_keys();
+        let eligible = device.is_pointer || (device.is_key_node && wants_keys);
         if !eligible || device.name.starts_with("mousecraft:") {
             return false;
         }
@@ -519,20 +523,31 @@ impl Hooks for DaemonHooks {
                 .iter()
                 .any(|included| name.contains(&included.to_lowercase()));
         }
-        // A key node is wanted for `wants_keys` alone: a capture needs it even
-        // when nothing is bound.
-        device.is_key_node || !engine.bound_buttons().is_empty()
+        // A key node is wanted for `wants_keys` alone. A capture has to see the
+        // mouse of a user who has bound nothing yet.
+        (device.is_key_node && wants_keys)
+            || self.shared.capture.is_pending()
+            || !engine.bound_buttons().is_empty()
     }
 
     fn wants_keys(&self) -> bool {
         self.shared.wants_keys()
+    }
+
+    fn stop_macros(&mut self, now: Timestamp) -> Vec<OutputEvent> {
+        self.shared
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stop_macros(now)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mousecraft_core::{Action, Config};
+    use mousecraft_core::config::{Playback, SequenceStep};
+    use mousecraft_core::{Action, AppMatch, Config, Layer, Profile};
     use mousecraft_platform::BackendStatus;
     use std::sync::Mutex as StdMutex;
 
@@ -545,6 +560,8 @@ mod tests {
         calls: Vec<&'static str>,
         status: BackendStatus,
         devices: Vec<DeviceDescriptor>,
+        /// Run at the next `refresh_devices`, as input arriving right then.
+        on_refresh: Option<Box<dyn FnOnce() + Send>>,
     }
 
     #[derive(Clone, Default)]
@@ -564,7 +581,14 @@ mod tests {
 
     impl Control for FakeControl {
         fn refresh_devices(&self) {
-            self.snapshot().refresh_count += 1;
+            let on_refresh = {
+                let mut state = self.snapshot();
+                state.refresh_count += 1;
+                state.on_refresh.take()
+            };
+            if let Some(on_refresh) = on_refresh {
+                on_refresh();
+            }
         }
 
         fn inject(&self, events: Vec<OutputEvent>) {
@@ -659,6 +683,38 @@ mod tests {
     }
 
     #[test]
+    fn wants_device_table_covers_pointer_and_key_node_flags() {
+        // Each row: config, capture pending, and expected wants_device for
+        // (is_pointer, is_key_node) = (false,false), (true,false), (false,true), (true,true).
+        let scenarios = [
+            (Config::default(), false, [false, false, false, false]),
+            (Config::default(), true, [false, true, true, true]),
+            (config_with_back_button(), false, [false, true, false, true]),
+            (config_with_back_button(), true, [false, true, true, true]),
+            (config_with_key_trigger(), false, [false, true, true, true]),
+            (config_with_key_trigger(), true, [false, true, true, true]),
+        ];
+        let flags = [(false, false), (true, false), (false, true), (true, true)];
+        for (config, pending, expected) in scenarios {
+            let (shared, _) = shared_with(config);
+            shared.capture.pending.store(pending, Ordering::SeqCst);
+            let hooks = DaemonHooks::new(shared);
+            for ((is_pointer, is_key_node), expected) in flags.into_iter().zip(expected) {
+                let device = DeviceDescriptor {
+                    is_pointer,
+                    is_key_node,
+                    ..pointer("Logitech G502")
+                };
+                assert_eq!(
+                    hooks.wants_device(&device),
+                    expected,
+                    "pointer={is_pointer} key_node={is_key_node} pending={pending}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn recent_apps_are_unique_most_recent_first_and_capped_at_30() {
         let (shared, _) = shared_with(Config::default());
         let mut hooks = DaemonHooks::new(shared.clone());
@@ -750,6 +806,86 @@ mod tests {
     }
 
     #[test]
+    fn on_active_app_returns_toggle_releases_on_profile_change() {
+        let mut config = Config::default();
+        config.profiles[0].layers[0].bindings.insert(
+            Button::Back,
+            Action::Sequence {
+                steps: vec![
+                    SequenceStep::ButtonDown {
+                        button: Button::Right,
+                    },
+                    SequenceStep::Delay { ms: 50 },
+                ],
+                playback: Playback::Toggle,
+                times: 1,
+                gap_ms: 0,
+            },
+        );
+        config.profiles.push(Profile {
+            name: "App".into(),
+            enabled: true,
+            matches: vec![AppMatch {
+                process: Some("app".into()),
+                ..Default::default()
+            }],
+            inherit_default: true,
+            layers: vec![Layer {
+                name: "Layer 1".into(),
+                bindings: Default::default(),
+            }],
+        });
+        config.validate().unwrap();
+        let (shared, _) = shared_with(config);
+        let mut hooks = DaemonHooks::new(shared);
+        let (disposition, press) = hooks.on_input(
+            InputEvent::ButtonDown(Button::Back),
+            Timestamp::from_micros(1),
+        );
+        assert_eq!(disposition, Disposition::Consume);
+        assert_eq!(
+            press,
+            vec![OutputEvent::Button {
+                button: Button::Right,
+                pressed: true
+            }]
+        );
+        hooks.on_input(
+            InputEvent::ButtonUp(Button::Back),
+            Timestamp::from_micros(2),
+        );
+        let releases = hooks.on_active_app(
+            AppInfo {
+                process_name: "app".into(),
+                window_class: None,
+                title: None,
+            },
+            Timestamp::from_micros(3),
+        );
+        assert_eq!(
+            releases,
+            vec![OutputEvent::Button {
+                button: Button::Right,
+                pressed: false
+            }]
+        );
+    }
+
+    #[test]
+    fn a_capture_timeout_clears_pending_and_refreshes_devices() {
+        let (shared, control) = shared_with(Config::default());
+        let hooks = DaemonHooks::new(shared.clone());
+        let mouse = pointer("Logitech G502");
+        let key = key_node("Razer Naga");
+        assert_eq!(shared.capture_button(ConnectionId(1), 50), Ok(None));
+        assert!(!shared.capture.is_pending());
+        assert!(!hooks.wants_keys());
+        assert!(!hooks.wants_device(&mouse));
+        assert!(!hooks.wants_device(&key));
+        assert_eq!(control.snapshot().refresh_count, 2);
+    }
+
+    #[test]
     fn capture_timeout_is_clamped_to_30_seconds() {
         assert_eq!(clamp_capture_timeout(0), 0);
         assert_eq!(clamp_capture_timeout(1_000), 1_000);
@@ -820,5 +956,116 @@ mod tests {
             assert_eq!(hooks.wants_keys(), binds_keys);
             assert_eq!(control.snapshot().refresh_count, refreshes);
         }
+    }
+
+    #[test]
+    fn a_capture_wants_the_pointers_of_an_empty_config() {
+        let (shared, control) = shared_with(Config::default());
+        let hooks = DaemonHooks::new(shared.clone());
+        let mouse = pointer("Logitech G502");
+        assert!(!hooks.wants_device(&mouse));
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| shared.capture_button(ConnectionId(1), 30_000));
+            while control.snapshot().refresh_count == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(hooks.wants_device(&mouse));
+            assert!(!hooks.wants_device(&pointer("mousecraft: Logitech G502")));
+            assert!(shared.capture.try_capture(Button::Back));
+            assert_eq!(waiter.join().unwrap(), Ok(Some(Button::Back)));
+        });
+        assert!(!hooks.wants_device(&mouse));
+        assert_eq!(control.snapshot().refresh_count, 2);
+    }
+
+    #[test]
+    fn a_capture_still_honors_the_device_filter() {
+        let mut config = Config::default();
+        config.devices.exclude = vec!["g502".into()];
+        let (shared, control) = shared_with(config);
+        let hooks = DaemonHooks::new(shared.clone());
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| shared.capture_button(ConnectionId(1), 30_000));
+            while control.snapshot().refresh_count == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!hooks.wants_device(&pointer("Logitech G502")));
+            assert!(hooks.wants_device(&pointer("Razer Basilisk")));
+            assert!(shared.capture.try_capture(Button::Back));
+            waiter.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_press_during_the_arming_refresh_is_captured() {
+        let (shared, control) = shared_with(Config::default());
+        let hooks = Arc::new(Mutex::new(DaemonHooks::new(shared.clone())));
+        let input = hooks.clone();
+        control.snapshot().on_refresh = Some(Box::new(move || {
+            let (disposition, _) = input.lock().unwrap().on_input(
+                InputEvent::ButtonDown(Button::Back),
+                Timestamp::from_micros(1),
+            );
+            assert_eq!(disposition, Disposition::Consume);
+        }));
+        let captured = shared.capture_button(ConnectionId(1), 30_000);
+        assert_eq!(captured, Ok(Some(Button::Back)));
+    }
+
+    #[test]
+    fn a_captured_release_lost_to_the_ungrab_does_not_eat_a_later_one() {
+        let (shared, control) = shared_with(Config::default());
+        let hooks = Arc::new(Mutex::new(DaemonHooks::new(shared.clone())));
+        let input = hooks.clone();
+        control.snapshot().on_refresh = Some(Box::new(move || {
+            input.lock().unwrap().on_input(
+                InputEvent::ButtonDown(Button::Left),
+                Timestamp::from_micros(1),
+            );
+        }));
+        shared.capture_button(ConnectionId(1), 30_000).unwrap();
+        // No ButtonUp arrives; the mouse is grabbed again later.
+        let mut hooks = hooks.lock().unwrap();
+        for event in [
+            InputEvent::ButtonDown(Button::Left),
+            InputEvent::ButtonUp(Button::Left),
+        ] {
+            let (disposition, _) = hooks.on_input(event, Timestamp::from_micros(2));
+            assert_eq!(disposition, Disposition::Pass);
+        }
+    }
+
+    #[test]
+    fn stop_macros_releases_what_a_running_macro_holds() {
+        let mut config = Config::default();
+        config.profiles[0].layers[0].bindings.insert(
+            Button::Back,
+            Action::Sequence {
+                steps: vec![
+                    mousecraft_core::config::SequenceStep::ButtonDown {
+                        button: Button::Right,
+                    },
+                    mousecraft_core::config::SequenceStep::Delay { ms: 50 },
+                ],
+                playback: mousecraft_core::config::Playback::Toggle,
+                times: 1,
+                gap_ms: 0,
+            },
+        );
+        config.validate().unwrap();
+        let (shared, _) = shared_with(config);
+        let mut hooks = DaemonHooks::new(shared);
+        hooks.on_input(
+            InputEvent::ButtonDown(Button::Back),
+            Timestamp::from_micros(1),
+        );
+        assert_eq!(
+            hooks.stop_macros(Timestamp::from_micros(2)),
+            vec![OutputEvent::Button {
+                button: Button::Right,
+                pressed: false
+            }]
+        );
+        assert!(hooks.next_deadline().is_none());
     }
 }
