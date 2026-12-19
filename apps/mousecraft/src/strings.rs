@@ -7,7 +7,8 @@ use mousecraft_core::config::{KeyMode, ScrollDirection, ScrollMode};
 use mousecraft_core::{Button, Key};
 
 use crate::backend::BackendError;
-use crate::model::{ActionKind, Invalid, Place, StepKind};
+use crate::model::presets::Preset;
+use crate::model::{ActionKind, Invalid, Place, RunMode, StepKind};
 use crate::service::StartError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +98,8 @@ strings! {
     button_column: "Button", "Botón";
     action_column: "Action", "Acción";
     identify: "Identify button", "Identificar botón";
-    identifying: "Press a button on your mouse…", "Pulsa un botón del ratón…";
+    identifying: "The next press or scroll is captured, whatever it is.",
+        "Se captura la siguiente pulsación o desplazamiento, sea cual sea.";
     identify_timeout: "No button was pressed.", "No se pulsó ningún botón.";
     identified: "You pressed:", "Pulsaste:";
     apply: "Apply", "Aplicar";
@@ -120,6 +122,8 @@ strings! {
     record: "Record", "Grabar";
     recording: "Press the keys… (Esc cancels)", "Pulsa las teclas… (Esc cancela)";
     add_key: "Add key…", "Añadir tecla…";
+    chord_full: "A chord can have at most 16 keys.",
+        "Una combinación puede tener como máximo 16 teclas.";
     clear: "Clear", "Borrar";
     no_keys: "No keys", "Sin teclas";
     speed: "Speed", "Velocidad";
@@ -165,12 +169,65 @@ strings! {
     start_failed: "Could not start the daemon:", "No se pudo iniciar el daemon:";
     autostart_failed: "Could not change start at login:", "No se pudo cambiar el inicio con la sesión:";
     notches: "Notches", "Muescas";
+    add_button: "Add button…", "Añadir botón…";
+    add_button_title: "Add a button", "Añadir un botón";
+    press_on_mouse: "Press the button on your mouse", "Pulsa el botón en tu ratón";
+    keyboard_note: "Some gaming mice send keyboard keys for their side buttons; they are listed as keys.",
+        "Algunos ratones gaming envían teclas de teclado con sus botones laterales; aparecen como teclas.";
+    search_buttons: "Search buttons and keys", "Buscar botones y teclas";
+    no_matches: "Nothing matches.", "No hay coincidencias.";
+    close: "Close", "Cerrar";
+    shortcuts: "Common shortcuts", "Atajos comunes";
+    edit_macro: "Edit macro", "Editar macro";
+    close_editor: "Close editor", "Cerrar editor";
+    record_macro: "Record", "Grabar";
+    record_title: "Record a macro", "Grabar una macro";
+    record_timing: "Record timing", "Grabar las pausas";
+    record_click_here: "Type on the keyboard. Click in this box to record mouse clicks.",
+        "Escribe en el teclado. Haz clic en este recuadro para grabar clics del ratón.";
+    record_limits: "Stops after 60 s. Add by hand any shortcut the desktop takes (Alt, Super), and AltGr, Caps Lock or Num Lock, which cannot be recorded. Buttons that already have an action still run it while recording.",
+        "Se detiene a los 60 s. Añade a mano los atajos que toma el escritorio (Alt, Super) y AltGr, Bloq Mayús o Bloq Num, que no se pueden grabar. Los botones que ya tienen una acción la siguen ejecutando mientras grabas.";
+    stop_recording: "Stop", "Detener";
+    nothing_recorded: "Nothing was recorded.", "No se grabó nada.";
+    record_again: "Record again", "Grabar de nuevo";
+    replace_steps: "Replace", "Reemplazar";
+    append_steps: "Append", "Añadir al final";
+    discard: "Discard", "Descartar";
+    recording_truncated: "The recording was longer than a macro can be and was cut.",
+        "La grabación era más larga de lo que admite una macro y se recortó.";
+    playback: "Playback", "Reproducción";
+    times: "Times", "Veces";
+    pause_between: "Pause between runs (ms)", "Pausa entre repeticiones (ms)";
+    no_steps: "No steps yet. Record them or add them one by one.",
+        "Aún no hay pasos. Grábalos o añádelos uno a uno.";
+    move_down: "Down", "Bajar";
+    insert_below: "Insert below", "Insertar debajo";
+    empty_macro: "The macro has no steps.", "La macro no tiene pasos.";
+    empty_chord: "The chord has no keys.", "La combinación no tiene teclas.";
+    duplicate_key: "A key appears twice in the chord.",
+        "Una tecla aparece dos veces en la combinación.";
+    bad_step_button: "A step can only press a mouse button, not a wheel direction or key trigger.",
+        "Un paso solo puede pulsar un botón del ratón, no una rueda ni una tecla.";
+    total_delay: "The macro's delays add up to more than 60000 ms.",
+        "Las esperas de la macro suman más de 60000 ms.";
+    too_many_steps: "A macro can have at most 512 steps.",
+        "Una macro puede tener como máximo 512 pasos.";
+    times_range: "The number of times must be between 1 and 1000.",
+        "El número de veces debe estar entre 1 y 1000.";
+    gap_range: "The pause between runs cannot be more than 60000 ms.",
+        "La pausa entre repeticiones no puede superar los 60000 ms.";
+    wheel_range: "Wheel notches must be between 1 and 100.",
+        "Las muescas de la rueda deben estar entre 1 y 100.";
+    run_empty: "Program and arguments cannot be empty.",
+        "El programa y los argumentos no pueden estar vacíos.";
 }
 
 impl Lang {
-    pub fn button(self, button: Button) -> &'static str {
+    pub fn button(self, button: Button) -> String {
         use Button::*;
-        match (button, self) {
+        // Mouse buttons are numbered from 1; the first five have names.
+        let extra = |n: usize| format!("Extra {n} ({} {})", self.button_word(), n + 5);
+        let name = match (button, self) {
             (Left, Lang::En) => "Left",
             (Left, Lang::Es) => "Izquierdo",
             (Right, Lang::En) => "Right",
@@ -181,19 +238,19 @@ impl Lang {
             (Back, Lang::Es) => "Atrás (lateral)",
             (Forward, Lang::En) => "Forward (side)",
             (Forward, Lang::Es) => "Adelante (lateral)",
-            (Extra1, _) => "Extra 1",
-            (Extra2, _) => "Extra 2",
-            (Extra3, _) => "Extra 3",
-            (Extra4, _) => "Extra 4",
-            (Extra5, _) => "Extra 5",
-            (Extra6, _) => "Extra 6",
-            (Extra7, _) => "Extra 7",
-            (Extra8, _) => "Extra 8",
-            (Extra9, _) => "Extra 9",
-            (Extra10, _) => "Extra 10",
-            (Extra11, _) => "Extra 11",
-            // The config name; the GUI work on key triggers replaces this.
-            (Key(_), _) => button.name(),
+            (Extra1, _) => return extra(1),
+            (Extra2, _) => return extra(2),
+            (Extra3, _) => return extra(3),
+            (Extra4, _) => return extra(4),
+            (Extra5, _) => return extra(5),
+            (Extra6, _) => return extra(6),
+            (Extra7, _) => return extra(7),
+            (Extra8, _) => return extra(8),
+            (Extra9, _) => return extra(9),
+            (Extra10, _) => return extra(10),
+            (Extra11, _) => return extra(11),
+            (Key(key), Lang::En) => return format!("{} key (from the mouse)", self.key(key)),
+            (Key(key), Lang::Es) => return format!("Tecla {} (desde el ratón)", self.key(key)),
             (WheelUp, Lang::En) => "Wheel up",
             (WheelUp, Lang::Es) => "Rueda arriba",
             (WheelDown, Lang::En) => "Wheel down",
@@ -202,6 +259,14 @@ impl Lang {
             (WheelLeft, Lang::Es) => "Rueda izquierda",
             (WheelRight, Lang::En) => "Wheel right",
             (WheelRight, Lang::Es) => "Rueda derecha",
+        };
+        name.into()
+    }
+
+    fn button_word(self) -> &'static str {
+        match self {
+            Lang::En => "button",
+            Lang::Es => "botón",
         }
     }
 
@@ -230,8 +295,102 @@ impl Lang {
             (LayerNext, Lang::Es) => "Capa siguiente",
             (Run, Lang::En) => "Run program",
             (Run, Lang::Es) => "Ejecutar programa",
-            (Sequence, Lang::En) => "Sequence",
-            (Sequence, Lang::Es) => "Secuencia",
+            (Sequence, _) => "Macro",
+        }
+    }
+
+    pub fn preset(self, preset: Preset) -> &'static str {
+        let (en, es) = match preset {
+            Preset::Copy => ("Copy", "Copiar"),
+            Preset::Paste => ("Paste", "Pegar"),
+            Preset::Cut => ("Cut", "Cortar"),
+            Preset::Undo => ("Undo", "Deshacer"),
+            Preset::Redo => ("Redo", "Rehacer"),
+            Preset::NewTab => ("New tab", "Pestaña nueva"),
+            Preset::CloseTab => ("Close tab", "Cerrar pestaña"),
+            Preset::ReopenTab => ("Reopen closed tab", "Reabrir pestaña cerrada"),
+            Preset::NextTab => ("Next tab", "Pestaña siguiente"),
+            Preset::PreviousTab => ("Previous tab", "Pestaña anterior"),
+            Preset::BrowserBack => ("Browser back", "Atrás en el navegador"),
+            Preset::BrowserForward => ("Browser forward", "Adelante en el navegador"),
+            Preset::Refresh => ("Refresh (F5)", "Recargar (F5)"),
+            Preset::Screenshot => ("Screenshot", "Captura de pantalla"),
+            Preset::PlayPause => ("Play / pause", "Reproducir / pausar"),
+            Preset::NextTrack => ("Next track", "Pista siguiente"),
+            Preset::PreviousTrack => ("Previous track", "Pista anterior"),
+            Preset::VolumeUp => ("Volume up", "Subir volumen"),
+            Preset::VolumeDown => ("Volume down", "Bajar volumen"),
+            Preset::Mute => ("Mute", "Silenciar"),
+            Preset::Autoclicker => ("Autoclicker (on/off)", "Autoclic (activar/desactivar)"),
+        };
+        match self {
+            Lang::En => en,
+            Lang::Es => es,
+        }
+    }
+
+    pub fn run_mode(self, mode: RunMode) -> &'static str {
+        match (mode, self) {
+            (RunMode::Once, Lang::En) => "Once",
+            (RunMode::Once, Lang::Es) => "Una vez",
+            (RunMode::Times, Lang::En) => "N times",
+            (RunMode::Times, Lang::Es) => "N veces",
+            (RunMode::WhileHeld, Lang::En) => "While held",
+            (RunMode::WhileHeld, Lang::Es) => "Mientras se mantiene",
+            (RunMode::Toggle, Lang::En) => "Toggle on/off",
+            (RunMode::Toggle, Lang::Es) => "Activar/desactivar",
+        }
+    }
+
+    /// The one-line description of a macro, such as "12 steps, while held".
+    pub fn macro_summary(self, steps: usize, mode: RunMode, times: u32) -> String {
+        let count = match (self, steps) {
+            (Lang::En, 1) => "1 step".into(),
+            (Lang::En, n) => format!("{n} steps"),
+            (Lang::Es, 1) => "1 paso".into(),
+            (Lang::Es, n) => format!("{n} pasos"),
+        };
+        let how = match (mode, self) {
+            (RunMode::Times, Lang::En) => format!("{times} times"),
+            (RunMode::Times, Lang::Es) => format!("{times} veces"),
+            _ => self.run_mode(mode).to_lowercase(),
+        };
+        format!("{count}, {how}")
+    }
+
+    pub fn recorded_so_far(self, events: usize) -> String {
+        match self {
+            Lang::En => format!("Recording… {events} presses and releases"),
+            Lang::Es => format!("Grabando… {events} pulsaciones y sueltas"),
+        }
+    }
+
+    pub fn not_recorded(self, keys: &[String]) -> String {
+        let keys = keys.join(", ");
+        match self {
+            Lang::En => format!("Not recorded, this app cannot send these keys: {keys}"),
+            Lang::Es => format!("Sin grabar, esta app no puede enviar estas teclas: {keys}"),
+        }
+    }
+
+    /// Why Append is disabled, and how many recorded steps still fit.
+    pub fn append_overflow(self, room: usize) -> String {
+        match (self, room) {
+            (Lang::En, 1) => "Only 1 more step fits in a macro; Append is disabled.".into(),
+            (Lang::En, n) => format!("Only {n} more steps fit in a macro; Append is disabled."),
+            (Lang::Es, 1) => {
+                "Solo cabe 1 paso más en una macro; Añadir al final está desactivado.".into()
+            }
+            (Lang::Es, n) => {
+                format!("Solo caben {n} pasos más en una macro; Añadir al final está desactivado.")
+            }
+        }
+    }
+
+    pub fn step_number(self, n: usize) -> String {
+        match self {
+            Lang::En => format!("Step {n}"),
+            Lang::Es => format!("Paso {n}"),
         }
     }
 
@@ -433,17 +592,62 @@ impl Lang {
         }
     }
 
+    pub fn invalid_message(self, invalid: &Invalid) -> String {
+        if invalid.empty_macro {
+            return self.empty_macro().into();
+        }
+        let message = invalid.message.as_str();
+        let text = match message {
+            "Keys must not be empty" | "Sequence::Keys must not be empty" => self.empty_chord(),
+            "Keys must have at most 16 keys" | "Sequence::Keys must have at most 16 keys" => {
+                self.chord_full()
+            }
+            m if m.starts_with("Keys must not contain duplicate key")
+                || m.starts_with("Sequence::Keys must not contain duplicate key") =>
+            {
+                self.duplicate_key()
+            }
+            "Sequence button steps must name mouse buttons, not wheel directions or key triggers" => {
+                self.bad_step_button()
+            }
+            "sequence total delay must not exceed 60000 ms" => self.total_delay(),
+            "a Sequence may have at most 512 steps" => self.too_many_steps(),
+            "sequence times must be in 1..=1000" => self.times_range(),
+            "sequence gap_ms must be <= 60000" => self.gap_range(),
+            "Sequence::Wheel notches must be in 1..=100" => self.wheel_range(),
+            "Run.argv must not be empty and argv[0] must not be empty" => self.run_empty(),
+            _ => return invalid.message.clone(),
+        };
+        text.into()
+    }
+
+    /// A footer message for an invalid number in a binding or macro step.
+    pub fn invalid_number_at(self, button: Button, step: Option<usize>) -> String {
+        let mut at = vec![self.button(button)];
+        if let Some(step) = step {
+            at.push(self.step_number(step + 1));
+        }
+        format!("{}: {}", at.join(" · "), self.invalid_number())
+    }
+
     /// A validation error, saying where it is.
     pub fn invalid(self, invalid: &Invalid, profile: Option<&str>) -> String {
         let mut at: Vec<String> = profile.map(str::to_string).into_iter().collect();
-        if let Place::Binding { layer, button } = invalid.place {
+        if let Place::Binding {
+            layer,
+            button,
+            step,
+        } = invalid.place
+        {
             at.push(self.layer_number(layer + 1, ""));
-            at.push(self.button(button).into());
+            at.push(self.button(button));
+            at.extend(step.map(|step| self.step_number(step + 1)));
         }
+        let message = self.invalid_message(invalid);
         if at.is_empty() {
-            invalid.message.clone()
+            message
         } else {
-            format!("{}: {}", at.join(" · "), invalid.message)
+            format!("{}: {message}", at.join(" · "))
         }
     }
 
@@ -492,8 +696,92 @@ mod tests {
     }
 
     #[test]
+    fn extra_buttons_and_key_triggers_are_named() {
+        assert_eq!(Lang::En.button(Button::Extra1), "Extra 1 (button 6)");
+        assert_eq!(Lang::Es.button(Button::Extra11), "Extra 11 (botón 16)");
+        assert_eq!(
+            Lang::En.button(Button::Key(Key::F13)),
+            "F13 key (from the mouse)"
+        );
+        assert_eq!(
+            Lang::En.macro_summary(12, RunMode::WhileHeld, 1),
+            "12 steps, while held"
+        );
+    }
+
+    #[test]
     fn digit_keys_drop_the_prefix() {
         assert_eq!(Lang::En.key(Key::Digit7), "7");
         assert_eq!(Lang::En.key(Key::F5), "F5");
+    }
+
+    #[test]
+    fn recorder_hint_names_keys_that_cannot_be_recorded() {
+        let en = Lang::En.record_limits();
+        assert!(en.contains("AltGr"), "{en}");
+        assert!(en.contains("Caps Lock"), "{en}");
+        assert!(en.contains("Num Lock"), "{en}");
+        let es = Lang::Es.record_limits();
+        assert!(es.contains("AltGr"), "{es}");
+        assert!(es.contains("Bloq Mayús"), "{es}");
+        assert!(es.contains("Bloq Num"), "{es}");
+    }
+
+    #[test]
+    fn recorder_hint_says_bound_buttons_still_run_while_recording() {
+        let en = Lang::En.record_limits();
+        assert!(en.contains("already have an action"), "{en}");
+        assert!(en.contains("still run it"), "{en}");
+        let es = Lang::Es.record_limits();
+        assert!(es.contains("ya tienen una acción"), "{es}");
+        assert!(es.contains("siguen ejecutando"), "{es}");
+    }
+
+    #[test]
+    fn capture_hint_says_the_next_press_or_scroll_is_captured() {
+        assert!(Lang::En.identifying().contains("press or scroll"));
+        assert!(
+            Lang::Es
+                .identifying()
+                .contains("pulsación o desplazamiento")
+        );
+    }
+
+    #[test]
+    fn macro_errors_are_written_in_both_languages() {
+        let invalid = |message: &str| Invalid {
+            profile: Some(0),
+            place: Place::Binding {
+                layer: 0,
+                button: Button::Back,
+                step: Some(3),
+            },
+            message: message.into(),
+            empty_macro: false,
+        };
+        for message in [
+            "Keys must not be empty",
+            "Sequence::Keys must not be empty",
+            "Keys must have at most 16 keys",
+            "Sequence::Keys must have at most 16 keys",
+            "Keys must not contain duplicate key A",
+            "Sequence::Keys must not contain duplicate key F13",
+            "sequence total delay must not exceed 60000 ms",
+            "a Sequence may have at most 512 steps",
+            "sequence times must be in 1..=1000",
+            "sequence gap_ms must be <= 60000",
+            "Sequence::Wheel notches must be in 1..=100",
+            "Sequence button steps must name mouse buttons, not wheel directions or key triggers",
+            "Run.argv must not be empty and argv[0] must not be empty",
+        ] {
+            let invalid = invalid(message);
+            let en = Lang::En.invalid_message(&invalid);
+            let es = Lang::Es.invalid_message(&invalid);
+            assert_ne!(en, message, "English kept the core message");
+            assert_ne!(es, message, "Spanish kept the core message");
+            assert!(!en.contains("::"), "{en}");
+            assert!(!es.contains("::"), "{es}");
+            assert!(!es.contains("must "), "{es}");
+        }
     }
 }

@@ -6,18 +6,19 @@
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme, ThemeMode};
 
+mod assets;
 mod backend;
 mod model;
 mod service;
 mod strings;
 mod ui;
 
-const USAGE: &str = "usage: mousecraft [--demo] [--theme light|dark] [--show PROFILE:LAYER|add]
+const USAGE: &str = "usage: mousecraft [--demo] [--theme light|dark] [--show VIEW]
        mousecraft --start-daemon
 
   --demo          sample data, no daemon and no config file
   --theme         force a theme instead of following the system
-  --show          open on that profile and layer, or on the new-profile panel
+  --show          open on PROFILE:LAYER, or on a panel: add, add-button, macro, record
   --start-daemon  start mousecraftd and exit, without a window";
 
 #[derive(Debug, Default)]
@@ -64,7 +65,7 @@ fn main() -> anyhow::Result<()> {
     let lang = strings::Lang::from_env();
 
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(assets::Assets)
         .run(move |cx| {
             gpui_component::init(cx);
             cx.on_window_closed(|cx, _| {
@@ -86,6 +87,7 @@ fn main() -> anyhow::Result<()> {
                     ..Default::default()
                 }),
                 app_id: Some("io.github.oxakromax.mousecraft".into()),
+                icon: assets::window_icon(cx),
                 ..Default::default()
             };
             let opened = cx.open_window(window_options, move |window, cx| {

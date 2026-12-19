@@ -2,7 +2,7 @@
 //! layers and every action type, plus a fake daemon.
 
 use mousecraft_core::config::{
-    Action, AppMatch, KeyMode, ScrollDirection, ScrollMode, SequenceStep,
+    Action, AppMatch, KeyMode, Playback, ScrollDirection, ScrollMode, SequenceStep,
 };
 use mousecraft_core::{AppInfo, Button, Config, Key, Layer, Profile};
 use mousecraft_ipc::Status;
@@ -112,6 +112,43 @@ fn app(name: &str, process: &str, layers: Vec<Layer>) -> Profile {
     }
 }
 
+/// Copy, switch windows and paste, repeated while the button is held.
+fn sample_macro() -> Action {
+    let keys = |keys: &[Key]| SequenceStep::Keys {
+        keys: keys.to_vec(),
+    };
+    let delay = |ms| SequenceStep::Delay { ms };
+    Action::Sequence {
+        steps: vec![
+            keys(&[Key::Ctrl, Key::C]),
+            delay(120),
+            SequenceStep::KeyDown { key: Key::Alt },
+            keys(&[Key::Tab]),
+            SequenceStep::KeyUp { key: Key::Alt },
+            delay(250),
+            SequenceStep::Click {
+                button: Button::Left,
+            },
+            keys(&[Key::Ctrl, Key::V]),
+            SequenceStep::Wheel {
+                direction: ScrollDirection::Down,
+                notches: 3,
+            },
+            SequenceStep::ButtonDown {
+                button: Button::Left,
+            },
+            delay(50),
+            SequenceStep::ButtonUp {
+                button: Button::Left,
+            },
+        ],
+        playback: Playback::WhileHeld,
+        times: 1,
+        gap_ms: 200,
+    }
+}
+
+/// What `--demo` starts with.
 pub fn sample_config() -> Config {
     let mut config = Config::default();
     config.profiles[0].layers = vec![
@@ -123,6 +160,11 @@ pub fn sample_config() -> Config {
                 (Button::Extra1, Action::LayerHold { layer: 2 }),
                 (Button::Extra2, Action::LayerToggle { layer: 3 }),
                 (Button::Extra3, Action::LayerNext),
+                (Button::Middle, sample_macro()),
+                (
+                    Button::Key(Key::F13),
+                    keys(&[Key::Super, Key::D], KeyMode::Tap),
+                ),
             ],
         ),
         layer(
