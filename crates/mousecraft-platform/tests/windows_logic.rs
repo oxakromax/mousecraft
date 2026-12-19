@@ -959,6 +959,16 @@ impl World {
     }
 
     fn release_all(&mut self) {
+        let down = self.down.clone();
+        self.router
+            .release_all_keeping(|button| !button.is_key() && down.contains(&button));
+        if !self.busy {
+            self.router.drain(&mut self.core);
+            self.flush();
+        }
+    }
+
+    fn release_all_loss(&mut self) {
         self.router.release_all();
         if !self.busy {
             self.router.drain(&mut self.core);
@@ -970,7 +980,7 @@ impl World {
         let out = self.core.engine.stop_macros(mousecraft_core::Timestamp(0));
         self.core.out.extend(out);
         self.flush();
-        self.release_all();
+        self.release_all_loss();
         self.keys.reset();
     }
 
@@ -979,7 +989,7 @@ impl World {
     }
 
     fn elevated_focus(&mut self) {
-        self.release_all();
+        self.release_all_loss();
         self.keys.reset();
     }
 
@@ -1348,4 +1358,30 @@ fn removing_the_keyboard_hook_releases_consumed_keys_and_drops_released_ones() {
     assert_eq!(router.repeat(trigger), Consume);
     router.remove_keyboard_hook();
     assert_eq!(router.repeat(trigger), Pass);
+}
+
+#[test]
+fn after_a_stall_a_passed_button_still_down_is_kept_held() {
+    let mut w = World::new(bind(&[(BACK, left())]));
+    w.input(ButtonDown(Button::Left));
+    w.release_all(); // a stall; Left is still down, and the system knows
+    w.input(ButtonDown(BACK));
+    w.input(ButtonUp(BACK));
+    assert!(
+        w.down.contains(&Button::Left),
+        "Back lifted a button the user holds"
+    );
+}
+
+#[test]
+fn after_a_stall_back_cannot_release_a_passed_button_early() {
+    let mut w = World::new(bind(&[(BACK, left())]));
+    w.input(ButtonDown(Button::Left));
+    w.release_all();
+    w.input(ButtonDown(BACK));
+    w.input(ButtonUp(Button::Left));
+    assert!(
+        w.down.contains(&Button::Left),
+        "Left went up while Back holds it"
+    );
 }

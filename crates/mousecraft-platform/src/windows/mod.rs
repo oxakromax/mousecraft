@@ -292,7 +292,7 @@ impl Recovery for Recover<'_> {
     }
 
     fn release_buttons(&mut self) {
-        self.state.release_consumed();
+        self.state.release_stall();
     }
 
     fn register_session(&mut self) -> bool {

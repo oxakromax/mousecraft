@@ -186,14 +186,25 @@ impl Router {
     /// physically held: the physical releases may never reach us. Consumed buttons
     /// swallow their late Up; passed ones do not, since the OS saw that press.
     pub fn release_all(&mut self) {
+        self.release_all_keeping(|_| false);
+    }
+
+    /// Like [`Self::release_all`], but a passed button for which `still_down` is
+    /// true stays held by the engine (a stall does not mean its physical Up was
+    /// lost).
+    pub fn release_all_keeping(&mut self, still_down: impl Fn(Button) -> bool) {
         for button in std::mem::take(&mut self.consumed) {
             self.released.insert(button);
             self.pending
                 .push_back(Pending::Input(InputEvent::ButtonUp(button)));
         }
         for button in std::mem::take(&mut self.passed) {
-            self.pending
-                .push_back(Pending::Input(InputEvent::ButtonUp(button)));
+            if still_down(button) {
+                self.passed.insert(button);
+            } else {
+                self.pending
+                    .push_back(Pending::Input(InputEvent::ButtonUp(button)));
+            }
         }
     }
 }

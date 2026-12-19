@@ -26,7 +26,8 @@ use super::output::Message;
 use super::{Shared, app, map};
 use crate::{Hooks, PlatformError};
 
-/// How long the mouse hook waits for the `Hooks` lock.
+/// How long the mouse hook waits for the `Hooks` lock. If the lock is still busy
+/// at a physical Up, the Up passes and the engine's later Consume is dropped.
 const LOCK_WAIT: Duration = Duration::from_millis(5);
 /// How long title changes are collected before the new title is read.
 const TITLE_DEBOUNCE: Duration = Duration::from_millis(100);
@@ -172,6 +173,15 @@ impl State {
     /// Release every consumed button: the physical releases may not reach us.
     pub fn release_consumed(&self) {
         self.router.borrow_mut().release_all();
+        self.shared.signal();
+    }
+
+    /// A stall: release consumed buttons, but keep a passed mouse button that the
+    /// system still reports down.
+    pub fn release_stall(&self) {
+        self.router
+            .borrow_mut()
+            .release_all_keeping(|button| !button.is_key() && map::button_is_down(button));
         self.shared.signal();
     }
 
