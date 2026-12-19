@@ -91,6 +91,10 @@ mod echo {
         fn wants_device(&self, _: &DeviceDescriptor) -> bool {
             true
         }
+
+        fn wants_keys(&self) -> bool {
+            false
+        }
     }
 
     pub fn main() -> Result<(), PlatformError> {

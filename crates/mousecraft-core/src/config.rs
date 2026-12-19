@@ -27,12 +27,22 @@
 //! ```
 //!
 //! Every field except `type` has a default, so hand-written files stay short.
+//!
+//! A button name is one of [`Button::ALL`] (`back`, `extra4`, `wheel_up`...) or a key
+//! trigger, `key_` plus a key name (`key_f13`), for mice whose side buttons send keys.
+//!
+//! A macro (`type = "sequence"`) is a list of steps (`keys`, `key_down`, `key_up`,
+//! `click`, `button_down`, `button_up`, `wheel`, `delay`), at most 512 of them with at
+//! most 60000 ms of delay per run. `playback` is `once` (default; `times` runs it 1 to
+//! 1000 times), `while_held` or `toggle`, and `gap_ms` (at most 60000) is the pause
+//! between two runs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::de::value::{Error as ValueError, StrDeserializer};
 use serde::{Deserialize, Serialize};
 
 use crate::input::{AppInfo, Button, Key};
@@ -40,6 +50,12 @@ use crate::input::{AppInfo, Button, Key};
 pub const CONFIG_VERSION: u32 = 1;
 /// Layers are numbered 1..=MAX_LAYERS in the file and the UI.
 pub const MAX_LAYERS: usize = 10;
+
+const MAX_SEQUENCE_STEPS: usize = 512;
+const MAX_SEQUENCE_DELAY_MS: u64 = 60_000;
+const MAX_SEQUENCE_TIMES: u32 = 1000;
+const MAX_GAP_MS: u32 = 60_000;
+const MAX_WHEEL_NOTCHES: u32 = 100;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,8 +169,47 @@ pub enum Action {
     LayerNext,
     /// Start a program on press.
     Run { argv: Vec<String> },
-    /// Run steps in order on press.
-    Sequence { steps: Vec<SequenceStep> },
+    /// A macro: run steps in order, once or in a loop.
+    Sequence {
+        steps: Vec<SequenceStep>,
+        #[serde(default, skip_serializing_if = "Playback::is_once")]
+        playback: Playback,
+        /// `Once` only: how many times the steps run per press.
+        #[serde(default = "d_times", skip_serializing_if = "is_one")]
+        times: u32,
+        /// Pause between two runs.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        gap_ms: u32,
+    },
+}
+
+/// How a macro ([`Action::Sequence`]) repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Playback {
+    /// A press runs the steps `times` times.
+    #[default]
+    Once,
+    /// The steps repeat while the button is down; releasing it stops at once.
+    WhileHeld,
+    /// A press starts the loop, the next press of the same button stops it.
+    Toggle,
+}
+
+impl Playback {
+    fn is_once(&self) -> bool {
+        *self == Playback::Once
+    }
+}
+
+fn d_times() -> u32 {
+    1
+}
+fn is_one(value: &u32) -> bool {
+    *value == 1
+}
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -200,9 +255,83 @@ pub enum SequenceStep {
     Click {
         button: Button,
     },
+    /// Press a mouse button. Released at the end of the run if still down.
+    ButtonDown {
+        button: Button,
+    },
+    /// Release a button this run pressed with `ButtonDown`; otherwise ignored.
+    ButtonUp {
+        button: Button,
+    },
+    /// Scroll `notches` (1..=100) at once.
+    Wheel {
+        direction: ScrollDirection,
+        notches: u32,
+    },
     Delay {
         ms: u32,
     },
+}
+
+/// Rewrite recorded steps in their shortest form, for the macro recorder:
+///
+/// - `KeyDown`s immediately followed by the `KeyUp`s of exactly those keys, in any
+///   order, become one `Keys` chord (a single down/up pair is a chord of one);
+/// - `ButtonDown b` immediately followed by `ButtonUp b` becomes `Click b`;
+/// - adjacent `Delay`s are added up.
+///
+/// A press whose release is separated from it by a delay or another event is left
+/// as it is. The only observable change is the release order inside a chord.
+pub fn simplify_steps(steps: Vec<SequenceStep>) -> Vec<SequenceStep> {
+    let mut out: Vec<SequenceStep> = Vec::with_capacity(steps.len());
+    let mut i = 0;
+    while i < steps.len() {
+        if let Some((keys, used)) = leading_chord(&steps[i..]) {
+            out.push(SequenceStep::Keys { keys });
+            i += used;
+            continue;
+        }
+        match (&steps[i], steps.get(i + 1)) {
+            (SequenceStep::ButtonDown { button }, Some(SequenceStep::ButtonUp { button: up }))
+                if button == up =>
+            {
+                out.push(SequenceStep::Click { button: *button });
+                i += 2;
+                continue;
+            }
+            (SequenceStep::Delay { ms }, _) => match out.last_mut() {
+                Some(SequenceStep::Delay { ms: total }) => *total = total.saturating_add(*ms),
+                _ => out.push(steps[i].clone()),
+            },
+            _ => out.push(steps[i].clone()),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The chord `steps` starts with: its keys in press order and the steps it spans.
+fn leading_chord(steps: &[SequenceStep]) -> Option<(Vec<Key>, usize)> {
+    let mut keys = Vec::new();
+    for step in steps {
+        match step {
+            SequenceStep::KeyDown { key } if !keys.contains(key) => keys.push(*key),
+            SequenceStep::KeyDown { .. } => return None,
+            _ => break,
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    let ups = steps.get(keys.len()..2 * keys.len())?;
+    let all_released = keys.iter().all(|key| {
+        ups.iter()
+            .any(|step| matches!(step, SequenceStep::KeyUp { key: up } if up == key))
+    });
+    all_released.then(|| {
+        let used = 2 * keys.len();
+        (keys, used)
+    })
 }
 
 /// Which physical devices the backend takes over. Ignored on Windows, where the
@@ -405,31 +534,18 @@ fn walk_layer(value: &toml::Value, path: &str) -> Result<(), ConfigError> {
     if let Some(bindings) = table.get("bindings").and_then(|v| v.as_table()) {
         let bindings_path = format!("{path}.bindings");
         for (button, action) in bindings {
-            if !is_known_button_key(button) {
-                return Err(unknown_field(&bindings_path, button));
+            if let Err(error) =
+                Button::deserialize(StrDeserializer::<ValueError>::new(button.as_str()))
+            {
+                return Err(invalid(
+                    format!("{bindings_path}.{button}"),
+                    format!("unknown field `{button}`: {error}"),
+                ));
             }
             walk_action(action, &format!("{bindings_path}.{button}"))?;
         }
     }
     Ok(())
-}
-
-fn is_known_button_key(key: &str) -> bool {
-    matches!(
-        key,
-        "left"
-            | "right"
-            | "middle"
-            | "back"
-            | "forward"
-            | "extra1"
-            | "extra2"
-            | "extra3"
-            | "wheel_up"
-            | "wheel_down"
-            | "wheel_left"
-            | "wheel_right"
-    )
 }
 
 fn walk_action(value: &toml::Value, path: &str) -> Result<(), ConfigError> {
@@ -457,7 +573,7 @@ fn walk_action(value: &toml::Value, path: &str) -> Result<(), ConfigError> {
         ],
         "layer_hold" | "layer_toggle" => &["type", "layer"],
         "run" => &["type", "argv"],
-        "sequence" => &["type", "steps"],
+        "sequence" => &["type", "steps", "playback", "times", "gap_ms"],
         _ => return Ok(()),
     };
     check_allowed(table, path, allowed)?;
@@ -481,7 +597,8 @@ fn walk_sequence_step(value: &toml::Value, path: &str) -> Result<(), ConfigError
     let allowed: &[&str] = match kind {
         "keys" => &["type", "keys"],
         "key_down" | "key_up" => &["type", "key"],
-        "click" => &["type", "button"],
+        "click" | "button_down" | "button_up" => &["type", "button"],
+        "wheel" => &["type", "direction", "notches"],
         "delay" => &["type", "ms"],
         _ => return Ok(()),
     };
@@ -585,12 +702,14 @@ impl Config {
     /// - Profile names non-empty and unique (case-insensitive).
     /// - Each profile has 1..=MAX_LAYERS layers.
     /// - Layer numbers in `LayerHold`/`LayerToggle` are 1..=that profile's layer count.
-    /// - `Button`/`DoubleClick` targets are not wheel buttons.
+    /// - `Button`/`DoubleClick` targets and `Click`/`ButtonDown`/`ButtonUp` steps are
+    ///   neither wheel directions nor key triggers.
     /// - `Keys` and `Sequence::Keys` non-empty; `Run.argv` non-empty with non-empty argv[0].
     /// - Scroll: 0 < speed <= max_speed <= 1000, 0 <= acceleration <= 10_000, all
     ///   finite; inertia_ms <= 5000; rate_hz in 30..=1000; steps in 1..=100;
     ///   repeat_ms 0 or >= 10.
-    /// - Sequence: at most 64 steps, total delay <= 10_000 ms.
+    /// - Sequence: at most 512 steps, total delay of one run <= 60_000 ms, `times` in
+    ///   1..=1000, `gap_ms` <= 60_000, `Wheel` notches in 1..=100.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.version != CONFIG_VERSION {
             return Err(invalid(
@@ -681,7 +800,7 @@ impl Config {
             let layer_count = profile.layers.len();
             for (li, layer) in profile.layers.iter().enumerate() {
                 for (button, action) in &layer.bindings {
-                    let at = format!("{profile_at}.layers[{li}].bindings.{}", button_key(*button));
+                    let at = format!("{profile_at}.layers[{li}].bindings.{}", button.name());
                     validate_action(action, &at, layer_count)?;
                 }
             }
@@ -702,23 +821,6 @@ impl Config {
     }
 }
 
-fn button_key(button: Button) -> &'static str {
-    match button {
-        Button::Left => "left",
-        Button::Right => "right",
-        Button::Middle => "middle",
-        Button::Back => "back",
-        Button::Forward => "forward",
-        Button::Extra1 => "extra1",
-        Button::Extra2 => "extra2",
-        Button::Extra3 => "extra3",
-        Button::WheelUp => "wheel_up",
-        Button::WheelDown => "wheel_down",
-        Button::WheelLeft => "wheel_left",
-        Button::WheelRight => "wheel_right",
-    }
-}
-
 fn invalid(at: impl Into<String>, message: impl Into<String>) -> ConfigError {
     ConfigError::Invalid {
         at: at.into(),
@@ -730,10 +832,10 @@ fn validate_action(action: &Action, at: &str, layer_count: usize) -> Result<(), 
     match action {
         Action::Default | Action::Disabled => {}
         Action::Button { button } | Action::DoubleClick { button } => {
-            if button.is_wheel() {
+            if !is_output_button(*button) {
                 return Err(invalid(
                     at,
-                    "Button/DoubleClick targets must not be wheel buttons",
+                    "Button/DoubleClick targets must be mouse buttons, not wheel directions or key triggers",
                 ));
             }
         }
@@ -801,9 +903,20 @@ fn validate_action(action: &Action, at: &str, layer_count: usize) -> Result<(), 
                 ));
             }
         }
-        Action::Sequence { steps } => {
-            if steps.len() > 64 {
-                return Err(invalid(at, "a Sequence may have at most 64 steps"));
+        Action::Sequence {
+            steps,
+            playback: _,
+            times,
+            gap_ms,
+        } => {
+            if steps.len() > MAX_SEQUENCE_STEPS {
+                return Err(invalid(at, "a Sequence may have at most 512 steps"));
+            }
+            if !(1..=MAX_SEQUENCE_TIMES).contains(times) {
+                return Err(invalid(at, "sequence times must be in 1..=1000"));
+            }
+            if *gap_ms > MAX_GAP_MS {
+                return Err(invalid(at, "sequence gap_ms must be <= 60000"));
             }
             let mut total_delay: u64 = 0;
             for (si, step) in steps.iter().enumerate() {
@@ -814,11 +927,21 @@ fn validate_action(action: &Action, at: &str, layer_count: usize) -> Result<(), 
                             return Err(invalid(step_at, "Sequence::Keys must not be empty"));
                         }
                     }
-                    SequenceStep::Click { button } => {
-                        if button.is_wheel() {
+                    SequenceStep::Click { button }
+                    | SequenceStep::ButtonDown { button }
+                    | SequenceStep::ButtonUp { button } => {
+                        if !is_output_button(*button) {
                             return Err(invalid(
                                 step_at,
-                                "Sequence::Click targets must not be wheel buttons",
+                                "Sequence button steps must name mouse buttons, not wheel directions or key triggers",
+                            ));
+                        }
+                    }
+                    SequenceStep::Wheel { notches, .. } => {
+                        if !(1..=MAX_WHEEL_NOTCHES).contains(notches) {
+                            return Err(invalid(
+                                step_at,
+                                "Sequence::Wheel notches must be in 1..=100",
                             ));
                         }
                     }
@@ -828,12 +951,17 @@ fn validate_action(action: &Action, at: &str, layer_count: usize) -> Result<(), 
                     SequenceStep::KeyDown { .. } | SequenceStep::KeyUp { .. } => {}
                 }
             }
-            if total_delay > 10_000 {
-                return Err(invalid(at, "sequence total delay must not exceed 10000 ms"));
+            if total_delay > MAX_SEQUENCE_DELAY_MS {
+                return Err(invalid(at, "sequence total delay must not exceed 60000 ms"));
             }
         }
     }
     Ok(())
+}
+
+/// Whether an action can press `button`.
+fn is_output_button(button: Button) -> bool {
+    !button.is_wheel() && !button.is_key()
 }
 
 impl AppMatch {
@@ -971,6 +1099,244 @@ name = "Layer 2"
                 message
             }
             other => panic!("expected Invalid at {expected_at}, got {other:?}"),
+        }
+    }
+
+    fn sequence(steps: Vec<SequenceStep>) -> Action {
+        Action::Sequence {
+            steps,
+            playback: Playback::Once,
+            times: 1,
+            gap_ms: 0,
+        }
+    }
+
+    /// Written by the release before macros: defaults of the new fields stay out.
+    const OLD_CANONICAL: &str = r#"version = 1
+
+[[profiles]]
+name = "Default"
+enabled = true
+inherit_default = true
+
+[[profiles.layers]]
+name = "Layer 1"
+
+[profiles.layers.bindings.back]
+type = "sequence"
+
+[[profiles.layers.bindings.back.steps]]
+type = "keys"
+keys = [
+    "ctrl",
+    "c",
+]
+
+[[profiles.layers.bindings.back.steps]]
+type = "delay"
+ms = 50
+
+[[profiles.layers.bindings.back.steps]]
+type = "key_down"
+key = "shift"
+
+[[profiles.layers.bindings.back.steps]]
+type = "click"
+button = "left"
+
+[[profiles.layers.bindings.back.steps]]
+type = "key_up"
+key = "shift"
+
+[profiles.layers.bindings.forward]
+type = "keys"
+keys = ["f13"]
+mode = "tap"
+
+[profiles.layers.bindings.extra1]
+type = "sequence"
+steps = []
+
+[devices]
+"#;
+
+    #[test]
+    fn old_config_roundtrips_byte_for_byte() {
+        let config = Config::from_toml(OLD_CANONICAL).unwrap();
+        assert_eq!(config.to_toml().unwrap(), OLD_CANONICAL);
+    }
+
+    #[test]
+    fn macro_fields_parse_roundtrip_and_are_limited() {
+        let text = "version = 1\n[[profiles]]\nname = \"Default\"\n[[profiles.layers]]\n\
+            [profiles.layers.bindings]\n\
+            key_f13 = { type = \"sequence\", playback = \"while_held\", gap_ms = 5, steps = [\
+            { type = \"button_down\", button = \"extra4\" }, { type = \"button_up\", button = \"extra4\" },\
+            { type = \"wheel\", direction = \"up\", notches = 100 }] }\n\
+            key_digit1 = { type = \"sequence\", times = 1000, steps = [] }\n";
+        let config = Config::from_toml(text).unwrap();
+        let bindings = &config.profiles[0].layers[0].bindings;
+        assert!(matches!(
+            bindings[&Button::Key(Key::F13)],
+            Action::Sequence {
+                playback: Playback::WhileHeld,
+                times: 1,
+                gap_ms: 5,
+                ..
+            }
+        ));
+        assert_eq!(
+            Config::from_toml(&config.to_toml().unwrap()).unwrap(),
+            config
+        );
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
+
+        let at = "profiles[0].layers[0].bindings.back";
+        for (times, gap_ms) in [(0, 0), (1001, 0), (1, 60_001)] {
+            let mut c = base_config();
+            let action = Action::Sequence {
+                steps: vec![],
+                playback: Playback::Once,
+                times,
+                gap_ms,
+            };
+            set_binding(&mut c, 0, 0, Button::Back, action);
+            assert_invalid_at(&c, at);
+        }
+        for notches in [0, 101] {
+            let mut c = base_config();
+            let step = SequenceStep::Wheel {
+                direction: ScrollDirection::Up,
+                notches,
+            };
+            set_binding(&mut c, 0, 0, Button::Back, sequence(vec![step]));
+            assert_invalid_at(&c, &format!("{at}.steps[0]"));
+        }
+    }
+
+    #[test]
+    fn key_triggers_and_wheels_are_not_outputs() {
+        let at = "profiles[0].layers[0].bindings.back";
+        for button in [Button::Key(Key::F13), Button::WheelUp] {
+            for action in [Action::Button { button }, Action::DoubleClick { button }] {
+                let mut c = base_config();
+                set_binding(&mut c, 0, 0, Button::Back, action);
+                assert_invalid_at(&c, at);
+            }
+            for step in [
+                SequenceStep::Click { button },
+                SequenceStep::ButtonDown { button },
+                SequenceStep::ButtonUp { button },
+            ] {
+                let mut c = base_config();
+                set_binding(&mut c, 0, 0, Button::Back, sequence(vec![step]));
+                assert_invalid_at(&c, &format!("{at}.steps[0]"));
+            }
+        }
+        let mut c = base_config();
+        let action = Action::Button {
+            button: Button::Extra11,
+        };
+        set_binding(&mut c, 0, 0, Button::Key(Key::F13), action);
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn unknown_button_names_and_new_step_fields_are_rejected() {
+        let head = "version = 1\n[[profiles]]\nname = \"Default\"\n[[profiles.layers]]\n[profiles.layers.bindings]\n";
+        let bindings = "profiles[0].layers[0].bindings";
+        let error =
+            Config::from_toml(&format!("{head}key_f99 = {{ type = \"disabled\" }}\n")).unwrap_err();
+        let message = assert_error_at(error, &format!("{bindings}.key_f99"));
+        assert!(message.contains("unknown button name"), "{message}");
+        let error = Config::from_toml(&format!(
+            "{head}back = {{ type = \"sequence\", steps = [{{ type = \"wheel\", direction = \"up\", notches = 1, x = 1 }}] }}\n"
+        ))
+        .unwrap_err();
+        assert_error_at(error, &format!("{bindings}.back.steps[0].x"));
+    }
+
+    #[test]
+    fn simplify_steps_merges_taps_chords_clicks_and_delays() {
+        use SequenceStep::{ButtonDown, ButtonUp, Click, Delay, KeyDown, KeyUp, Keys};
+        let down = |key| KeyDown { key };
+        let up = |key| KeyUp { key };
+        let chord = |keys: &[Key]| Keys {
+            keys: keys.to_vec(),
+        };
+        let button = Button::Left;
+        let delay = |ms| Delay { ms };
+        let (a, c, ctrl, v) = (Key::A, Key::C, Key::Ctrl, Key::V);
+
+        let cases = [
+            (vec![down(a), up(a)], vec![chord(&[a])]),
+            (
+                vec![down(ctrl), down(c), up(c), up(ctrl)],
+                vec![chord(&[ctrl, c])],
+            ),
+            // Any release order.
+            (
+                vec![down(ctrl), down(c), up(ctrl), up(c)],
+                vec![chord(&[ctrl, c])],
+            ),
+            // Two taps under one modifier: only the taps merge.
+            (
+                vec![down(ctrl), down(c), up(c), down(v), up(v), up(ctrl)],
+                vec![down(ctrl), chord(&[c]), chord(&[v]), up(ctrl)],
+            ),
+            (
+                vec![ButtonDown { button }, ButtonUp { button }],
+                vec![Click { button }],
+            ),
+            (
+                vec![
+                    delay(1),
+                    delay(2),
+                    delay(3),
+                    down(a),
+                    up(a),
+                    delay(u32::MAX),
+                    delay(1),
+                ],
+                vec![delay(6), chord(&[a]), delay(u32::MAX)],
+            ),
+            // Separated presses and releases are left alone.
+            (
+                vec![down(a), delay(5), up(a)],
+                vec![down(a), delay(5), up(a)],
+            ),
+            (
+                vec![down(ctrl), down(c), up(c), delay(5), up(ctrl)],
+                vec![down(ctrl), chord(&[c]), delay(5), up(ctrl)],
+            ),
+            (
+                vec![ButtonDown { button }, down(a), ButtonUp { button }],
+                vec![ButtonDown { button }, down(a), ButtonUp { button }],
+            ),
+            (
+                vec![
+                    ButtonDown { button },
+                    ButtonUp {
+                        button: Button::Right,
+                    },
+                ],
+                vec![
+                    ButtonDown { button },
+                    ButtonUp {
+                        button: Button::Right,
+                    },
+                ],
+            ),
+            (vec![down(a), up(c)], vec![down(a), up(c)]),
+            (
+                vec![down(a), down(a), up(a), up(a)],
+                vec![down(a), chord(&[a]), up(a)],
+            ),
+            (vec![up(a), down(a)], vec![up(a), down(a)]),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(simplify_steps(input.clone()), expected, "{input:?}");
         }
     }
 
@@ -1252,9 +1618,7 @@ name = "Layer 2"
             0,
             0,
             Button::Back,
-            Action::Sequence {
-                steps: vec![SequenceStep::Keys { keys: vec![] }],
-            },
+            sequence(vec![SequenceStep::Keys { keys: vec![] }]),
         );
         assert_invalid_at(&c, "profiles[0].layers[0].bindings.back.steps[0]");
     }
@@ -1459,27 +1823,30 @@ name = "Layer 2"
     #[test]
     fn validate_sequence_max_steps() {
         let mut c = base_config();
-        let steps = vec![SequenceStep::Delay { ms: 0 }; 65];
-        set_binding(&mut c, 0, 0, Button::Back, Action::Sequence { steps });
+        let steps = vec![SequenceStep::Delay { ms: 0 }; 513];
+        set_binding(&mut c, 0, 0, Button::Back, sequence(steps));
         assert_invalid_at(&c, "profiles[0].layers[0].bindings.back");
+        let steps = vec![SequenceStep::Delay { ms: 0 }; 512];
+        set_binding(&mut c, 0, 0, Button::Back, sequence(steps));
+        c.validate().unwrap();
     }
 
     #[test]
     fn validate_sequence_total_delay() {
         let mut c = base_config();
         let steps = vec![
-            SequenceStep::Delay { ms: 6000 },
-            SequenceStep::Delay { ms: 4001 },
+            SequenceStep::Delay { ms: 30_000 },
+            SequenceStep::Delay { ms: 30_001 },
         ];
-        set_binding(&mut c, 0, 0, Button::Back, Action::Sequence { steps });
+        set_binding(&mut c, 0, 0, Button::Back, sequence(steps));
         assert_invalid_at(&c, "profiles[0].layers[0].bindings.back");
 
         let mut c = base_config();
         let steps = vec![
-            SequenceStep::Delay { ms: 6000 },
-            SequenceStep::Delay { ms: 4000 },
+            SequenceStep::Delay { ms: 30_000 },
+            SequenceStep::Delay { ms: 30_000 },
         ];
-        set_binding(&mut c, 0, 0, Button::Back, Action::Sequence { steps });
+        set_binding(&mut c, 0, 0, Button::Back, sequence(steps));
         c.validate().unwrap();
     }
 
@@ -1491,11 +1858,9 @@ name = "Layer 2"
             0,
             0,
             Button::Back,
-            Action::Sequence {
-                steps: vec![SequenceStep::Click {
-                    button: Button::WheelLeft,
-                }],
-            },
+            sequence(vec![SequenceStep::Click {
+                button: Button::WheelLeft,
+            }]),
         );
         assert_invalid_at(&c, "profiles[0].layers[0].bindings.back.steps[0]");
     }
@@ -1821,7 +2186,20 @@ name = "Layer 2"
             ),
         ];
         let sequence = Action::Sequence {
+            playback: Playback::Toggle,
+            times: 3,
+            gap_ms: 20,
             steps: vec![
+                SequenceStep::ButtonDown {
+                    button: Button::Extra11,
+                },
+                SequenceStep::ButtonUp {
+                    button: Button::Extra11,
+                },
+                SequenceStep::Wheel {
+                    direction: ScrollDirection::Left,
+                    notches: 2,
+                },
                 SequenceStep::Keys {
                     keys: vec![Key::C, Key::D],
                 },

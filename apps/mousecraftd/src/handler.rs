@@ -144,7 +144,7 @@ impl RequestHandler for DaemonHandler {
             }),
             RequestBody::CaptureButton { timeout_ms } => {
                 let timeout_ms = clamp_capture_timeout(timeout_ms);
-                match self.shared.capture.wait(conn, timeout_ms) {
+                match self.shared.capture_button(conn, timeout_ms) {
                     Ok(button) => Ok(ResponseBody::Captured { button }),
                     Err(CaptureError::Busy) => Err(error(
                         ErrorCode::Busy,

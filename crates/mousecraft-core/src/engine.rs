@@ -18,7 +18,8 @@
 //! button and its ButtonUp is handled by that same action, even if the profile,
 //! layer or config changed in between. A ButtonUp without a remembered press is
 //! Passed. Repeated ButtonDown of an already-held button (key-repeat style) is
-//! Consumed without effect when the first press was consumed. A consumed press that
+//! Consumed without effect when the first press was consumed. A key trigger
+//! (`Button::Key`) is a button like any other here. A consumed press that
 //! `set_config` or `set_paused(true)` releases early leaves a one-shot marker, so its
 //! next physical ButtonUp is Consumed (and then forgotten) instead of passed through.
 //!
@@ -30,8 +31,10 @@
 //! accumulations are still Consumed. A reversal zeroes the opposite direction's
 //! accumulator on the same axis, and at most 16 fires are performed per
 //! `InputEvent::Wheel` (any excess is dropped). `Scroll` bound to a wheel button
-//! sends `steps` notches per fire regardless of `mode`. A `Run` binding spawns at
-//! most once per `InputEvent::Wheel`, regardless of how many notches fire.
+//! sends `steps` notches per fire regardless of `mode`. A `Run` binding, a `Toggle`
+//! macro and a `Once` macro with `times > 1` fire at most once per
+//! `InputEvent::Wheel`, regardless of how many notches fire. A wheel cannot be held,
+//! so a `WhileHeld` macro on it runs once, like `Once` with `times = 1`.
 //!
 //! **Outputs.** Keyboard keys and mouse buttons are reference-counted engine-wide:
 //! a down is emitted only on a 0→1 transition and an up only on 1→0. Releasing one
@@ -40,6 +43,11 @@
 //! steps) are net-zero: if their output is already held by another binding, their
 //! down/up pair cancels in the count and emits no events at all rather than
 //! releasing and re-pressing the held output.
+//!
+//! **Physically held buttons** count as holders too: while the user holds a button
+//! that was Passed, no action or macro presses or releases it. If the user lets go
+//! while an action or macro still holds that button, the physical release is
+//! Consumed and the button goes up when its last holder lets go.
 //!
 //! **Actions** (press = ButtonDown or a wheel fire):
 //! - `Default`: Pass. `Disabled`: Consume, no output.
@@ -62,15 +70,25 @@
 //! - `LayerNext`: press → toggled layer cycles 1..=len.
 //!   (The active layer is the top held LayerHold, else the toggled layer.)
 //! - `Run{argv}`: press → `Spawn{argv}`.
-//! - `Sequence`: press → run steps; `Delay` schedules the rest via `next_deadline`.
-//!   A new press of the same button while running restarts it after first releasing
-//!   anything the sequence holds down. A sequence `KeyUp` only releases a key that
-//!   same sequence previously pressed with `KeyDown`; otherwise it is ignored.
+//! - `Sequence` (a macro): press → run the steps; `Delay` schedules the rest via
+//!   `next_deadline`. At the end of each run everything the macro still holds is
+//!   released. A sequence `KeyUp`/`ButtonUp` only releases what that same run pressed
+//!   with `KeyDown`/`ButtonDown`; otherwise it is ignored. `Wheel` emits all its
+//!   notches at once. Each button runs its own macro; other buttons do not stop it.
+//!   - `Once`: runs `times` times. A new press of the same button restarts it.
+//!   - `WhileHeld`: repeats while the button is down; release stops it at once,
+//!     dropping the remaining steps and releasing what it holds.
+//!   - `Toggle`: a press starts the loop and the next press of the same button stops
+//!     it at once, whatever that button now resolves to. Releases do nothing.
+//!
+//!   Between two runs the engine waits `gap_ms`, and never starts a run less than
+//!   10 ms after the previous one started. A late `tick` does not catch up: the
+//!   schedule restarts from the time of that tick.
 //!
 //! **Switching.** `set_active_app` changes the active profile and, only when the
 //! resolved profile index changes, resets the toggled layer to 1 and the wheel
-//! accumulators; it does not touch held buttons, which finish with their original
-//! actions. `set_config` and `set_paused(true)` first release everything currently held
+//! accumulators, and stops `Toggle` loops (returning their releases); it does not
+//! touch held buttons, which finish with their original actions. `set_config` and `set_paused(true)` first release everything currently held
 //! (keys, buttons, sequences; smooth scroll stops without inertia), flush any
 //! reference-counted outputs still down, and return those release events. While paused
 //! every event is Passed, except a one-shot swallowed ButtonUp for a consumed press
@@ -78,12 +96,14 @@
 
 use std::collections::BTreeSet;
 
-use crate::config::{Action, Config, KeyMode, ScrollDirection, ScrollMode, SequenceStep};
+use crate::config::{Action, Config, KeyMode, Playback, ScrollDirection, ScrollMode, SequenceStep};
 use crate::input::{AppInfo, Button, InputEvent, Key, OutputEvent, Timestamp, WheelAxis};
 
-const BUTTON_COUNT: usize = 12;
+const BUTTON_COUNT: usize = Button::COUNT;
 const KEY_COUNT: usize = Key::COUNT;
 const ALL_KEYS: [Key; KEY_COUNT] = Key::ALL;
+/// A looping macro never starts a run sooner than this after the previous one.
+const MIN_RUN_INTERVAL_US: u64 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
@@ -169,9 +189,22 @@ enum ScrollState {
 
 struct SequenceRun {
     action: ActionRef,
+    /// As it applies to this press: `Once` for a `WhileHeld` macro on a wheel.
+    playback: Playback,
+    /// Runs still to finish, the current one included. `None` loops until stopped.
+    runs_left: Option<u32>,
+    gap_ms: u32,
+    run_start: Timestamp,
     next_step: usize,
     deadline: Option<Timestamp>,
-    held_keys: Vec<Key>,
+    /// What the current run holds down, in press order.
+    held: Vec<HeldOutput>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldOutput {
+    Key(Key),
+    Button(Button),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -247,20 +280,28 @@ impl Engine {
         self.paused
     }
 
-    pub fn set_active_app(&mut self, app: &AppInfo, now: Timestamp) {
+    /// Returns release events for the `Toggle` loops a profile change stops.
+    pub fn set_active_app(&mut self, app: &AppInfo, now: Timestamp) -> Vec<OutputEvent> {
         let _ = now;
+        let mut out = Vec::new();
         let profile = self.config.profile_for(app);
         self.active_app = Some(app.clone());
         if profile != self.active_profile {
             self.active_profile = profile;
             self.toggled_layer = 1;
             self.wheel_accum = [0; 4];
+            for idx in 0..BUTTON_COUNT {
+                if self.running_toggle(idx).is_some() {
+                    self.finish_sequence(idx, &mut out);
+                }
+            }
         }
+        out
     }
 
     pub fn handle(&mut self, event: InputEvent, now: Timestamp) -> EngineOutput {
         if let InputEvent::ButtonUp(button) = event {
-            let idx = button_index(button);
+            let idx = button.index();
             if self.swallow_next_up[idx] {
                 self.swallow_next_up[idx] = false;
                 return EngineOutput {
@@ -270,6 +311,10 @@ impl Engine {
             }
         }
         if self.paused {
+            // A passed press from before the pause ends here.
+            if let InputEvent::ButtonUp(button) = event {
+                self.held[button.index()] = None;
+            }
             return EngineOutput {
                 disposition: Disposition::Pass,
                 events: Vec::new(),
@@ -373,7 +418,7 @@ impl Engine {
     }
 
     fn handle_button_down(&mut self, button: Button, now: Timestamp) -> EngineOutput {
-        let idx = button_index(button);
+        let idx = button.index();
         self.swallow_next_up[idx] = false;
         if let Some(held) = self.held[idx] {
             let disposition = if held.action.is_some() {
@@ -386,7 +431,7 @@ impl Engine {
                 events: Vec::new(),
             };
         }
-        match self.resolve(button) {
+        match self.running_toggle(idx).or_else(|| self.resolve(button)) {
             None => {
                 self.held[idx] = Some(HeldButton { action: None });
                 EngineOutput {
@@ -407,7 +452,7 @@ impl Engine {
     }
 
     fn handle_button_up(&mut self, button: Button, now: Timestamp) -> EngineOutput {
-        let idx = button_index(button);
+        let idx = button.index();
         let Some(held) = self.held[idx].take() else {
             return EngineOutput {
                 disposition: Disposition::Pass,
@@ -416,7 +461,12 @@ impl Engine {
         };
         match held.action {
             None => EngineOutput {
-                disposition: Disposition::Pass,
+                // An action or macro still holds it: keep it down.
+                disposition: if self.button_counts[idx] > 0 {
+                    Disposition::Consume
+                } else {
+                    Disposition::Pass
+                },
                 events: Vec::new(),
             },
             Some(aref) => {
@@ -444,7 +494,10 @@ impl Engine {
             (WheelAxis::Horizontal, true) => (Button::WheelRight, 3, 2),
         };
         self.wheel_accum[opposite_idx] = 0;
-        let Some(aref) = self.resolve(button) else {
+        let Some(aref) = self
+            .running_toggle(button.index())
+            .or_else(|| self.resolve(button))
+        else {
             self.wheel_accum[dir_idx] = 0;
             return EngineOutput {
                 disposition: Disposition::Pass,
@@ -454,8 +507,18 @@ impl Engine {
         let total = self.wheel_accum[dir_idx].saturating_add(delta.unsigned_abs());
         let fires = (total / 120).min(16);
         self.wheel_accum[dir_idx] = total % 120;
-        let is_run = matches!(aref.action(&self.config), Some(Action::Run { .. }));
-        let action_fires = if is_run { fires.min(1) } else { fires };
+        let once_per_event = match aref.action(&self.config) {
+            Some(Action::Run { .. }) => true,
+            Some(Action::Sequence {
+                playback, times, ..
+            }) => match playback {
+                Playback::Once => *times > 1,
+                Playback::Toggle => true,
+                Playback::WhileHeld => false,
+            },
+            _ => false,
+        };
+        let action_fires = if once_per_event { fires.min(1) } else { fires };
         let mut events = Vec::new();
         for _ in 0..action_fires {
             self.press_action(button, aref, now, true, &mut events);
@@ -547,7 +610,7 @@ impl Engine {
             _ => None,
         };
         if let Some(button) = target_button {
-            button_down(&mut self.button_counts, button, out);
+            self.button_down(button, out);
             return;
         }
         let double = match aref.action(&self.config) {
@@ -555,10 +618,10 @@ impl Engine {
             _ => None,
         };
         if let Some(button) = double {
-            button_down(&mut self.button_counts, button, out);
-            button_up(&mut self.button_counts, button, out);
-            button_down(&mut self.button_counts, button, out);
-            button_up(&mut self.button_counts, button, out);
+            self.button_down(button, out);
+            self.button_up(button, out);
+            self.button_down(button, out);
+            self.button_up(button, out);
             return;
         }
         let keys_mode = match aref.action(&self.config) {
@@ -657,7 +720,11 @@ impl Engine {
         }
         let is_sequence = matches!(aref.action(&self.config), Some(Action::Sequence { .. }));
         if is_sequence {
-            self.start_sequence(source, aref, now, out);
+            if self.running_toggle(source.index()).is_some() {
+                self.finish_sequence(source.index(), out);
+            } else {
+                self.start_sequence(source, aref, now, from_wheel, out);
+            }
         }
     }
 
@@ -675,7 +742,7 @@ impl Engine {
             _ => None,
         };
         if let Some(button) = target_button {
-            button_up(&mut self.button_counts, button, out);
+            self.button_up(button, out);
             return;
         }
         let keys_hold = match aref.action(&self.config) {
@@ -696,6 +763,20 @@ impl Engine {
         let is_scroll = matches!(aref.action(&self.config), Some(Action::Scroll { .. }));
         if is_scroll {
             self.release_scroll(source, now, from_wheel, stop_scroll);
+            return;
+        }
+        let while_held = matches!(
+            aref.action(&self.config),
+            Some(Action::Sequence {
+                playback: Playback::WhileHeld,
+                ..
+            })
+        );
+        if while_held {
+            // A wheel fire is not a hold: its single run finishes on its own.
+            if !from_wheel {
+                self.finish_sequence(source.index(), out);
+            }
             return;
         }
         let is_layer_hold = matches!(aref.action(&self.config), Some(Action::LayerHold { .. }));
@@ -722,7 +803,7 @@ impl Engine {
             emit_wheel_steps(params.direction, params.steps, out);
             return;
         }
-        let idx = button_index(source);
+        let idx = source.index();
         match params.mode {
             ScrollMode::Smooth => {
                 let dt = 1.0 / params.rate_hz as f64;
@@ -770,7 +851,7 @@ impl Engine {
         if from_wheel && !stop_scroll {
             return;
         }
-        let idx = button_index(source);
+        let idx = source.index();
         if stop_scroll {
             self.scrolls[idx] = None;
             return;
@@ -802,30 +883,113 @@ impl Engine {
         }
     }
 
+    fn running_toggle(&self, idx: usize) -> Option<ActionRef> {
+        self.sequences[idx]
+            .as_ref()
+            .filter(|run| run.playback == Playback::Toggle)
+            .map(|run| run.action)
+    }
+
     fn start_sequence(
         &mut self,
         source: Button,
         aref: ActionRef,
         now: Timestamp,
+        from_wheel: bool,
         out: &mut Vec<OutputEvent>,
     ) {
-        let idx = button_index(source);
+        let Some(&Action::Sequence {
+            playback,
+            times,
+            gap_ms,
+            ..
+        }) = aref.action(&self.config)
+        else {
+            return;
+        };
+        let (playback, runs_left) = match playback {
+            Playback::WhileHeld if from_wheel => (Playback::Once, Some(1)),
+            Playback::Once => (playback, Some(times)),
+            Playback::WhileHeld | Playback::Toggle => (playback, None),
+        };
+        let idx = source.index();
         self.finish_sequence(idx, out);
         self.sequences[idx] = Some(SequenceRun {
             action: aref,
+            playback,
+            runs_left,
+            gap_ms,
+            run_start: now,
             next_step: 0,
             deadline: None,
-            held_keys: Vec::new(),
+            held: Vec::new(),
         });
         self.advance_sequence(idx, now, out);
     }
 
+    /// Stop the macro on `idx`, releasing what it holds.
     fn finish_sequence(&mut self, idx: usize, out: &mut Vec<OutputEvent>) {
         if let Some(run) = self.sequences[idx].take() {
-            for key in run.held_keys.iter().rev() {
-                key_up(&mut self.key_counts, *key, out);
+            self.release_outputs(&run.held, out);
+        }
+    }
+
+    fn release_outputs(&mut self, held: &[HeldOutput], out: &mut Vec<OutputEvent>) {
+        for output in held.iter().rev() {
+            match *output {
+                HeldOutput::Key(key) => key_up(&mut self.key_counts, key, out),
+                HeldOutput::Button(button) => self.button_up(button, out),
             }
         }
+    }
+
+    /// The steps ran to the end: release, then stop or schedule the next run.
+    fn end_run(&mut self, idx: usize, now: Timestamp, out: &mut Vec<OutputEvent>) {
+        let Some(mut run) = self.sequences[idx].take() else {
+            return;
+        };
+        self.release_outputs(&run.held, out);
+        run.held.clear();
+        if let Some(left) = &mut run.runs_left {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                return;
+            }
+        }
+        let after_gap = now.0.saturating_add(run.gap_ms as u64 * 1000);
+        let floor = run.run_start.0.saturating_add(MIN_RUN_INTERVAL_US);
+        run.next_step = 0;
+        run.deadline = Some(Timestamp(after_gap.max(floor)));
+        self.sequences[idx] = Some(run);
+    }
+
+    fn button_down(&mut self, button: Button, out: &mut Vec<OutputEvent>) {
+        let idx = button.index();
+        if self.button_counts[idx] == 0 && !self.physically_held(button) {
+            out.push(OutputEvent::Button {
+                button,
+                pressed: true,
+            });
+        }
+        self.button_counts[idx] = self.button_counts[idx].saturating_add(1);
+    }
+
+    fn button_up(&mut self, button: Button, out: &mut Vec<OutputEvent>) {
+        let idx = button.index();
+        if self.button_counts[idx] > 0 {
+            self.button_counts[idx] -= 1;
+            if self.button_counts[idx] == 0 && !self.physically_held(button) {
+                out.push(OutputEvent::Button {
+                    button,
+                    pressed: false,
+                });
+            }
+        }
+    }
+
+    /// The user holds `button` and applications saw the press.
+    fn physically_held(&self, button: Button) -> bool {
+        matches!(self.held[button.index()], Some(HeldButton { action: None }))
     }
 
     fn tick_sequence_at(&mut self, idx: usize, now: Timestamp, out: &mut Vec<OutputEvent>) {
@@ -843,6 +1007,11 @@ impl Engine {
     }
 
     fn advance_sequence(&mut self, idx: usize, now: Timestamp, out: &mut Vec<OutputEvent>) {
+        if let Some(run) = self.sequences[idx].as_mut()
+            && run.next_step == 0
+        {
+            run.run_start = now;
+        }
         loop {
             let Some(run) = self.sequences[idx].as_ref() else {
                 return;
@@ -850,7 +1019,7 @@ impl Engine {
             let aref = run.action;
             let next_step = run.next_step;
             let step_next = match aref.action(&self.config) {
-                Some(Action::Sequence { steps }) => match steps.get(next_step) {
+                Some(Action::Sequence { steps, .. }) => match steps.get(next_step) {
                     None => StepNext::Finish,
                     Some(SequenceStep::Keys { keys }) => {
                         for key in keys {
@@ -861,50 +1030,55 @@ impl Engine {
                         }
                         StepNext::Continue
                     }
-                    Some(SequenceStep::KeyDown { key }) => StepNext::KeyDown(*key),
-                    Some(SequenceStep::KeyUp { key }) => StepNext::KeyUp(*key),
+                    Some(SequenceStep::KeyDown { key }) => StepNext::Down(HeldOutput::Key(*key)),
+                    Some(SequenceStep::KeyUp { key }) => StepNext::Up(HeldOutput::Key(*key)),
                     Some(SequenceStep::Click { button }) => StepNext::Click(*button),
+                    Some(SequenceStep::ButtonDown { button }) => {
+                        StepNext::Down(HeldOutput::Button(*button))
+                    }
+                    Some(SequenceStep::ButtonUp { button }) => {
+                        StepNext::Up(HeldOutput::Button(*button))
+                    }
+                    Some(SequenceStep::Wheel { direction, notches }) => {
+                        emit_wheel_steps(*direction, *notches, out);
+                        StepNext::Continue
+                    }
                     Some(SequenceStep::Delay { ms }) => StepNext::Delay(*ms),
                 },
                 _ => StepNext::Finish,
             };
+            if matches!(step_next, StepNext::Finish) {
+                self.end_run(idx, now, out);
+                return;
+            }
+            if let Some(run) = self.sequences[idx].as_mut() {
+                run.next_step = next_step + 1;
+            }
             match step_next {
-                StepNext::Finish => {
-                    self.finish_sequence(idx, out);
-                    return;
-                }
-                StepNext::Continue => {
+                StepNext::Finish | StepNext::Continue => {}
+                StepNext::Down(output) => {
+                    match output {
+                        HeldOutput::Key(key) => key_down(&mut self.key_counts, key, out),
+                        HeldOutput::Button(button) => self.button_down(button, out),
+                    }
                     if let Some(run) = self.sequences[idx].as_mut() {
-                        run.next_step = next_step + 1;
+                        run.held.push(output);
                     }
                 }
-                StepNext::KeyDown(key) => {
-                    key_down(&mut self.key_counts, key, out);
-                    if let Some(run) = self.sequences[idx].as_mut() {
-                        run.held_keys.push(key);
-                        run.next_step = next_step + 1;
-                    }
-                }
-                StepNext::KeyUp(key) => {
-                    if let Some(run) = self.sequences[idx].as_mut() {
-                        if let Some(pos) = run.held_keys.iter().rposition(|&k| k == key) {
-                            run.held_keys.remove(pos);
-                            key_up(&mut self.key_counts, key, out);
-                        }
-                        run.next_step = next_step + 1;
+                StepNext::Up(output) => {
+                    let pressed_here = self.sequences[idx].as_mut().and_then(|run| {
+                        let pos = run.held.iter().rposition(|&held| held == output)?;
+                        Some(run.held.remove(pos))
+                    });
+                    if let Some(output) = pressed_here {
+                        self.release_outputs(&[output], out);
                     }
                 }
                 StepNext::Click(button) => {
-                    button_down(&mut self.button_counts, button, out);
-                    button_up(&mut self.button_counts, button, out);
-                    if let Some(run) = self.sequences[idx].as_mut() {
-                        run.next_step = next_step + 1;
-                    }
+                    self.button_down(button, out);
+                    self.button_up(button, out);
                 }
                 StepNext::Delay(ms) => {
-                    if let Some(run) = self.sequences[idx].as_mut() {
-                        run.next_step = next_step + 1;
-                    }
                     if ms == 0 {
                         continue;
                     }
@@ -983,15 +1157,12 @@ impl Engine {
 
     fn release_all(&mut self, now: Timestamp) -> Vec<OutputEvent> {
         let mut out = Vec::new();
-        for &button in &Button::ALL {
-            let idx = button_index(button);
-            if let Some(held) = self.held[idx].take() {
-                if held.action.is_some() {
-                    self.swallow_next_up[idx] = true;
-                }
-                if let Some(aref) = held.action {
-                    self.release_action(button, aref, now, false, true, &mut out);
-                }
+        // Passed presses are kept: the user still holds those buttons.
+        for idx in 0..BUTTON_COUNT {
+            if let Some(HeldButton { action: Some(aref) }) = self.held[idx] {
+                self.held[idx] = None;
+                self.swallow_next_up[idx] = true;
+                self.release_action(aref.button, aref, now, false, true, &mut out);
             }
         }
         for idx in 0..BUTTON_COUNT {
@@ -1008,9 +1179,13 @@ impl Engine {
                 });
             }
         }
-        for (idx, &button) in Button::ALL.iter().enumerate() {
+        for button in Button::ALL {
+            let idx = button.index();
             if self.button_counts[idx] > 0 {
                 self.button_counts[idx] = 0;
+                if self.physically_held(button) {
+                    continue;
+                }
                 out.push(OutputEvent::Button {
                     button,
                     pressed: false,
@@ -1045,127 +1220,15 @@ struct ScrollParams {
 
 enum StepNext {
     Continue,
-    KeyDown(Key),
-    KeyUp(Key),
+    Down(HeldOutput),
+    Up(HeldOutput),
     Click(Button),
     Delay(u32),
     Finish,
 }
 
-fn key_index(key: Key) -> usize {
-    // Exhaustive so adding a Key variant fails to compile until it is mapped.
-    match key {
-        Key::Ctrl => 0,
-        Key::Shift => 1,
-        Key::Alt => 2,
-        Key::Super => 3,
-        Key::A => 4,
-        Key::B => 5,
-        Key::C => 6,
-        Key::D => 7,
-        Key::E => 8,
-        Key::F => 9,
-        Key::G => 10,
-        Key::H => 11,
-        Key::I => 12,
-        Key::J => 13,
-        Key::K => 14,
-        Key::L => 15,
-        Key::M => 16,
-        Key::N => 17,
-        Key::O => 18,
-        Key::P => 19,
-        Key::Q => 20,
-        Key::R => 21,
-        Key::S => 22,
-        Key::T => 23,
-        Key::U => 24,
-        Key::V => 25,
-        Key::W => 26,
-        Key::X => 27,
-        Key::Y => 28,
-        Key::Z => 29,
-        Key::Digit0 => 30,
-        Key::Digit1 => 31,
-        Key::Digit2 => 32,
-        Key::Digit3 => 33,
-        Key::Digit4 => 34,
-        Key::Digit5 => 35,
-        Key::Digit6 => 36,
-        Key::Digit7 => 37,
-        Key::Digit8 => 38,
-        Key::Digit9 => 39,
-        Key::F1 => 40,
-        Key::F2 => 41,
-        Key::F3 => 42,
-        Key::F4 => 43,
-        Key::F5 => 44,
-        Key::F6 => 45,
-        Key::F7 => 46,
-        Key::F8 => 47,
-        Key::F9 => 48,
-        Key::F10 => 49,
-        Key::F11 => 50,
-        Key::F12 => 51,
-        Key::F13 => 52,
-        Key::F14 => 53,
-        Key::F15 => 54,
-        Key::F16 => 55,
-        Key::F17 => 56,
-        Key::F18 => 57,
-        Key::F19 => 58,
-        Key::F20 => 59,
-        Key::F21 => 60,
-        Key::F22 => 61,
-        Key::F23 => 62,
-        Key::F24 => 63,
-        Key::Escape => 64,
-        Key::Tab => 65,
-        Key::CapsLock => 66,
-        Key::Space => 67,
-        Key::Enter => 68,
-        Key::Backspace => 69,
-        Key::Delete => 70,
-        Key::Insert => 71,
-        Key::Home => 72,
-        Key::End => 73,
-        Key::PageUp => 74,
-        Key::PageDown => 75,
-        Key::Up => 76,
-        Key::Down => 77,
-        Key::Left => 78,
-        Key::Right => 79,
-        Key::PrintScreen => 80,
-        Key::ScrollLock => 81,
-        Key::Pause => 82,
-        Key::Menu => 83,
-        Key::Minus => 84,
-        Key::Equal => 85,
-        Key::LeftBracket => 86,
-        Key::RightBracket => 87,
-        Key::Backslash => 88,
-        Key::Semicolon => 89,
-        Key::Apostrophe => 90,
-        Key::Grave => 91,
-        Key::Comma => 92,
-        Key::Period => 93,
-        Key::Slash => 94,
-        Key::VolumeUp => 95,
-        Key::VolumeDown => 96,
-        Key::VolumeMute => 97,
-        Key::MediaPlayPause => 98,
-        Key::MediaNext => 99,
-        Key::MediaPrevious => 100,
-        Key::MediaStop => 101,
-        Key::BrowserBack => 102,
-        Key::BrowserForward => 103,
-        Key::BrowserRefresh => 104,
-        Key::BrowserHome => 105,
-    }
-}
-
 fn key_down(counts: &mut [u32; KEY_COUNT], key: Key, out: &mut Vec<OutputEvent>) {
-    let idx = key_index(key);
+    let idx = key.index();
     if counts[idx] == 0 {
         out.push(OutputEvent::Key { key, pressed: true });
     }
@@ -1173,7 +1236,7 @@ fn key_down(counts: &mut [u32; KEY_COUNT], key: Key, out: &mut Vec<OutputEvent>)
 }
 
 fn key_up(counts: &mut [u32; KEY_COUNT], key: Key, out: &mut Vec<OutputEvent>) {
-    let idx = key_index(key);
+    let idx = key.index();
     if counts[idx] > 0 {
         counts[idx] -= 1;
         if counts[idx] == 0 {
@@ -1182,47 +1245,6 @@ fn key_up(counts: &mut [u32; KEY_COUNT], key: Key, out: &mut Vec<OutputEvent>) {
                 pressed: false,
             });
         }
-    }
-}
-
-fn button_down(counts: &mut [u32; BUTTON_COUNT], button: Button, out: &mut Vec<OutputEvent>) {
-    let idx = button_index(button);
-    if counts[idx] == 0 {
-        out.push(OutputEvent::Button {
-            button,
-            pressed: true,
-        });
-    }
-    counts[idx] = counts[idx].saturating_add(1);
-}
-
-fn button_up(counts: &mut [u32; BUTTON_COUNT], button: Button, out: &mut Vec<OutputEvent>) {
-    let idx = button_index(button);
-    if counts[idx] > 0 {
-        counts[idx] -= 1;
-        if counts[idx] == 0 {
-            out.push(OutputEvent::Button {
-                button,
-                pressed: false,
-            });
-        }
-    }
-}
-
-fn button_index(button: Button) -> usize {
-    match button {
-        Button::Left => 0,
-        Button::Right => 1,
-        Button::Middle => 2,
-        Button::Back => 3,
-        Button::Forward => 4,
-        Button::Extra1 => 5,
-        Button::Extra2 => 6,
-        Button::Extra3 => 7,
-        Button::WheelUp => 8,
-        Button::WheelDown => 9,
-        Button::WheelLeft => 10,
-        Button::WheelRight => 11,
     }
 }
 
@@ -2137,7 +2159,12 @@ mod tests {
         ];
         let mut engine = engine_for(vec![layer_of(vec![(
             Button::Left,
-            Action::Sequence { steps },
+            Action::Sequence {
+                steps,
+                playback: Playback::Once,
+                times: 1,
+                gap_ms: 0,
+            },
         )])]);
         let down = engine.handle(InputEvent::ButtonDown(Button::Left), ts(0));
         assert_eq!(down.disposition, Disposition::Consume);
@@ -2259,6 +2286,9 @@ mod tests {
             Button::Left,
             Action::Sequence {
                 steps: vec![SequenceStep::KeyDown { key: Key::A }],
+                playback: Playback::Once,
+                times: 1,
+                gap_ms: 0,
             },
         )])]);
         let out = engine.handle(InputEvent::ButtonDown(Button::Left), ts(0));
@@ -2287,6 +2317,9 @@ mod tests {
                         SequenceStep::Delay { ms: 1_000 },
                         SequenceStep::KeyUp { key: Key::B },
                     ],
+                    playback: Playback::Once,
+                    times: 1,
+                    gap_ms: 0,
                 },
             ),
             (
@@ -2374,6 +2407,9 @@ mod tests {
                         SequenceStep::Delay { ms: 500 },
                         SequenceStep::KeyUp { key: Key::Z },
                     ],
+                    playback: Playback::Once,
+                    times: 1,
+                    gap_ms: 0,
                 },
             ),
         ])]);
@@ -2623,6 +2659,9 @@ mod tests {
                     steps: vec![SequenceStep::Keys {
                         keys: vec![Key::Ctrl, Key::Equal],
                     }],
+                    playback: Playback::Once,
+                    times: 1,
+                    gap_ms: 0,
                 },
             ),
         ])]);
@@ -2941,6 +2980,9 @@ mod tests {
                     SequenceStep::Delay { ms: 100 },
                     SequenceStep::KeyUp { key: Key::A },
                 ],
+                playback: Playback::Once,
+                times: 1,
+                gap_ms: 0,
             },
         )])]);
         let out = engine.handle(
@@ -3017,6 +3059,9 @@ mod tests {
                 Button::Forward,
                 Action::Sequence {
                     steps: vec![SequenceStep::KeyUp { key: Key::Ctrl }],
+                    playback: Playback::Once,
+                    times: 1,
+                    gap_ms: 0,
                 },
             ),
         ])]);
@@ -3041,6 +3086,9 @@ mod tests {
                         SequenceStep::KeyUp { key: Key::A },
                         SequenceStep::KeyUp { key: Key::A },
                     ],
+                    playback: Playback::Once,
+                    times: 1,
+                    gap_ms: 0,
                 },
             ),
         ])]);
@@ -3105,8 +3153,8 @@ mod tests {
         // The flush is defensive: public actions balance their counts, so seed
         // non-zero counts directly to ensure release_all emits final ups.
         let mut engine = engine_for(vec![layer_of(vec![])]);
-        engine.key_counts[key_index(Key::A)] = 2;
-        engine.button_counts[button_index(Button::Left)] = 2;
+        engine.key_counts[Key::A.index()] = 2;
+        engine.button_counts[Button::Left.index()] = 2;
         let releases = engine.set_paused(true, ts(0));
         assert_eq!(key_events(&releases), vec![(Key::A, false)]);
         assert_eq!(button_events(&releases), vec![(Button::Left, false)]);
@@ -3114,8 +3162,8 @@ mod tests {
         assert!(engine.button_counts.iter().all(|&count| count == 0));
 
         let mut engine = engine_for(vec![layer_of(vec![])]);
-        engine.key_counts[key_index(Key::B)] = 1;
-        engine.button_counts[button_index(Button::Right)] = 3;
+        engine.key_counts[Key::B.index()] = 1;
+        engine.button_counts[Button::Right.index()] = 3;
         let releases = engine.set_config(Config::default(), ts(1));
         assert_eq!(key_events(&releases), vec![(Key::B, false)]);
         assert_eq!(button_events(&releases), vec![(Button::Right, false)]);
@@ -3144,6 +3192,9 @@ mod tests {
                     steps: vec![SequenceStep::Click {
                         button: Button::Left,
                     }],
+                    playback: Playback::Once,
+                    times: 1,
+                    gap_ms: 0,
                 },
             ),
             (Button::Extra2, keys_hold(&[Key::Ctrl])),
@@ -3216,7 +3267,7 @@ mod tests {
     fn key_index_matches_key_all_order() {
         assert_eq!(Key::ALL.len(), KEY_COUNT);
         for (index, key) in Key::ALL.iter().enumerate() {
-            assert_eq!(key_index(*key), index);
+            assert_eq!(key.index(), index);
         }
     }
 
@@ -3343,6 +3394,9 @@ mod tests {
                                     button: Button::Left,
                                 },
                             ],
+                            playback: Playback::Once,
+                            times: 1,
+                            gap_ms: 0,
                         },
                     ),
                     (Button::WheelRight, Action::Disabled),
@@ -3453,6 +3507,8 @@ mod tests {
                 }
                 28..=55 => {
                     let i = rng.below(8) as usize;
+                    // A binding still holding the button keeps it down.
+                    let shared = engine.button_counts[physical_buttons[i].index()] > 0;
                     let out = engine.handle(InputEvent::ButtonUp(physical_buttons[i]), now);
                     if swallow[i] {
                         // One-shot marker wins over the paused short-circuit.
@@ -3461,7 +3517,9 @@ mod tests {
                     } else if paused {
                         assert_eq!(out.disposition, Disposition::Pass);
                     } else {
-                        let expected = if held_press[i] == Some(true) {
+                        let expected = if held_press[i] == Some(true)
+                            || (held_press[i] == Some(false) && shared)
+                        {
                             Disposition::Consume
                         } else {
                             Disposition::Pass
@@ -3506,8 +3564,8 @@ mod tests {
                         for i in 0..8 {
                             if held_press[i] == Some(true) {
                                 swallow[i] = true;
+                                held_press[i] = None;
                             }
-                            held_press[i] = None;
                         }
                         paused = true;
                     }
@@ -3528,8 +3586,8 @@ mod tests {
                     for i in 0..8 {
                         if held_press[i] == Some(true) {
                             swallow[i] = true;
+                            held_press[i] = None;
                         }
-                        held_press[i] = None;
                     }
                     record_outputs(&out, &mut keys, &mut buttons, &mut seen);
                 }
@@ -3594,5 +3652,453 @@ mod tests {
         );
         assert!(seen.wheel, "randomized test never produced a wheel event");
         assert!(seen.spawn, "randomized test never produced a Spawn event");
+    }
+
+    fn macro_of(steps: Vec<SequenceStep>, playback: Playback, times: u32, gap_ms: u32) -> Action {
+        Action::Sequence {
+            steps,
+            playback,
+            times,
+            gap_ms,
+        }
+    }
+
+    fn delay(ms: u32) -> SequenceStep {
+        SequenceStep::Delay { ms }
+    }
+
+    /// Ctrl and Left held across a 20 ms delay.
+    fn holding_steps() -> Vec<SequenceStep> {
+        vec![
+            SequenceStep::KeyDown { key: Key::Ctrl },
+            SequenceStep::ButtonDown {
+                button: Button::Left,
+            },
+            delay(20),
+        ]
+    }
+
+    fn click_right() -> Vec<SequenceStep> {
+        vec![SequenceStep::Click {
+            button: Button::Right,
+        }]
+    }
+
+    fn press(engine: &mut Engine, button: Button, at_ms: u64) -> EngineOutput {
+        engine.handle(InputEvent::ButtonDown(button), ts(at_ms * MS))
+    }
+
+    fn release(engine: &mut Engine, button: Button, at_ms: u64) -> EngineOutput {
+        engine.handle(InputEvent::ButtonUp(button), ts(at_ms * MS))
+    }
+
+    /// Tick at every deadline up to `until_ms`, returning the times that ran.
+    fn run_until(engine: &mut Engine, until_ms: u64) -> Vec<(u64, Vec<OutputEvent>)> {
+        let mut ran = Vec::new();
+        while let Some(deadline) = engine.next_deadline()
+            && deadline <= ts(until_ms * MS)
+        {
+            ran.push((deadline.0 / MS, engine.tick(deadline)));
+            assert!(ran.len() < 10_000);
+        }
+        ran
+    }
+
+    fn one_binding(button: Button, action: Action) -> Engine {
+        engine_for(vec![layer_of(vec![(button, action)])])
+    }
+
+    const PRESSED: [(Button, bool); 1] = [(Button::Left, true)];
+    const RELEASED: [(Button, bool); 1] = [(Button::Left, false)];
+
+    fn assert_holding_releases(out: &[OutputEvent]) {
+        assert_eq!(button_events(out), RELEASED);
+        assert_eq!(key_events(out), vec![(Key::Ctrl, false)]);
+    }
+
+    #[test]
+    fn once_runs_times_with_gap_and_releases_after_each_run() {
+        let action = macro_of(holding_steps(), Playback::Once, 3, 30);
+        let mut engine = one_binding(Button::Back, action);
+        let out = press(&mut engine, Button::Back, 0);
+        assert_eq!(button_events(&out.events), PRESSED);
+        release(&mut engine, Button::Back, 1);
+
+        let ran = run_until(&mut engine, 1_000);
+        let times: Vec<u64> = ran.iter().map(|(t, _)| *t).collect();
+        // End of run 1, start and end of runs 2 and 3.
+        assert_eq!(times, vec![20, 50, 70, 100, 120]);
+        assert_holding_releases(&ran[0].1);
+        assert_eq!(button_events(&ran[1].1), PRESSED);
+        assert_holding_releases(&ran[4].1);
+        assert!(engine.next_deadline().is_none());
+
+        // A new press restarts, releasing first.
+        press(&mut engine, Button::Back, 2_000);
+        release(&mut engine, Button::Back, 2_001);
+        let out = press(&mut engine, Button::Back, 2_002);
+        assert_eq!(
+            button_events(&out.events),
+            vec![(Button::Left, false), (Button::Left, true)]
+        );
+    }
+
+    #[test]
+    fn while_held_loops_until_release_and_stops_at_once() {
+        let action = macro_of(holding_steps(), Playback::WhileHeld, 1, 0);
+        let mut engine = one_binding(Button::Back, action);
+        press(&mut engine, Button::Back, 0);
+        let ran = run_until(&mut engine, 70);
+        assert_eq!(ran.len(), 3);
+        // Release the run and start the next one in the same tick.
+        assert_eq!(
+            button_events(&ran[0].1),
+            vec![(Button::Left, false), (Button::Left, true)]
+        );
+        let out = release(&mut engine, Button::Back, 75);
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert_holding_releases(&out.events);
+        assert!(engine.next_deadline().is_none());
+    }
+
+    #[test]
+    fn while_held_release_drops_remaining_steps() {
+        let mut steps = holding_steps();
+        steps.extend(click_right());
+        let mut engine = one_binding(Button::Back, macro_of(steps, Playback::WhileHeld, 1, 0));
+        press(&mut engine, Button::Back, 0);
+        let out = release(&mut engine, Button::Back, 5);
+        assert_holding_releases(&out.events);
+        assert!(engine.tick(ts(S)).is_empty());
+    }
+
+    #[test]
+    fn toggle_runs_until_the_next_press_of_the_same_button() {
+        let action = macro_of(holding_steps(), Playback::Toggle, 1, 0);
+        let mut engine = engine_for(vec![layer_of(vec![
+            (Button::Back, action),
+            (Button::Forward, key_tap(Key::A)),
+        ])]);
+        press(&mut engine, Button::Back, 0);
+        let out = release(&mut engine, Button::Back, 1);
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert!(out.events.is_empty());
+
+        // Other buttons do not disturb the loop.
+        press(&mut engine, Button::Forward, 2);
+        release(&mut engine, Button::Forward, 3);
+        assert_eq!(run_until(&mut engine, 100).len(), 5);
+
+        let out = press(&mut engine, Button::Back, 105);
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert_holding_releases(&out.events);
+        assert!(engine.next_deadline().is_none());
+        let out = release(&mut engine, Button::Back, 106);
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert!(out.events.is_empty());
+
+        // And the press after that starts it again.
+        let out = press(&mut engine, Button::Back, 200);
+        assert_eq!(button_events(&out.events), PRESSED);
+    }
+
+    #[test]
+    fn toggle_stops_from_a_layer_where_the_button_is_unbound() {
+        let toggle = macro_of(holding_steps(), Playback::Toggle, 1, 0);
+        let mut engine = engine_for(vec![
+            layer_of(vec![
+                (Button::Back, toggle),
+                (Button::Forward, Action::LayerToggle { layer: 2 }),
+            ]),
+            layer_of(vec![(Button::Back, Action::Default)]),
+        ]);
+        press(&mut engine, Button::Back, 0);
+        release(&mut engine, Button::Back, 1);
+        press(&mut engine, Button::Forward, 2);
+        assert_eq!(engine.active_layer(), 2);
+        let out = press(&mut engine, Button::Back, 3);
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert_holding_releases(&out.events);
+    }
+
+    #[test]
+    fn fast_loops_wait_10_ms_between_run_starts() {
+        let looping = [
+            (Playback::WhileHeld, 1, 0),
+            (Playback::Toggle, 1, 3),
+            (Playback::Once, 1000, 0),
+        ];
+        for (playback, times, gap_ms) in looping {
+            let action = macro_of(click_right(), playback, times, gap_ms);
+            let mut engine = one_binding(Button::Back, action);
+            let out = press(&mut engine, Button::Back, 0);
+            assert_eq!(button_events(&out.events).len(), 2, "one run per call");
+            let ran = run_until(&mut engine, 35);
+            let starts: Vec<u64> = ran.iter().map(|(t, _)| *t).collect();
+            assert_eq!(starts, vec![10, 20, 30], "{playback:?}");
+            assert!(ran.iter().all(|(_, out)| button_events(out).len() == 2));
+        }
+
+        // A gap longer than the floor is what counts.
+        let action = macro_of(click_right(), Playback::Toggle, 1, 25);
+        let mut engine = one_binding(Button::Back, action);
+        press(&mut engine, Button::Back, 0);
+        let starts: Vec<u64> = run_until(&mut engine, 80).iter().map(|r| r.0).collect();
+        assert_eq!(starts, vec![25, 50, 75]);
+    }
+
+    #[test]
+    fn a_late_tick_runs_at_most_one_more_run() {
+        let mut steps = click_right();
+        steps.push(delay(20));
+        for steps in [click_right(), steps] {
+            let action = macro_of(steps, Playback::Toggle, 1, 0);
+            let mut engine = one_binding(Button::Back, action);
+            press(&mut engine, Button::Back, 0);
+            let out = engine.tick(ts(5 * S));
+            assert_eq!(button_events(&out).len(), 2, "one click");
+            let next = engine.next_deadline().unwrap();
+            assert!(next > ts(5 * S) && next <= ts(5 * S + 20 * MS));
+        }
+    }
+
+    #[test]
+    fn a_wheel_fires_while_held_once_and_toggles_once_per_event() {
+        let while_held = macro_of(click_right(), Playback::WhileHeld, 5, 0);
+        let mut engine = one_binding(Button::WheelUp, while_held);
+        let up = |delta| InputEvent::Wheel {
+            axis: WheelAxis::Vertical,
+            delta,
+        };
+        let out = engine.handle(up(120), ts(0));
+        assert_eq!(button_events(&out.events).len(), 2);
+        assert!(engine.next_deadline().is_none());
+
+        for playback in [Playback::Toggle, Playback::Once] {
+            let action = macro_of(click_right(), playback, 50, 0);
+            let mut engine = one_binding(Button::WheelUp, action);
+            let out = engine.handle(up(16 * 120), ts(0));
+            assert_eq!(button_events(&out.events).len(), 2, "{playback:?}");
+            assert!(engine.next_deadline().is_some());
+            if playback == Playback::Toggle {
+                assert!(engine.handle(up(120), ts(MS)).events.is_empty());
+                assert!(engine.next_deadline().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn pause_and_set_config_stop_loops_and_release_what_they_hold() {
+        for playback in [Playback::WhileHeld, Playback::Toggle, Playback::Once] {
+            let action = macro_of(holding_steps(), playback, 100, 0);
+            for pause in [true, false] {
+                let mut engine = one_binding(Button::Back, action.clone());
+                press(&mut engine, Button::Back, 0);
+                if playback != Playback::WhileHeld {
+                    release(&mut engine, Button::Back, 1);
+                }
+                let out = if pause {
+                    engine.set_paused(true, ts(5 * MS))
+                } else {
+                    engine.set_config(engine.config().clone(), ts(5 * MS))
+                };
+                assert_holding_releases(&out);
+                assert!(engine.next_deadline().is_none());
+                assert!(engine.tick(ts(S)).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_profile_change_stops_toggle_loops_only() {
+        let layer = layer_of(vec![
+            (
+                Button::Back,
+                macro_of(holding_steps(), Playback::Toggle, 1, 0),
+            ),
+            (
+                Button::Forward,
+                macro_of(click_right(), Playback::WhileHeld, 1, 0),
+            ),
+        ]);
+        let other = profile_of(
+            "App",
+            true,
+            vec![AppMatch {
+                process: Some("app".into()),
+                ..Default::default()
+            }],
+            true,
+            vec![layer_of(vec![])],
+        );
+        let default = profile_of("Default", true, vec![], true, vec![layer]);
+        let mut engine = engine_with(vec![default, other]);
+        press(&mut engine, Button::Back, 0);
+        release(&mut engine, Button::Back, 1);
+        press(&mut engine, Button::Forward, 2);
+
+        // Same profile: nothing stops.
+        assert!(engine.set_active_app(&app("x"), ts(3 * MS)).is_empty());
+        let out = engine.set_active_app(&app("app"), ts(4 * MS));
+        assert_holding_releases(&out);
+        // The held loop goes on with its original action.
+        assert!(engine.next_deadline().is_some());
+        release(&mut engine, Button::Forward, 5);
+        assert!(engine.next_deadline().is_none());
+    }
+
+    #[test]
+    fn macros_share_hold_counts_with_other_bindings_and_physical_buttons() {
+        let steps = vec![
+            SequenceStep::ButtonDown {
+                button: Button::Left,
+            },
+            delay(20),
+            SequenceStep::ButtonUp {
+                button: Button::Left,
+            },
+            // Not pressed by this macro any more: ignored.
+            SequenceStep::ButtonUp {
+                button: Button::Left,
+            },
+        ];
+        let engine = || {
+            engine_for(vec![layer_of(vec![
+                (Button::Back, macro_of(steps.clone(), Playback::Once, 1, 0)),
+                (
+                    Button::Forward,
+                    Action::Button {
+                        button: Button::Left,
+                    },
+                ),
+            ])])
+        };
+
+        // Another binding holds Left.
+        let mut e = engine();
+        press(&mut e, Button::Forward, 0);
+        assert!(press(&mut e, Button::Back, 1).events.is_empty());
+        assert!(e.tick(ts(21 * MS)).is_empty());
+        let out = release(&mut e, Button::Forward, 30);
+        assert_eq!(button_events(&out.events), RELEASED);
+
+        // The user holds Left for longer than the macro does.
+        let mut e = engine();
+        assert_eq!(
+            press(&mut e, Button::Left, 0).disposition,
+            Disposition::Pass
+        );
+        assert!(press(&mut e, Button::Back, 1).events.is_empty());
+        assert!(e.tick(ts(21 * MS)).is_empty());
+        assert_eq!(
+            release(&mut e, Button::Left, 30).disposition,
+            Disposition::Pass
+        );
+
+        // The user lets go first: the macro's hold keeps the button down.
+        let mut e = engine();
+        press(&mut e, Button::Left, 0);
+        press(&mut e, Button::Back, 1);
+        assert_eq!(
+            release(&mut e, Button::Left, 5).disposition,
+            Disposition::Consume
+        );
+        assert_eq!(button_events(&e.tick(ts(21 * MS))), RELEASED);
+
+        // The user presses after the macro did: the macro does not lift it.
+        let mut e = engine();
+        assert_eq!(
+            button_events(&press(&mut e, Button::Back, 0).events),
+            PRESSED
+        );
+        press(&mut e, Button::Left, 1);
+        assert!(e.tick(ts(20 * MS)).is_empty());
+        assert_eq!(
+            release(&mut e, Button::Left, 30).disposition,
+            Disposition::Pass
+        );
+
+        // Pausing releases the macro's hold but not the user's.
+        let mut e = engine();
+        press(&mut e, Button::Left, 0);
+        press(&mut e, Button::Back, 1);
+        assert!(e.set_paused(true, ts(2 * MS)).is_empty());
+        assert_eq!(
+            release(&mut e, Button::Left, 3).disposition,
+            Disposition::Pass
+        );
+    }
+
+    #[test]
+    fn wheel_steps_emit_all_notches_at_once() {
+        let steps = vec![SequenceStep::Wheel {
+            direction: ScrollDirection::Left,
+            notches: 100,
+        }];
+        let mut engine = one_binding(Button::Back, macro_of(steps, Playback::Once, 1, 0));
+        let out = press(&mut engine, Button::Back, 0);
+        assert_eq!(
+            out.events,
+            vec![OutputEvent::Wheel {
+                axis: WheelAxis::Horizontal,
+                delta: -12_000
+            }]
+        );
+    }
+
+    #[test]
+    fn key_triggers_bind_hold_layers_and_release_after_a_profile_change() {
+        let trigger = Button::Key(Key::F13);
+        let held = Button::Key(Key::Digit1);
+        let other = profile_of(
+            "App",
+            true,
+            vec![AppMatch {
+                process: Some("app".into()),
+                ..Default::default()
+            }],
+            true,
+            vec![layer_of(vec![])],
+        );
+        let default = profile_of(
+            "Default",
+            true,
+            vec![],
+            true,
+            vec![
+                layer_of(vec![
+                    (trigger, Action::LayerHold { layer: 2 }),
+                    // Sending the trigger's own key is fine: outputs never come back.
+                    (held, keys_hold(&[Key::Digit1])),
+                ]),
+                layer_of(vec![(Button::Back, key_tap(Key::B))]),
+            ],
+        );
+        let mut engine = engine_with(vec![default, other]);
+        assert_eq!(engine.bound_buttons(), [Button::Back, trigger, held].into());
+        assert_eq!(
+            press(&mut engine, trigger, 0).disposition,
+            Disposition::Consume
+        );
+        assert_eq!(engine.active_layer(), 2);
+        let out = press(&mut engine, Button::Back, 1);
+        assert_eq!(pressed_keys(&out.events), vec![Key::B]);
+        release(&mut engine, trigger, 2);
+        assert_eq!(engine.active_layer(), 1);
+
+        let out = press(&mut engine, held, 3);
+        assert_eq!(key_events(&out.events), vec![(Key::Digit1, true)]);
+        assert!(press(&mut engine, held, 4).events.is_empty());
+        engine.set_active_app(&app("app"), ts(5 * MS));
+        let out = release(&mut engine, held, 6);
+        assert_eq!(out.disposition, Disposition::Consume);
+        assert_eq!(key_events(&out.events), vec![(Key::Digit1, false)]);
+
+        // An unbound key trigger passes.
+        let unbound = Button::Key(Key::F24);
+        assert_eq!(
+            press(&mut engine, unbound, 7).disposition,
+            Disposition::Pass
+        );
     }
 }

@@ -16,8 +16,8 @@ use evdev::{
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
 use super::translate::{
-    DeviceTraits, POINTER_BUTTONS, VIRTUAL_PREFIX, WHEEL_AXES, all_evdev_keys, clone_name,
-    is_own_virtual_name,
+    DeviceTraits, EXTRA_BUTTONS, POINTER_BUTTONS, VIRTUAL_PREFIX, WHEEL_AXES, all_evdev_keys,
+    clone_name, is_own_virtual_name,
 };
 use crate::DeviceDescriptor;
 
@@ -90,7 +90,7 @@ pub(super) struct CloneSpec {
 
 /// The clone has every capability of the source plus all pointer buttons and wheels.
 pub(super) fn clone_spec(source_name: &str, mut caps: SourceCaps) -> CloneSpec {
-    for key in POINTER_BUTTONS {
+    for key in POINTER_BUTTONS.into_iter().chain(EXTRA_BUTTONS) {
         if !caps.keys.contains(&key) {
             caps.keys.push(key);
         }
@@ -289,6 +289,7 @@ fn candidate(path: &Path) -> Option<Candidate> {
             vendor_id: hex("id/vendor"),
             product_id: hex("id/product"),
             is_pointer: has_button || has_wheel,
+            is_key_node: false,
         },
         traits: sysfs_traits(&caps, udev.as_deref().unwrap_or_default()),
         is_virtual,

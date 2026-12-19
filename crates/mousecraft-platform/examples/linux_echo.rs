@@ -34,6 +34,10 @@ impl Hooks for EchoHooks {
     fn wants_device(&self, device: &DeviceDescriptor) -> bool {
         device.name.contains(&self.filter)
     }
+
+    fn wants_keys(&self) -> bool {
+        false
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

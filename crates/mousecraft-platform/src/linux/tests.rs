@@ -58,6 +58,10 @@ impl Hooks for TestHooks {
     fn wants_device(&self, _device: &DeviceDescriptor) -> bool {
         self.0.lock().unwrap().wants
     }
+
+    fn wants_keys(&self) -> bool {
+        false
+    }
 }
 
 struct Sink {
@@ -236,6 +240,7 @@ impl Rig {
                 vendor_id: 0,
                 product_id: 0,
                 is_pointer: true,
+                is_key_node: false,
             },
             traits: DeviceTraits {
                 udev_mouse: true,

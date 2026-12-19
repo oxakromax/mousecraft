@@ -91,6 +91,10 @@ impl Hooks for Fake {
     fn wants_device(&self, _: &DeviceDescriptor) -> bool {
         true
     }
+
+    fn wants_keys(&self) -> bool {
+        false
+    }
 }
 
 type Log = Mutex<Vec<(u32, i16, bool)>>;

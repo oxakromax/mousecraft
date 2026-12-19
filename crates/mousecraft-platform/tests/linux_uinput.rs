@@ -59,6 +59,10 @@ impl Hooks for FakeHooks {
     fn wants_device(&self, device: &DeviceDescriptor) -> bool {
         device.name == FAKE_NAME
     }
+
+    fn wants_keys(&self) -> bool {
+        false
+    }
 }
 
 fn find_event_node(name: &str) -> Option<PathBuf> {

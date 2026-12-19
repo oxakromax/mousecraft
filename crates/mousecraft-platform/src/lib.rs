@@ -31,6 +31,9 @@ pub trait Hooks: Send + 'static {
     /// Linux: decides which devices to grab. Called at start, on hotplug and after
     /// [`Control::refresh_devices`].
     fn wants_device(&self, device: &DeviceDescriptor) -> bool;
+    /// The config binds at least one `Button::Key`, or a capture is waiting. Linux
+    /// also grabs allowed key nodes of mice; Windows installs the keyboard hook.
+    fn wants_keys(&self) -> bool;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +45,9 @@ pub struct DeviceDescriptor {
     pub product_id: u16,
     /// The device reports at least one of BTN_LEFT..=BTN_TASK or a wheel.
     pub is_pointer: bool,
+    /// The keyboard node of a gaming mouse. The backends do not detect these yet
+    /// and always report `false`.
+    pub is_key_node: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

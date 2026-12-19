@@ -44,6 +44,15 @@ Fully specified in `crates/mousecraft-core/src/engine.rs`. Key decisions:
   acceleration and optional inertia; backends only inject what they are given.
 - Press/release pairing is per physical button, so switching profile or layer while a
   button is held never leaves a key or button stuck.
+- Buttons are the mouse's own (up to `Extra11`), the four wheel directions, and key
+  triggers (`Button::Key`, `key_f13` in the config) for side buttons that send keyboard
+  keys. A key trigger is an input only.
+- Macros (`Action::Sequence`) play once (`times` runs), while held, or as a toggle, with
+  `gap_ms` between runs and at least 10 ms between run starts, at most one run per call.
+  Pause and a new config stop every macro; a toggle also stops on a profile change. A
+  backend that feeds `ButtonUp` for a lost device or session ends a held loop, but not a
+  toggle.
+- A button the user physically holds counts as a holder, so a macro never releases it.
 
 ## Daemon
 
@@ -52,7 +61,10 @@ Fully specified in `crates/mousecraft-core/src/engine.rs`. Key decisions:
    `Config::default()` (not written until the user saves). An invalid file: log the
    error, keep running with the default config, report it in `Status.warnings`.
 2. Wraps an `Engine` in a struct implementing `mousecraft_platform::Hooks`
-   (`wants_device`: is_pointer and matches `config.devices`).
+   (`wants_device`: is_pointer, or a key node while `wants_keys`, and matches
+   `config.devices`). `wants_keys` is true while the config binds a key trigger or a
+   capture is waiting; arming or ending a capture refreshes the devices when that
+   changes it.
 3. Starts the IPC server and handles every `RequestBody`:
    `SetConfig` validates → saves → `engine.set_config` → `control.inject(releases)` →
    `control.refresh_devices()` → publishes `ConfigChanged`. `CaptureButton` puts the
@@ -82,6 +94,10 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   Producers append while holding the `Hooks` lock and the loop writes after releasing it, so
   `Control::inject` must be called with the lock held and never takes it itself. The daemon
   must not do I/O while holding the lock. Frames with only motion do not take it.
+- **Extra buttons.** Codes `0x118`..`0x11f` are `Extra4`..`Extra11`; every clone has them.
+- **Key nodes.** `DeviceDescriptor::is_key_node` marks the keyboard node of a gaming mouse,
+  grabbed while `wants_keys`. No backend detects one yet, and Windows does not install a
+  keyboard hook yet.
 - **Release.** A button or key is released on the source device's clone if that clone holds
   it, otherwise on the clone that does. When the logind session becomes inactive the queue is
   drained and everything held is released before ungrabbing. After `SYN_DROPPED` the key
