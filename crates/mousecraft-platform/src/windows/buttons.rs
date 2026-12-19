@@ -94,6 +94,16 @@ impl Router {
         }
     }
 
+    /// An autorepeat of a key that is already down. It never goes to `Hooks`:
+    /// it is swallowed when the original press was consumed and passed otherwise.
+    pub fn repeat(&mut self, button: Button) -> Disposition {
+        if self.consumed.contains(&button) {
+            Disposition::Consume
+        } else {
+            Disposition::Pass
+        }
+    }
+
     fn feed(&mut self, core: &mut dyn Core, event: InputEvent) -> Disposition {
         let disposition = core.input(event);
         match event {

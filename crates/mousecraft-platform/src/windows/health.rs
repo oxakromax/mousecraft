@@ -16,12 +16,17 @@ pub(super) const RETRY_AFTER: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fault {
     Hook,
+    Keyboard,
     Session,
 }
 
 pub(super) trait Recovery {
     /// Install the mouse hook, replacing the current one.
     fn install_hook(&mut self) -> bool;
+    /// Install the keyboard hook, replacing the current one.
+    fn install_keyboard_hook(&mut self) -> bool;
+    /// Remove the keyboard hook, if installed.
+    fn remove_keyboard_hook(&mut self);
     /// Release the consumed buttons on the engine's behalf.
     fn release_buttons(&mut self);
     fn register_session(&mut self) -> bool;
@@ -42,6 +47,9 @@ pub(super) struct Sample {
 pub(super) struct Health {
     stalled: bool,
     hook_retry: Option<Instant>,
+    keyboard_wanted: bool,
+    keyboard_installed: bool,
+    keyboard_retry: Option<Instant>,
     session_retry: Option<Instant>,
     sample: Option<Sample>,
     next_sample: Instant,
@@ -54,11 +62,50 @@ impl Health {
         Self {
             stalled: false,
             hook_retry: None,
+            keyboard_wanted: false,
+            keyboard_installed: false,
+            keyboard_retry: None,
             session_retry: Some(now),
             sample: None,
             next_sample: now,
             dead_reinstall: None,
         }
+    }
+
+    /// Whether the keyboard hook was wanted at the last sync.
+    pub fn keyboard_wanted(&self) -> bool {
+        self.keyboard_wanted
+    }
+
+    /// Install or remove the keyboard hook to match `wanted`. Failures are retried
+    /// after [`RETRY_AFTER`] and reported.
+    pub fn sync_keyboard(&mut self, now: Instant, wanted: bool, os: &mut impl Recovery) {
+        self.keyboard_wanted = wanted;
+        if !wanted {
+            if self.keyboard_installed {
+                os.remove_keyboard_hook();
+                self.keyboard_installed = false;
+            }
+            self.keyboard_retry = None;
+            os.warn(Fault::Keyboard, false);
+            return;
+        }
+        if self.keyboard_installed {
+            return;
+        }
+        if self.keyboard_retry.is_some_and(|due| now < due) {
+            return;
+        }
+        self.install_keyboard(now, os);
+    }
+
+    fn install_keyboard(&mut self, now: Instant, os: &mut impl Recovery) {
+        let installed = os.install_keyboard_hook();
+        if installed {
+            self.keyboard_installed = true;
+        }
+        self.keyboard_retry = (!installed).then(|| now + RETRY_AFTER);
+        os.warn(Fault::Keyboard, !installed);
     }
 
     pub fn stall(&mut self) {
@@ -100,6 +147,9 @@ impl Health {
         } else if self.hook_retry.is_some_and(|due| now >= due) {
             self.reinstall(now, os);
         }
+        if self.keyboard_wanted && self.keyboard_retry.is_some_and(|due| now >= due) {
+            self.install_keyboard(now, os);
+        }
         if self.session_retry.is_some_and(|due| now >= due) {
             let registered = os.register_session();
             self.session_retry = (!registered).then(|| now + RETRY_AFTER);
@@ -111,15 +161,23 @@ impl Health {
         let installed = os.install_hook();
         self.hook_retry = (!installed).then(|| now + RETRY_AFTER);
         os.warn(Fault::Hook, !installed);
+        if self.keyboard_installed {
+            self.install_keyboard(now, os);
+        }
     }
 
     /// How long the hook thread may sleep.
     pub fn idle(&self, now: Instant) -> Duration {
-        [self.hook_retry, self.session_retry, Some(self.next_sample)]
-            .into_iter()
-            .flatten()
-            .min()
-            .map_or(SAMPLE_EVERY, |due| due.saturating_duration_since(now))
+        [
+            self.hook_retry,
+            self.keyboard_retry.filter(|_| self.keyboard_wanted),
+            self.session_retry,
+            Some(self.next_sample),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(SAMPLE_EVERY, |due| due.saturating_duration_since(now))
     }
 }
 

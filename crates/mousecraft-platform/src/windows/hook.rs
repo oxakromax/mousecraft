@@ -10,16 +10,18 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mousecraft_core::{AppInfo, Disposition, InputEvent, Timestamp};
+use mousecraft_core::{AppInfo, Button, Disposition, InputEvent, Timestamp};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, HC_ACTION, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_MOUSE_LL,
+    CallNextHookEx, GetForegroundWindow, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use super::buttons::{Core, Router};
 use super::health::Focus;
+use super::keys::{KeyAction, Keys};
 use super::output::Message;
 use super::{Shared, app, map};
 use crate::{Hooks, PlatformError};
@@ -58,6 +60,10 @@ pub(super) struct State {
     epoch: Instant,
     /// Only borrowed around code that pumps no messages.
     pub router: RefCell<Router>,
+    /// Keys seen down by the keyboard hook, for autorepeat detection.
+    pub keys: RefCell<Keys>,
+    /// Stop macros once the `Hooks` lock is available.
+    stop_macros_pending: Cell<bool>,
     /// Calls the mouse hook has received.
     pub callbacks: Cell<u64>,
     window: Cell<HWND>,
@@ -75,6 +81,8 @@ impl State {
             shared,
             epoch: Instant::now(),
             router: RefCell::default(),
+            keys: RefCell::default(),
+            stop_macros_pending: Cell::new(false),
             callbacks: Cell::new(0),
             window: Cell::new(null_mut()),
             title_pid: Cell::new(0),
@@ -117,7 +125,11 @@ impl State {
         // means it saw the press. A button our own output holds says nothing.
         let os_down = match event {
             InputEvent::ButtonUp(button) => {
-                !self.shared.output_holds(button) && map::button_is_down(button)
+                !self.shared.output_holds(button)
+                    && match button {
+                        Button::Key(key) => map::key_is_down(key),
+                        _ => map::button_is_down(button),
+                    }
             }
             _ => false,
         };
@@ -130,16 +142,59 @@ impl State {
         disposition
     }
 
+    /// A physical event from the keyboard hook.
+    fn on_key(&self, vk: u16, extended: bool, scan_code: u32, up: bool) -> Disposition {
+        let action = self.keys.borrow_mut().event(vk, extended, scan_code, up);
+        match action {
+            KeyAction::Press(key) => self.on_input(InputEvent::ButtonDown(Button::Key(key))),
+            KeyAction::Release(key) => self.on_input(InputEvent::ButtonUp(Button::Key(key))),
+            // Autorepeats never reach the engine; swallow them only if the press
+            // was consumed.
+            KeyAction::Repeat(key) => self.router.borrow_mut().repeat(Button::Key(key)),
+            KeyAction::Ignore => Disposition::Pass,
+        }
+    }
+
     /// Release every consumed button: the physical releases may not reach us.
     pub fn release_consumed(&self) {
         self.router.borrow_mut().release_all();
         self.shared.signal();
     }
 
-    /// Input may have been taken away: release, and send again what got lost.
+    /// Stop every running macro and scrolling, injecting what they release while
+    /// the `Hooks` lock is held. If the lock is busy, the event loop does it soon.
+    pub fn request_stop_macros(&self) {
+        let now = self.now();
+        if let Some(mut locked) = self.try_hooks() {
+            let output = locked.hooks.stop_macros(now);
+            self.shared.push(output);
+        } else {
+            self.stop_macros_pending.set(true);
+            self.shared.signal();
+        }
+    }
+
+    /// Take a pending macro stop if there is one; the caller holds the lock.
+    pub fn take_stop_macros(&self, locked: &mut Locked<'_>) -> Vec<mousecraft_core::OutputEvent> {
+        if self.stop_macros_pending.replace(false) {
+            locked.hooks.stop_macros(self.now())
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Input may have been taken away: stop macros, release, and send again what
+    /// got lost.
     pub fn on_desktop_switch(&self) {
+        self.request_stop_macros();
         self.release_consumed();
         self.retry();
+    }
+
+    /// The session was locked or disconnected.
+    pub fn on_session_loss(&self) {
+        self.request_stop_macros();
+        self.release_consumed();
     }
 
     pub fn retry(&self) {
@@ -246,6 +301,30 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: for HC_ACTION, `lparam` points to a KBDLLHOOKSTRUCT.
+        let data = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        if !map::is_own_keyboard_event(data.flags, data.dwExtraInfo) {
+            let message = wparam as u32;
+            let up = message == WM_KEYUP || message == WM_SYSKEYUP;
+            let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+            if up || down {
+                let extended = data.flags & LLKHF_EXTENDED != 0;
+                let disposition = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    current_state()
+                        .map(|state| state.on_key(data.vkCode as u16, extended, data.scanCode, up))
+                }));
+                if matches!(disposition, Ok(Some(Disposition::Consume))) {
+                    return 1;
+                }
+            }
+        }
+    }
+    // SAFETY: forwarding the arguments we were given.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
 pub(super) struct MouseHook(HHOOK);
 
 impl MouseHook {
@@ -265,6 +344,33 @@ impl Drop for MouseHook {
     fn drop(&mut self) {
         // SAFETY: installed by `install` on this thread. Fails harmlessly if
         // Windows already removed the hook.
+        unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+pub(super) struct KeyboardHook(HHOOK);
+
+impl KeyboardHook {
+    pub fn install() -> Result<Self, PlatformError> {
+        // SAFETY: `keyboard_proc` matches HOOKPROC; the module is this executable.
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(keyboard_proc),
+                GetModuleHandleW(null()),
+                0,
+            )
+        };
+        if hook.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self(hook))
+    }
+}
+
+impl Drop for KeyboardHook {
+    fn drop(&mut self) {
+        // SAFETY: installed by `install` on this thread.
         unsafe { UnhookWindowsHookEx(self.0) };
     }
 }

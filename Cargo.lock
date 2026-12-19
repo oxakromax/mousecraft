@@ -3895,6 +3895,7 @@ name = "mousecraft"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "env_logger",
  "futures",
  "gpui",
@@ -3951,6 +3952,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ctrlc",
+ "embed-resource",
  "env_logger",
  "interprocess",
  "log",

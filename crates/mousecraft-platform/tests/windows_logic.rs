@@ -8,6 +8,9 @@ mod buttons;
 #[path = "../src/windows/health.rs"]
 mod health;
 #[allow(dead_code)]
+#[path = "../src/windows/keys.rs"]
+mod keys;
+#[allow(dead_code)]
 #[path = "../src/windows/output.rs"]
 mod output;
 
@@ -17,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use buttons::{Core, Router};
 use health::{Fault, Focus, Health, Recovery, Sample};
+use keys::{KeyAction, Keys};
 use mousecraft_core::{AppInfo, Button, Disposition, InputEvent, Key, OutputEvent, WheelAxis};
 use output::{Injector, Message, Os, coalesce, serve};
 
@@ -321,9 +325,12 @@ fn scroll_is_merged_capped_and_fits_the_message() {
 #[derive(Default)]
 struct Recorder {
     installs: u32,
+    keyboard_installs: u32,
+    keyboard_removes: u32,
     releases: u32,
     registrations: u32,
     fail: bool,
+    fail_keyboard: bool,
     warnings: Vec<(Fault, bool)>,
 }
 
@@ -331,6 +338,13 @@ impl Recovery for Recorder {
     fn install_hook(&mut self) -> bool {
         self.installs += 1;
         !self.fail
+    }
+    fn install_keyboard_hook(&mut self) -> bool {
+        self.keyboard_installs += 1;
+        !self.fail_keyboard
+    }
+    fn remove_keyboard_hook(&mut self) {
+        self.keyboard_removes += 1;
     }
     fn release_buttons(&mut self) {
         self.releases += 1;
@@ -426,6 +440,129 @@ fn a_sample_that_cannot_be_read_still_waits_a_period() {
     health.observe(start, None, &mut os);
     assert!(!health.sample_due(start));
     assert_eq!(health.idle(start), seconds(1));
+}
+
+#[test]
+fn keyboard_hook_follows_wants_keys_and_retries() {
+    let start = Instant::now();
+    let (mut health, mut os) = (Health::new(start), Recorder::default());
+    health.sync_keyboard(start, false, &mut os);
+    assert_eq!((os.keyboard_installs, os.keyboard_removes), (0, 0));
+    os.warnings.clear();
+    health.sync_keyboard(start, true, &mut os);
+    assert_eq!((os.keyboard_installs, os.keyboard_removes), (1, 0));
+    assert_eq!(os.warnings, [(Fault::Keyboard, false)]);
+    // Already installed: not replaced on every check.
+    health.sync_keyboard(start, true, &mut os);
+    assert_eq!(os.keyboard_installs, 1);
+
+    let mut os = Recorder {
+        fail_keyboard: true,
+        ..Recorder::default()
+    };
+    let mut health = Health::new(start);
+    health.run(start, &mut os);
+    health.observe(start, None, &mut os);
+    os.warnings.clear();
+    health.sync_keyboard(start, true, &mut os);
+    assert_eq!(os.keyboard_installs, 1);
+    assert_eq!(os.warnings, [(Fault::Keyboard, true)]);
+    assert_eq!(health.idle(start), seconds(1));
+    os.fail_keyboard = false;
+    os.warnings.clear();
+    health.run(start + seconds(1), &mut os);
+    assert_eq!(os.keyboard_installs, 2);
+    assert_eq!(os.warnings, [(Fault::Keyboard, false)]);
+
+    health.sync_keyboard(start + seconds(2), false, &mut os);
+    assert_eq!(os.keyboard_removes, 1);
+    health.sync_keyboard(start + seconds(3), false, &mut os);
+    assert_eq!(os.keyboard_removes, 1);
+}
+
+#[test]
+fn a_stall_reinstalls_an_installed_keyboard_hook() {
+    let start = Instant::now();
+    let (mut health, mut os) = (Health::new(start), Recorder::default());
+    health.sync_keyboard(start, true, &mut os);
+    health.stall();
+    health.run(start, &mut os);
+    assert_eq!((os.installs, os.releases, os.keyboard_installs), (1, 1, 2));
+}
+
+#[test]
+fn keys_decode_extended_keys_and_ignore_keypad_duplicates() {
+    assert_eq!(keys::decode(0x41, false, 0), Some(Key::A));
+    assert_eq!(keys::decode(0xA2, false, 0x1D), Some(Key::Ctrl));
+    assert_eq!(keys::decode(0xA0, false, 0), Some(Key::Shift));
+    assert_eq!(keys::decode(0xA1, false, 0), Some(Key::Shift));
+    assert_eq!(keys::decode(0xA4, false, 0), Some(Key::Alt));
+    assert_eq!(keys::decode(0x5B, true, 0), Some(Key::Super));
+    assert_eq!(keys::decode(0x26, true, 0), Some(Key::Up));
+    assert_eq!(keys::decode(0x26, false, 0), None);
+    assert_eq!(keys::decode(0x0D, false, 0), Some(Key::Enter));
+    assert_eq!(keys::decode(0x0D, true, 0), None);
+    assert_eq!(keys::decode(0x2E, true, 0), Some(Key::Delete));
+    assert_eq!(keys::decode(0x2E, false, 0), None);
+    assert_eq!(keys::decode(0x7C, false, 0), Some(Key::F13));
+    assert_eq!(keys::decode(0xFF, false, 0), None);
+}
+
+#[test]
+fn altgr_ctrl_and_right_alt_never_become_key_triggers() {
+    let mut keys = Keys::default();
+    // AltGr arrives as a synthetic Left Ctrl (scan code bit 9 set) and Right Alt.
+    assert_eq!(keys.event(0xA2, false, 0x21D, false), KeyAction::Ignore);
+    assert_eq!(keys.event(0xA5, true, 0x38, false), KeyAction::Ignore);
+    // Typing the character still passes as an ordinary key.
+    assert_eq!(
+        keys.event(0x45, false, 0x12, false),
+        KeyAction::Press(Key::E)
+    );
+    assert_eq!(keys.event(0xA5, true, 0x38, true), KeyAction::Ignore);
+    assert_eq!(keys.event(0xA2, false, 0x21D, true), KeyAction::Ignore);
+    // A real left Ctrl press is still a trigger.
+    assert_eq!(
+        keys.event(0xA2, false, 0x1D, false),
+        KeyAction::Press(Key::Ctrl)
+    );
+    assert_eq!(
+        keys.event(0xA2, false, 0x1D, true),
+        KeyAction::Release(Key::Ctrl)
+    );
+}
+
+#[test]
+fn autorepeat_is_classified_and_never_fed_to_the_engine() {
+    let mut keys = Keys::default();
+    assert_eq!(
+        keys.event(0x7C, false, 0, false),
+        KeyAction::Press(Key::F13)
+    );
+    assert_eq!(
+        keys.event(0x7C, false, 0, false),
+        KeyAction::Repeat(Key::F13)
+    );
+    assert_eq!(
+        keys.event(0x7C, false, 0, true),
+        KeyAction::Release(Key::F13)
+    );
+
+    let (mut router, mut engine) = Default::default();
+    let trigger = Button::Key(Key::F13);
+    assert_eq!(free(&mut router, &mut engine, ButtonDown(trigger)), Consume);
+    assert_eq!(router.repeat(trigger), Consume);
+    // The repeat never reached the engine.
+    assert_eq!(engine.take(), [ButtonDown(trigger)]);
+    assert_eq!(free(&mut router, &mut engine, ButtonUp(trigger)), Consume);
+    assert_eq!(engine.take(), [ButtonUp(trigger)]);
+    // A passed press leaves its autorepeats alone too.
+    assert_eq!(
+        free(&mut router, &mut engine, ButtonDown(Button::Left)),
+        Pass
+    );
+    assert_eq!(router.repeat(Button::Left), Pass);
+    assert_eq!(engine.take(), [ButtonDown(Button::Left)]);
 }
 
 #[test]
