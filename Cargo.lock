@@ -3901,6 +3901,7 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "image",
  "log",
  "mousecraft-core",
  "mousecraft-ipc",

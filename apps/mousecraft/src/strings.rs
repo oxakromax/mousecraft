@@ -7,7 +7,8 @@ use mousecraft_core::config::{KeyMode, ScrollDirection, ScrollMode};
 use mousecraft_core::{Button, Key};
 
 use crate::backend::BackendError;
-use crate::model::{ActionKind, Invalid, Place, StepKind};
+use crate::model::presets::Preset;
+use crate::model::{ActionKind, Invalid, Place, RunMode, StepKind};
 use crate::service::StartError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,12 +166,48 @@ strings! {
     start_failed: "Could not start the daemon:", "No se pudo iniciar el daemon:";
     autostart_failed: "Could not change start at login:", "No se pudo cambiar el inicio con la sesión:";
     notches: "Notches", "Muescas";
+    add_button: "Add button…", "Añadir botón…";
+    add_button_title: "Add a button", "Añadir un botón";
+    press_on_mouse: "Press the button on your mouse", "Pulsa el botón en tu ratón";
+    keyboard_note: "Some gaming mice send keyboard keys for their side buttons; they are listed as keys.",
+        "Algunos ratones gaming envían teclas de teclado con sus botones laterales; aparecen como teclas.";
+    search_buttons: "Search buttons and keys", "Buscar botones y teclas";
+    no_matches: "Nothing matches.", "No hay coincidencias.";
+    close: "Close", "Cerrar";
+    shortcuts: "Common shortcuts", "Atajos comunes";
+    edit_macro: "Edit macro", "Editar macro";
+    close_editor: "Close editor", "Cerrar editor";
+    record_macro: "Record", "Grabar";
+    record_title: "Record a macro", "Grabar una macro";
+    record_timing: "Record timing", "Grabar las pausas";
+    record_click_here: "Type on the keyboard. Click in this box to record mouse clicks.",
+        "Escribe en el teclado. Haz clic en este recuadro para grabar clics del ratón.";
+    record_limits: "Stops by itself after 60 s. Shortcuts that the desktop takes, such as many with Alt or Super, never reach this window: add them by hand with “Add step”.",
+        "Se detiene sola a los 60 s. Los atajos que se queda el escritorio, como muchos con Alt o Super, no llegan a esta ventana: añádelos a mano con «Añadir paso».";
+    stop_recording: "Stop", "Detener";
+    nothing_recorded: "Nothing was recorded.", "No se grabó nada.";
+    record_again: "Record again", "Grabar de nuevo";
+    replace_steps: "Replace", "Reemplazar";
+    append_steps: "Append", "Añadir al final";
+    discard: "Discard", "Descartar";
+    recording_truncated: "The recording was longer than a macro can be and was cut.",
+        "La grabación era más larga de lo que admite una macro y se recortó.";
+    playback: "Playback", "Reproducción";
+    times: "Times", "Veces";
+    pause_between: "Pause between runs (ms)", "Pausa entre repeticiones (ms)";
+    no_steps: "No steps yet. Record them or add them one by one.",
+        "Aún no hay pasos. Grábalos o añádelos uno a uno.";
+    move_down: "Down", "Bajar";
+    insert_below: "Insert below", "Insertar debajo";
+    empty_macro: "The macro has no steps.", "La macro no tiene pasos.";
 }
 
 impl Lang {
-    pub fn button(self, button: Button) -> &'static str {
+    pub fn button(self, button: Button) -> String {
         use Button::*;
-        match (button, self) {
+        // Mouse buttons are numbered from 1; the first five have names.
+        let extra = |n: usize| format!("Extra {n} ({} {})", self.button_word(), n + 5);
+        let name = match (button, self) {
             (Left, Lang::En) => "Left",
             (Left, Lang::Es) => "Izquierdo",
             (Right, Lang::En) => "Right",
@@ -181,19 +218,19 @@ impl Lang {
             (Back, Lang::Es) => "Atrás (lateral)",
             (Forward, Lang::En) => "Forward (side)",
             (Forward, Lang::Es) => "Adelante (lateral)",
-            (Extra1, _) => "Extra 1",
-            (Extra2, _) => "Extra 2",
-            (Extra3, _) => "Extra 3",
-            (Extra4, _) => "Extra 4",
-            (Extra5, _) => "Extra 5",
-            (Extra6, _) => "Extra 6",
-            (Extra7, _) => "Extra 7",
-            (Extra8, _) => "Extra 8",
-            (Extra9, _) => "Extra 9",
-            (Extra10, _) => "Extra 10",
-            (Extra11, _) => "Extra 11",
-            // The config name; the GUI work on key triggers replaces this.
-            (Key(_), _) => button.name(),
+            (Extra1, _) => return extra(1),
+            (Extra2, _) => return extra(2),
+            (Extra3, _) => return extra(3),
+            (Extra4, _) => return extra(4),
+            (Extra5, _) => return extra(5),
+            (Extra6, _) => return extra(6),
+            (Extra7, _) => return extra(7),
+            (Extra8, _) => return extra(8),
+            (Extra9, _) => return extra(9),
+            (Extra10, _) => return extra(10),
+            (Extra11, _) => return extra(11),
+            (Key(key), Lang::En) => return format!("{} key (from the mouse)", self.key(key)),
+            (Key(key), Lang::Es) => return format!("Tecla {} (desde el ratón)", self.key(key)),
             (WheelUp, Lang::En) => "Wheel up",
             (WheelUp, Lang::Es) => "Rueda arriba",
             (WheelDown, Lang::En) => "Wheel down",
@@ -202,6 +239,14 @@ impl Lang {
             (WheelLeft, Lang::Es) => "Rueda izquierda",
             (WheelRight, Lang::En) => "Wheel right",
             (WheelRight, Lang::Es) => "Rueda derecha",
+        };
+        name.into()
+    }
+
+    fn button_word(self) -> &'static str {
+        match self {
+            Lang::En => "button",
+            Lang::Es => "botón",
         }
     }
 
@@ -230,8 +275,88 @@ impl Lang {
             (LayerNext, Lang::Es) => "Capa siguiente",
             (Run, Lang::En) => "Run program",
             (Run, Lang::Es) => "Ejecutar programa",
-            (Sequence, Lang::En) => "Sequence",
-            (Sequence, Lang::Es) => "Secuencia",
+            (Sequence, _) => "Macro",
+        }
+    }
+
+    pub fn preset(self, preset: Preset) -> &'static str {
+        let (en, es) = match preset {
+            Preset::Copy => ("Copy", "Copiar"),
+            Preset::Paste => ("Paste", "Pegar"),
+            Preset::Cut => ("Cut", "Cortar"),
+            Preset::Undo => ("Undo", "Deshacer"),
+            Preset::Redo => ("Redo", "Rehacer"),
+            Preset::NewTab => ("New tab", "Pestaña nueva"),
+            Preset::CloseTab => ("Close tab", "Cerrar pestaña"),
+            Preset::ReopenTab => ("Reopen closed tab", "Reabrir pestaña cerrada"),
+            Preset::NextTab => ("Next tab", "Pestaña siguiente"),
+            Preset::PreviousTab => ("Previous tab", "Pestaña anterior"),
+            Preset::BrowserBack => ("Browser back", "Atrás en el navegador"),
+            Preset::BrowserForward => ("Browser forward", "Adelante en el navegador"),
+            Preset::Refresh => ("Refresh (F5)", "Recargar (F5)"),
+            Preset::Screenshot => ("Screenshot", "Captura de pantalla"),
+            Preset::PlayPause => ("Play / pause", "Reproducir / pausar"),
+            Preset::NextTrack => ("Next track", "Pista siguiente"),
+            Preset::PreviousTrack => ("Previous track", "Pista anterior"),
+            Preset::VolumeUp => ("Volume up", "Subir volumen"),
+            Preset::VolumeDown => ("Volume down", "Bajar volumen"),
+            Preset::Mute => ("Mute", "Silenciar"),
+            Preset::Autoclicker => ("Autoclicker (on/off)", "Autoclic (activar/desactivar)"),
+        };
+        match self {
+            Lang::En => en,
+            Lang::Es => es,
+        }
+    }
+
+    pub fn run_mode(self, mode: RunMode) -> &'static str {
+        match (mode, self) {
+            (RunMode::Once, Lang::En) => "Once",
+            (RunMode::Once, Lang::Es) => "Una vez",
+            (RunMode::Times, Lang::En) => "N times",
+            (RunMode::Times, Lang::Es) => "N veces",
+            (RunMode::WhileHeld, Lang::En) => "While held",
+            (RunMode::WhileHeld, Lang::Es) => "Mientras se mantiene",
+            (RunMode::Toggle, Lang::En) => "Toggle on/off",
+            (RunMode::Toggle, Lang::Es) => "Activar/desactivar",
+        }
+    }
+
+    /// The one-line description of a macro, such as "12 steps, while held".
+    pub fn macro_summary(self, steps: usize, mode: RunMode, times: u32) -> String {
+        let count = match (self, steps) {
+            (Lang::En, 1) => "1 step".into(),
+            (Lang::En, n) => format!("{n} steps"),
+            (Lang::Es, 1) => "1 paso".into(),
+            (Lang::Es, n) => format!("{n} pasos"),
+        };
+        let how = match (mode, self) {
+            (RunMode::Times, Lang::En) => format!("{times} times"),
+            (RunMode::Times, Lang::Es) => format!("{times} veces"),
+            _ => self.run_mode(mode).to_lowercase(),
+        };
+        format!("{count}, {how}")
+    }
+
+    pub fn recorded_so_far(self, events: usize) -> String {
+        match self {
+            Lang::En => format!("Recording… {events} presses and releases"),
+            Lang::Es => format!("Grabando… {events} pulsaciones y sueltas"),
+        }
+    }
+
+    pub fn not_recorded(self, keys: &[String]) -> String {
+        let keys = keys.join(", ");
+        match self {
+            Lang::En => format!("Not recorded, this app cannot send these keys: {keys}"),
+            Lang::Es => format!("Sin grabar, esta app no puede enviar estas teclas: {keys}"),
+        }
+    }
+
+    pub fn step_number(self, n: usize) -> String {
+        match self {
+            Lang::En => format!("Step {n}"),
+            Lang::Es => format!("Paso {n}"),
         }
     }
 
@@ -433,17 +558,32 @@ impl Lang {
         }
     }
 
+    pub fn invalid_message(self, invalid: &Invalid) -> String {
+        if invalid.empty_macro {
+            self.empty_macro().into()
+        } else {
+            invalid.message.clone()
+        }
+    }
+
     /// A validation error, saying where it is.
     pub fn invalid(self, invalid: &Invalid, profile: Option<&str>) -> String {
         let mut at: Vec<String> = profile.map(str::to_string).into_iter().collect();
-        if let Place::Binding { layer, button } = invalid.place {
+        if let Place::Binding {
+            layer,
+            button,
+            step,
+        } = invalid.place
+        {
             at.push(self.layer_number(layer + 1, ""));
-            at.push(self.button(button).into());
+            at.push(self.button(button));
+            at.extend(step.map(|step| self.step_number(step + 1)));
         }
+        let message = self.invalid_message(invalid);
         if at.is_empty() {
-            invalid.message.clone()
+            message
         } else {
-            format!("{}: {}", at.join(" · "), invalid.message)
+            format!("{}: {message}", at.join(" · "))
         }
     }
 
@@ -489,6 +629,20 @@ mod tests {
     fn system_locale_is_the_last_resort() {
         assert_eq!(with_system(&[], Some("es-CL")), Lang::Es);
         assert_eq!(with_system(&[("LANG", "en_US")], Some("es-CL")), Lang::En);
+    }
+
+    #[test]
+    fn extra_buttons_and_key_triggers_are_named() {
+        assert_eq!(Lang::En.button(Button::Extra1), "Extra 1 (button 6)");
+        assert_eq!(Lang::Es.button(Button::Extra11), "Extra 11 (botón 16)");
+        assert_eq!(
+            Lang::En.button(Button::Key(Key::F13)),
+            "F13 key (from the mouse)"
+        );
+        assert_eq!(
+            Lang::En.macro_summary(12, RunMode::WhileHeld, 1),
+            "12 steps, while held"
+        );
     }
 
     #[test]

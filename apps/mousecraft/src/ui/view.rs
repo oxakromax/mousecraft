@@ -3,25 +3,25 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
 };
 use gpui_component::button::{Button as Btn, ButtonVariants};
 use gpui_component::input::{Escape, Input};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::select::Select;
 use gpui_component::slider::Slider;
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme, Disableable, FocusTrapElement, Selectable, Sizable};
-use mousecraft_core::config::{
-    Action, AppMatch, KeyMode, ScrollDirection, ScrollMode, SequenceStep,
-};
+use gpui_component::{ActiveTheme, Disableable, FocusTrapElement, IconName, Selectable, Sizable};
+use mousecraft_core::config::{Action, AppMatch, KeyMode, ScrollDirection, ScrollMode};
 use mousecraft_core::{Button, Key};
 
 use super::widgets::WidgetId;
 use super::{KeyTarget, SettingsView};
+use crate::assets::LOGO;
 use crate::backend::{BackendKind, Risk};
+use crate::model::presets::Preset;
 use crate::model::{
-    ALL_KEYS, ActionKind, Invalid, MAX_STEPS, Place, ScrollField, StepKind, join_command,
-    parse_delay, recent_entry, split_command,
+    ALL_KEYS, ActionKind, Invalid, Place, ScrollField, join_command, recent_entry, split_command,
 };
 
 const DIRECTIONS: [ScrollDirection; 4] = [
@@ -30,27 +30,29 @@ const DIRECTIONS: [ScrollDirection; 4] = [
     ScrollDirection::Left,
     ScrollDirection::Right,
 ];
+/// Width of the button name column.
+const NAME: f32 = 180.;
 const SCROLL_MODES: [ScrollMode; 2] = [ScrollMode::Smooth, ScrollMode::Steps];
 const KEY_MODES: [KeyMode; 2] = [KeyMode::Tap, KeyMode::Hold];
 
 /// Mouse buttons an action can press (wheel directions are not buttons).
-fn targets() -> Vec<Button> {
+pub(super) fn targets() -> Vec<Button> {
     Button::ALL.into_iter().filter(|b| !b.is_wheel()).collect()
 }
 
-fn position<T: PartialEq>(list: &[T], value: &T) -> Option<usize> {
+pub(super) fn position<T: PartialEq>(list: &[T], value: &T) -> Option<usize> {
     list.iter().position(|item| item == value)
 }
 
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div().flex().flex_row().items_center().gap_2()
 }
 
-fn column() -> Div {
+pub(super) fn column() -> Div {
     div().flex().flex_col().gap_2()
 }
 
-fn id(name: &str, button: Button, index: usize) -> SharedString {
+pub(super) fn id(name: &str, button: Button, index: usize) -> SharedString {
     format!("{name}-{button:?}-{index}").into()
 }
 
@@ -61,7 +63,7 @@ fn problem(text: String, color: Hsla) -> Div {
 
 impl SettingsView {
     /// What the draft has wrong in the selected profile.
-    fn invalid_here(&self) -> Option<Invalid> {
+    pub(super) fn invalid_here(&self) -> Option<Invalid> {
         let editor = self.editor.as_ref()?;
         editor
             .invalid()
@@ -207,6 +209,7 @@ impl SettingsView {
             .child(
                 row()
                     .gap_3()
+                    .child(img(LOGO).size(px(24.)).flex_shrink_0())
                     .child(div().size(px(10.)).rounded_full().bg(dot))
                     .child(state)
                     .children(active.map(|text| div().text_color(muted).text_sm().child(text)))
@@ -621,7 +624,7 @@ impl SettingsView {
             .text_color(muted)
             .child(
                 div()
-                    .w(px(140.))
+                    .w(px(NAME))
                     .flex_shrink_0()
                     .child(lang.button_column()),
             )
@@ -632,19 +635,40 @@ impl SettingsView {
                     .child(lang.action_column()),
             );
 
+        let buttons = self
+            .editor
+            .as_ref()
+            .map(|e| e.visible_buttons(&self.added))
+            .unwrap_or_default();
         let mut rows = Vec::new();
-        for button in Button::ALL {
+        for button in buttons {
             rows.push(self.binding_row(button, window, cx));
         }
 
-        column().flex_1().min_h_0().child(head).child(
-            div()
-                .id("bindings")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .children(rows),
-        )
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(head)
+            .child(
+                div()
+                    .id("bindings")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.table_scroll)
+                    .children(rows),
+            )
+            .child(
+                row().px_2().child(
+                    Btn::new("add-button")
+                        .small()
+                        .icon(IconName::Plus)
+                        .label(lang.add_button())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_add_button(window, cx)),
+                        ),
+                ),
+            )
     }
 
     fn binding_row(&mut self, button: Button, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -663,37 +687,52 @@ impl SettingsView {
             window,
             cx,
             move |this, index, _, cx| {
-                this.edit(cx, |editor| {
-                    editor.set_action_kind(button, ActionKind::ALL[index])
-                });
+                let kind = ActionKind::ALL[index];
+                this.edit(cx, |editor| editor.set_action_kind(button, kind));
                 this.widgets.forget_parameters(button);
                 this.recording = None;
+                if kind == ActionKind::Sequence {
+                    this.open_macro_editor(button);
+                }
             },
         );
+        let presets = matches!(
+            kind,
+            ActionKind::Unset | ActionKind::PassThrough | ActionKind::Disabled | ActionKind::Keys
+        )
+        .then(|| self.preset_menu(button, cx));
         let parameters = action.map(|action| self.parameters(button, &action, window, cx));
+        let editor = (kind == ActionKind::Sequence && self.open_macro == Some(button))
+            .then(|| self.macro_editor(button, window, cx));
 
         let layer = self.editor.as_ref().map(|e| e.layer_index());
+        // The open macro editor shows its own errors.
         let rejected = self
             .invalid_here()
             .filter(|i| {
-                matches!(i.place, Place::Binding { layer: at, button: b }
-                    if Some(at) == layer && b == button)
+                editor.is_none()
+                    && matches!(i.place, Place::Binding { layer: at, button: b, .. }
+                        if Some(at) == layer && b == button)
             })
-            .map(|i| problem(i.message, cx.theme().danger));
+            .map(|i| {
+                let message = lang.invalid_message(&i);
+                let text = match i.place {
+                    Place::Binding {
+                        step: Some(step), ..
+                    } => format!("{}: {message}", lang.step_number(step + 1)),
+                    _ => message,
+                };
+                problem(text, cx.theme().danger)
+            });
 
         let theme = cx.theme();
         let identified = self.identified == Some(button);
-        row()
+        let line = row()
             .items_start()
             .gap_3()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(theme.border)
-            .when(identified, |this| this.bg(theme.accent))
             .child(
                 div()
-                    .w(px(140.))
+                    .w(px(NAME))
                     .flex_shrink_0()
                     .h(px(24.))
                     .flex()
@@ -716,8 +755,47 @@ impl SettingsView {
                     .min_w_0()
                     .gap_1()
                     .children(parameters)
+                    .children(presets)
                     .children(rejected),
-            )
+            );
+        column()
+            .flex_shrink_0()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .when(identified, |this| this.bg(theme.accent))
+            .child(line)
+            .children(editor)
+    }
+
+    /// The ready-made actions.
+    fn preset_menu(&mut self, button: Button, cx: &mut Context<Self>) -> Div {
+        let lang = self.lang;
+        let view = cx.weak_entity();
+        row().child(
+            Btn::new(id("presets", button, 0))
+                .small()
+                .ghost()
+                .icon(IconName::ChevronDown)
+                .label(lang.shortcuts())
+                .accessibility_label(format!("{}: {}", lang.shortcuts(), lang.button(button)))
+                .dropdown_menu(move |menu, _, _| {
+                    Preset::ALL.into_iter().fold(
+                        menu.scrollable(true).max_h(px(360.)),
+                        |menu, preset| {
+                            let view = view.clone();
+                            menu.item(PopupMenuItem::new(lang.preset(preset)).on_click(
+                                move |_, _, cx| {
+                                    view.update(cx, |view, cx| view.use_preset(button, preset, cx))
+                                        .ok();
+                                },
+                            ))
+                        },
+                    )
+                }),
+        )
     }
 
     /// The inline editor for the parameters of `action`.
@@ -973,12 +1051,12 @@ impl SettingsView {
                         .child(Input::new(&input).small().aria_label(lang.program())),
                 )
             }
-            Action::Sequence { steps, .. } => self.sequence_editor(button, steps, window, cx),
+            Action::Sequence { .. } => self.macro_summary(button, cx),
         }
     }
 
     /// The chord as removable key caps, plus record, pick and clear.
-    fn key_editor(
+    pub(super) fn key_editor(
         &mut self,
         target: KeyTarget,
         keys: &[Key],
@@ -987,6 +1065,8 @@ impl SettingsView {
     ) -> Div {
         let lang = self.lang;
         let index = target.step.unwrap_or(0);
+        // A macro step has less room.
+        let in_step = target.step.is_some();
         let picker = self.dropdown(
             WidgetId::AddKey(target),
             || ALL_KEYS.iter().map(|&k| lang.key(k).into()).collect(),
@@ -1057,10 +1137,10 @@ impl SettingsView {
             )
             .child(
                 div()
-                    .w(px(140.))
+                    .w(px(if in_step { 130. } else { 140. }))
                     .child(Select::new(&picker).small().placeholder(lang.add_key())),
             )
-            .when(!keys.is_empty(), |this| {
+            .when(!keys.is_empty() && !in_step, |this| {
                 this.child(
                     Btn::new(id("clear", target.button, index))
                         .small()
@@ -1088,282 +1168,6 @@ impl SettingsView {
                 )
             })
         })
-    }
-
-    /// Change the step list of the sequence bound to `button`.
-    fn edit_steps(
-        &mut self,
-        button: Button,
-        cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Vec<SequenceStep>),
-    ) {
-        self.edit(cx, |editor| {
-            if let Some(Action::Sequence { steps, .. }) = editor.action_mut(button) {
-                change(steps);
-            }
-        });
-        self.widgets.forget_parameters(button);
-        self.recording = None;
-    }
-
-    fn sequence_editor(
-        &mut self,
-        button: Button,
-        steps: &[SequenceStep],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let lang = self.lang;
-        let mut lines = column().gap_1();
-        for (index, step) in steps.iter().enumerate() {
-            let kind = StepKind::of(step);
-            let kinds = self.dropdown(
-                WidgetId::StepKind(button, index),
-                || {
-                    StepKind::ALL
-                        .iter()
-                        .map(|&k| lang.step_kind(k).into())
-                        .collect()
-                },
-                position(&StepKind::ALL, &kind),
-                window,
-                cx,
-                move |this, picked, _, cx| {
-                    let kind = StepKind::ALL[picked];
-                    this.edit_steps(button, cx, |steps| {
-                        if let Some(step) = steps.get_mut(index)
-                            && StepKind::of(step) != kind
-                        {
-                            *step = kind.build();
-                        }
-                    });
-                },
-            );
-            let parameter = match step {
-                SequenceStep::Keys { keys } => {
-                    let target = KeyTarget {
-                        button,
-                        step: Some(index),
-                    };
-                    self.key_editor(target, keys, window, cx)
-                }
-                SequenceStep::KeyDown { key } | SequenceStep::KeyUp { key } => {
-                    let key = *key;
-                    let select = self.dropdown(
-                        WidgetId::StepKey(button, index),
-                        || ALL_KEYS.iter().map(|&k| lang.key(k).into()).collect(),
-                        position(&ALL_KEYS, &key),
-                        window,
-                        cx,
-                        move |this, picked, _, cx| {
-                            this.edit(cx, |editor| {
-                                if let Some(Action::Sequence { steps, .. }) =
-                                    editor.action_mut(button)
-                                    && let Some(
-                                        SequenceStep::KeyDown { key } | SequenceStep::KeyUp { key },
-                                    ) = steps.get_mut(index)
-                                {
-                                    *key = ALL_KEYS[picked];
-                                }
-                            });
-                        },
-                    );
-                    row().child(div().w(px(140.)).child(Select::new(&select).small()))
-                }
-                SequenceStep::Click { button: clicked }
-                | SequenceStep::ButtonDown { button: clicked }
-                | SequenceStep::ButtonUp { button: clicked } => {
-                    let clicked = *clicked;
-                    let select = self.dropdown(
-                        WidgetId::StepButton(button, index),
-                        || targets().iter().map(|&b| lang.button(b).into()).collect(),
-                        position(&targets(), &clicked),
-                        window,
-                        cx,
-                        move |this, picked, _, cx| {
-                            this.edit(cx, |editor| {
-                                if let Some(Action::Sequence { steps, .. }) =
-                                    editor.action_mut(button)
-                                    && let Some(
-                                        SequenceStep::Click { button }
-                                        | SequenceStep::ButtonDown { button }
-                                        | SequenceStep::ButtonUp { button },
-                                    ) = steps.get_mut(index)
-                                {
-                                    *button = targets()[picked];
-                                }
-                            });
-                        },
-                    );
-                    row().child(div().w(px(180.)).child(Select::new(&select).small()))
-                }
-                SequenceStep::Wheel { direction, notches } => {
-                    let wheel = [
-                        (ScrollDirection::Up, Button::WheelUp),
-                        (ScrollDirection::Down, Button::WheelDown),
-                        (ScrollDirection::Left, Button::WheelLeft),
-                        (ScrollDirection::Right, Button::WheelRight),
-                    ];
-                    let select = self.dropdown(
-                        WidgetId::StepButton(button, index),
-                        || wheel.iter().map(|&(_, b)| lang.button(b).into()).collect(),
-                        wheel.iter().position(|(d, _)| d == direction),
-                        window,
-                        cx,
-                        move |this, picked, _, cx| {
-                            this.edit(cx, |editor| {
-                                if let Some(Action::Sequence { steps, .. }) =
-                                    editor.action_mut(button)
-                                    && let Some(SequenceStep::Wheel { direction, .. }) =
-                                        steps.get_mut(index)
-                                {
-                                    *direction = wheel[picked].0;
-                                }
-                            });
-                        },
-                    );
-                    let input = self.input(
-                        WidgetId::StepDelay(button, index),
-                        &notches.to_string(),
-                        lang.notches(),
-                        window,
-                        cx,
-                        move |this, value, cx| {
-                            let id = WidgetId::StepDelay(button, index);
-                            let Some(value) = parse_delay(value).filter(|n| (1..=100).contains(n))
-                            else {
-                                this.widgets.invalid.insert(id);
-                                cx.notify();
-                                return;
-                            };
-                            this.widgets.invalid.remove(&id);
-                            this.edit(cx, |editor| {
-                                if let Some(Action::Sequence { steps, .. }) =
-                                    editor.action_mut(button)
-                                    && let Some(SequenceStep::Wheel { notches, .. }) =
-                                        steps.get_mut(index)
-                                {
-                                    *notches = value;
-                                }
-                            });
-                        },
-                    );
-                    let invalid = self
-                        .widgets
-                        .invalid
-                        .contains(&WidgetId::StepDelay(button, index));
-                    row()
-                        .child(div().w(px(180.)).child(Select::new(&select).small()))
-                        .child(
-                            div()
-                                .w(px(80.))
-                                .child(Input::new(&input).small().aria_label(lang.notches())),
-                        )
-                        .when(invalid, |this| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().danger)
-                                    .child(lang.invalid_number()),
-                            )
-                        })
-                }
-                SequenceStep::Delay { ms } => {
-                    let input = self.input(
-                        WidgetId::StepDelay(button, index),
-                        &ms.to_string(),
-                        lang.delay_ms(),
-                        window,
-                        cx,
-                        move |this, value, cx| {
-                            let id = WidgetId::StepDelay(button, index);
-                            let Some(value) = parse_delay(value) else {
-                                this.widgets.invalid.insert(id);
-                                cx.notify();
-                                return;
-                            };
-                            this.widgets.invalid.remove(&id);
-                            this.edit(cx, |editor| {
-                                if let Some(Action::Sequence { steps, .. }) =
-                                    editor.action_mut(button)
-                                    && let Some(SequenceStep::Delay { ms }) = steps.get_mut(index)
-                                {
-                                    *ms = value;
-                                }
-                            });
-                        },
-                    );
-                    let invalid = self
-                        .widgets
-                        .invalid
-                        .contains(&WidgetId::StepDelay(button, index));
-                    row()
-                        .child(
-                            div()
-                                .w(px(100.))
-                                .child(Input::new(&input).small().aria_label(lang.delay_ms())),
-                        )
-                        .child("ms")
-                        .when(invalid, |this| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().danger)
-                                    .child(lang.invalid_number()),
-                            )
-                        })
-                }
-            };
-            lines = lines.child(
-                row()
-                    .items_start()
-                    .child(
-                        div()
-                            .w(px(150.))
-                            .flex_shrink_0()
-                            .child(Select::new(&kinds).small()),
-                    )
-                    .child(div().flex_1().min_w_0().child(parameter))
-                    .child(
-                        Btn::new(id("step-up", button, index))
-                            .xsmall()
-                            .ghost()
-                            .label(lang.move_up())
-                            .disabled(index == 0)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.edit_steps(button, cx, |steps| {
-                                    if index > 0 && index < steps.len() {
-                                        steps.swap(index - 1, index);
-                                    }
-                                });
-                            })),
-                    )
-                    .child(
-                        Btn::new(id("step-remove", button, index))
-                            .xsmall()
-                            .ghost()
-                            .label(lang.remove())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.edit_steps(button, cx, |steps| {
-                                    if index < steps.len() {
-                                        steps.remove(index);
-                                    }
-                                });
-                            })),
-                    ),
-            );
-        }
-        lines.child(
-            row().child(
-                Btn::new(id("step-add", button, 0))
-                    .small()
-                    .label(lang.add_step())
-                    .disabled(steps.len() >= MAX_STEPS)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.edit_steps(button, cx, |steps| steps.push(StepKind::Keys.build()));
-                    })),
-            ),
-        )
     }
 
     fn footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1590,6 +1394,8 @@ impl Render for SettingsView {
         let table = self.editor.is_some().then(|| self.table(window, cx));
         let footer = self.footer(cx);
         let panel = self.new_profile_panel(cx);
+        let add_panel = self.add_button_panel(cx);
+        let recorder = self.recorder_panel(cx);
         let theme = cx.theme();
 
         div()
@@ -1626,5 +1432,7 @@ impl Render for SettingsView {
             )
             .child(footer)
             .children(panel)
+            .children(add_panel)
+            .children(recorder)
     }
 }

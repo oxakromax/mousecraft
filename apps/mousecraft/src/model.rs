@@ -1,11 +1,15 @@
 //! View-model of the settings window. No GPUI here: everything is unit-testable.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mousecraft_core::config::{
-    Action, AppMatch, ConfigError, KeyMode, MAX_LAYERS, ScrollDirection, ScrollMode, SequenceStep,
+    Action, AppMatch, ConfigError, KeyMode, MAX_LAYERS, Playback, ScrollDirection, ScrollMode,
+    SequenceStep,
 };
 use mousecraft_core::{AppInfo, Button, Config, Key, Layer, Profile};
+
+pub mod presets;
+pub mod recorder;
 
 /// What the action dropdown offers. `Unset` removes the binding (so layer 1 or
 /// the Default profile can provide one); `PassThrough` is `Action::Default`.
@@ -17,12 +21,12 @@ pub enum ActionKind {
     Button,
     DoubleClick,
     Keys,
+    Sequence,
     Scroll,
     LayerHold,
     LayerToggle,
     LayerNext,
     Run,
-    Sequence,
 }
 
 impl ActionKind {
@@ -33,12 +37,12 @@ impl ActionKind {
         ActionKind::Button,
         ActionKind::DoubleClick,
         ActionKind::Keys,
+        ActionKind::Sequence,
         ActionKind::Scroll,
         ActionKind::LayerHold,
         ActionKind::LayerToggle,
         ActionKind::LayerNext,
         ActionKind::Run,
-        ActionKind::Sequence,
     ];
 
     pub fn of(action: Option<&Action>) -> Self {
@@ -60,7 +64,8 @@ impl ActionKind {
 
     /// A freshly chosen action. `layers` is the profile's layer count.
     pub fn build(self, button: Button, layers: usize) -> Option<Action> {
-        let target = if button.is_wheel() {
+        // Only mouse buttons can be pressed by an action.
+        let target = if button.is_wheel() || button.is_key() {
             Button::Middle
         } else {
             button
@@ -86,7 +91,7 @@ impl ActionKind {
             Self::LayerNext => Action::LayerNext,
             Self::Run => Action::Run { argv: vec![] },
             Self::Sequence => Action::Sequence {
-                steps: vec![SequenceStep::Keys { keys: vec![] }],
+                steps: vec![],
                 playback: Default::default(),
                 times: 1,
                 gap_ms: 0,
@@ -320,6 +325,117 @@ pub fn parse_delay(text: &str) -> Option<u32> {
     digits.then(|| text.parse().ok()).flatten()
 }
 
+/// How a macro repeats, as the window offers it: `Playback::Once` is split by
+/// whether the steps run once or several times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunMode {
+    Once,
+    Times,
+    WhileHeld,
+    Toggle,
+}
+
+impl RunMode {
+    pub const ALL: [RunMode; 4] = [
+        RunMode::Once,
+        RunMode::Times,
+        RunMode::WhileHeld,
+        RunMode::Toggle,
+    ];
+
+    /// `counting` keeps "N times" chosen while its number happens to be 1.
+    pub fn of(playback: Playback, times: u32, counting: bool) -> Self {
+        match playback {
+            Playback::Once if times > 1 || counting => Self::Times,
+            Playback::Once => Self::Once,
+            Playback::WhileHeld => Self::WhileHeld,
+            Playback::Toggle => Self::Toggle,
+        }
+    }
+
+    /// Whether the pause between runs means anything.
+    pub fn has_pause(self) -> bool {
+        self != Self::Once
+    }
+
+    /// Change how the macro `action` runs.
+    pub fn apply(self, action: &mut Action) {
+        let Action::Sequence {
+            playback,
+            times,
+            gap_ms,
+            ..
+        } = action
+        else {
+            return;
+        };
+        *playback = match self {
+            Self::Once | Self::Times => Playback::Once,
+            Self::WhileHeld => Playback::WhileHeld,
+            Self::Toggle => Playback::Toggle,
+        };
+        match self {
+            Self::Once => (*times, *gap_ms) = (1, 0),
+            Self::Times => *times = (*times).max(2),
+            Self::WhileHeld | Self::Toggle => *times = 1,
+        }
+    }
+}
+
+/// Edits to the step list of a macro. An index out of range does nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepEdit {
+    Up(usize),
+    Down(usize),
+    Duplicate(usize),
+    Remove(usize),
+    /// Insert an empty step at this position.
+    Insert(usize),
+}
+
+impl StepEdit {
+    /// Returns the position of the step the edit is about afterwards.
+    pub fn apply(self, steps: &mut Vec<SequenceStep>) -> Option<usize> {
+        let room = steps.len() < MAX_STEPS;
+        match self {
+            Self::Up(i) if i > 0 && i < steps.len() => {
+                steps.swap(i - 1, i);
+                Some(i - 1)
+            }
+            Self::Down(i) if i + 1 < steps.len() => {
+                steps.swap(i, i + 1);
+                Some(i + 1)
+            }
+            Self::Duplicate(i) if i < steps.len() && room => {
+                steps.insert(i + 1, steps[i].clone());
+                Some(i + 1)
+            }
+            Self::Remove(i) if i < steps.len() => {
+                steps.remove(i);
+                Some(i.min(steps.len().saturating_sub(1)))
+            }
+            Self::Insert(i) if i <= steps.len() && room => {
+                steps.insert(i, StepKind::Keys.build());
+                Some(i)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The buttons every mouse is shown with.
+const BASE_ROWS: [Button; 9] = [
+    Button::Left,
+    Button::Right,
+    Button::Middle,
+    Button::Back,
+    Button::Forward,
+    Button::WheelUp,
+    Button::WheelDown,
+    Button::WheelLeft,
+    Button::WheelRight,
+];
+
 /// Why the draft would be rejected, and what it is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invalid {
@@ -327,6 +443,8 @@ pub struct Invalid {
     pub profile: Option<usize>,
     pub place: Place,
     pub message: String,
+    /// The window's own rule: a macro needs steps. It has no `message`.
+    pub empty_macro: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,6 +456,8 @@ pub enum Place {
     Binding {
         layer: usize,
         button: Button,
+        /// 0-based macro step.
+        step: Option<usize>,
     },
     Other,
 }
@@ -359,9 +479,13 @@ fn locate(at: &str) -> (Option<usize>, Place) {
     let place = match parts.get(1..) {
         Some(["name"]) => Place::Name,
         Some([first, ..]) if first.starts_with("matches") => Place::Matches,
-        Some([layer, "bindings", button, ..]) => {
+        Some([layer, "bindings", button, rest @ ..]) => {
             match (index(layer, "layers"), button_from_key(button)) {
-                (Some(layer), Some(button)) => Place::Binding { layer, button },
+                (Some(layer), Some(button)) => Place::Binding {
+                    layer,
+                    button,
+                    step: rest.first().and_then(|p| index(p, "steps")),
+                },
                 _ => Place::Other,
             }
         }
@@ -503,16 +627,37 @@ impl Editor {
         self.layer_mut().bindings.get_mut(&button)
     }
 
-    pub fn set_action_kind(&mut self, button: Button, kind: ActionKind) {
-        if ActionKind::of(self.action(button)) == kind {
-            return;
+    /// The rows of the button table: the usual ones, whatever the selected
+    /// profile binds in any layer or inherits from Default, and `added`.
+    pub fn visible_buttons(&self, added: &BTreeSet<Button>) -> Vec<Button> {
+        let mut rows: BTreeSet<Button> =
+            BASE_ROWS.into_iter().chain(added.iter().copied()).collect();
+        let profile = self.profile();
+        let inherited =
+            (self.profile > 0 && profile.inherit_default).then(|| &self.draft.profiles[0]);
+        for profile in [Some(profile), inherited].into_iter().flatten() {
+            for layer in &profile.layers {
+                rows.extend(layer.bindings.keys().copied());
+            }
         }
-        let action = kind.build(button, self.profile().layers.len());
+        rows.into_iter().collect()
+    }
+
+    /// Set or, with `None`, remove the binding of `button` in the selected layer.
+    pub fn set_action(&mut self, button: Button, action: Option<Action>) {
         let bindings = &mut self.layer_mut().bindings;
         match action {
             Some(action) => bindings.insert(button, action),
             None => bindings.remove(&button),
         };
+    }
+
+    pub fn set_action_kind(&mut self, button: Button, kind: ActionKind) {
+        if ActionKind::of(self.action(button)) == kind {
+            return;
+        }
+        let action = kind.build(button, self.profile().layers.len());
+        self.set_action(button, action);
     }
 
     pub fn can_add_layer(&self) -> bool {
@@ -662,9 +807,12 @@ impl Editor {
         winners?.first().map(|p| p.name.as_str())
     }
 
-    /// The first thing `mousecraft-core` rejects in the draft.
+    /// The first thing wrong with the draft: what `mousecraft-core` rejects,
+    /// or else a macro with nothing to do.
     pub fn invalid(&self) -> Option<Invalid> {
-        let error = self.draft.validate().err()?;
+        let Err(error) = self.draft.validate() else {
+            return self.empty_macro();
+        };
         let ((profile, place), message) = match error {
             ConfigError::Invalid { at, message } => (locate(&at), message),
             other => ((None, Place::Other), other.to_string()),
@@ -673,7 +821,32 @@ impl Editor {
             profile,
             place,
             message,
+            empty_macro: false,
         })
+    }
+
+    fn empty_macro(&self) -> Option<Invalid> {
+        let profiles = self.draft.profiles.iter().enumerate();
+        profiles
+            .flat_map(|(p, profile)| {
+                let layers = profile.layers.iter().enumerate();
+                layers.flat_map(move |(l, layer)| {
+                    layer.bindings.iter().map(move |b| (p, l, b))
+                })
+            })
+            .find(|(.., (_, action))| {
+                matches!(action, Action::Sequence { steps, .. } if steps.is_empty())
+            })
+            .map(|(profile, layer, (&button, _))| Invalid {
+                profile: Some(profile),
+                place: Place::Binding {
+                    layer,
+                    button,
+                    step: None,
+                },
+                message: String::new(),
+                empty_macro: true,
+            })
     }
 }
 
@@ -1313,7 +1486,11 @@ mod tests {
             (Button::Middle, ActionKind::Sequence),
         ] {
             ed.set_action_kind(button, incomplete);
-            let place = Place::Binding { layer: 0, button };
+            let place = Place::Binding {
+                layer: 0,
+                button,
+                step: None,
+            };
             assert_eq!(rejected(&ed), (Some(0), place));
             ed.set_action_kind(button, ActionKind::Unset);
         }
@@ -1402,5 +1579,105 @@ mod tests {
         editor.profile_mut().matches.truncate(1);
         editor.select_profile(2);
         assert_eq!(editor.shadowed_by(), None);
+    }
+
+    #[test]
+    fn only_the_usual_and_the_bound_buttons_have_rows() {
+        let mut ed = editor();
+        let none = BTreeSet::new();
+        assert_eq!(ed.visible_buttons(&none), BASE_ROWS);
+        ed.set_action_kind(Button::Extra2, ActionKind::Disabled);
+        ed.add_layer();
+        ed.set_action_kind(Button::Key(Key::F13), ActionKind::Disabled);
+        ed.select_layer(0);
+        let rows = ed.visible_buttons(&none);
+        assert_eq!(rows.len(), BASE_ROWS.len() + 2);
+        assert_eq!(rows.last(), Some(&Button::Key(Key::F13)));
+
+        assert!(ed.add_profile("Firefox", firefox()));
+        assert_eq!(ed.visible_buttons(&none), rows, "inherited from Default");
+        ed.profile_mut().inherit_default = false;
+        assert_eq!(ed.visible_buttons(&none), BASE_ROWS);
+        let added = BTreeSet::from([Button::Extra11]);
+        assert!(ed.visible_buttons(&added).contains(&Button::Extra11));
+    }
+
+    #[test]
+    fn step_edits() {
+        let mut steps: Vec<SequenceStep> = [1, 2, 3].map(|ms| SequenceStep::Delay { ms }).into();
+        let order = |steps: &[SequenceStep]| -> Vec<u32> {
+            steps
+                .iter()
+                .map(|s| match s {
+                    SequenceStep::Delay { ms } => *ms,
+                    _ => 0,
+                })
+                .collect()
+        };
+        assert_eq!(StepEdit::Up(0).apply(&mut steps), None);
+        assert_eq!(StepEdit::Down(2).apply(&mut steps), None);
+        assert_eq!(StepEdit::Down(0).apply(&mut steps), Some(1));
+        assert_eq!(order(&steps), [2, 1, 3]);
+        assert_eq!(StepEdit::Duplicate(2).apply(&mut steps), Some(3));
+        assert_eq!(StepEdit::Insert(0).apply(&mut steps), Some(0));
+        assert_eq!(order(&steps), [0, 2, 1, 3, 3]);
+        assert_eq!(StepEdit::Remove(4).apply(&mut steps), Some(3));
+        assert_eq!(StepEdit::Up(1).apply(&mut steps), Some(0));
+        assert_eq!(order(&steps), [2, 0, 1, 3]);
+        let mut full = vec![SequenceStep::Delay { ms: 1 }; MAX_STEPS];
+        assert_eq!(StepEdit::Insert(0).apply(&mut full), None);
+        assert_eq!(StepEdit::Duplicate(0).apply(&mut full), None);
+    }
+
+    #[test]
+    fn run_modes() {
+        let mut action = ActionKind::Sequence.build(Button::Back, 1).unwrap();
+        let state = |action: &Action, counting| match action {
+            Action::Sequence {
+                playback,
+                times,
+                gap_ms,
+                ..
+            } => (RunMode::of(*playback, *times, counting), *times, *gap_ms),
+            _ => panic!("not a macro"),
+        };
+        assert_eq!(state(&action, false), (RunMode::Once, 1, 0));
+        RunMode::Times.apply(&mut action);
+        assert_eq!(state(&action, false), (RunMode::Times, 2, 0));
+        if let Action::Sequence { gap_ms, times, .. } = &mut action {
+            (*gap_ms, *times) = (30, 1);
+        }
+        assert_eq!(state(&action, true).0, RunMode::Times);
+        RunMode::Toggle.apply(&mut action);
+        assert_eq!(state(&action, false), (RunMode::Toggle, 1, 30));
+        RunMode::Once.apply(&mut action);
+        assert_eq!(state(&action, false), (RunMode::Once, 1, 0));
+    }
+
+    #[test]
+    fn macro_errors_name_the_step() {
+        let mut ed = editor();
+        ed.set_action_kind(Button::Back, ActionKind::Sequence);
+        assert!(ed.invalid().expect("empty").empty_macro);
+        if let Some(Action::Sequence { steps, .. }) = ed.action_mut(Button::Back) {
+            steps.push(SequenceStep::Delay { ms: 1 });
+            steps.push(SequenceStep::Keys { keys: vec![] });
+        }
+        let place = Place::Binding {
+            layer: 0,
+            button: Button::Back,
+            step: Some(1),
+        };
+        assert_eq!(rejected(&ed), (Some(0), place));
+    }
+
+    #[test]
+    fn actions_of_a_key_trigger_press_a_mouse_button() {
+        assert_eq!(
+            ActionKind::Button.build(Button::Key(Key::F13), 1),
+            Some(Action::Button {
+                button: Button::Middle
+            })
+        );
     }
 }

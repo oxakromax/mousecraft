@@ -163,9 +163,19 @@ against the same GPUI). One window:
   Adding an app profile offers the daemon's `RecentApps` to pick from, or manual
   process / class / title fields.
 - Right side: layer tabs (Layer 1..n, add/remove, rename), and per layer a table with
-  one row per `Button`: button name, action dropdown, and the action's parameters
-  inline (scroll speed/acceleration/inertia sliders, key-chord recorder, layer number,
-  program path...). An "Identify button" control uses `CaptureButton`.
+  one row per button: name, action dropdown, and the action's parameters inline
+  (scroll speed/acceleration/inertia sliders, key-chord recorder, layer number,
+  program path...). "Common shortcuts" fills a ready-made action.
+- Rows: left, right, middle, back, forward, the four wheel directions, every button or
+  key trigger bound in a layer of the profile or inherited from Default, and those the
+  user added in this window. Reported device capabilities are not used: mice claim
+  buttons they do not have. "Add button..." captures one from the mouse or picks it
+  from a searchable list; "Identify button" also reveals the row.
+- Macros (`Action::Sequence`): the row shows a one-line summary and opens an editor
+  below it, with playback options and a step list (virtual, so long macros stay usable).
+  "Record" captures the keys, the clicks inside its panel and the delays, up to 60 s,
+  and runs them through `simplify_steps`; combinations the desktop grabs never arrive
+  and are added by hand.
 - Header: daemon status (connected / not running + "Start daemon"), active app and
   profile, Pause toggle. Footer: Apply (sends `SetConfig`), Revert.
 - Every IPC call runs off the UI thread. If the daemon is down the app still loads

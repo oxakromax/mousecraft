@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{AppContext, Entity, Focusable, Keystroke, TestAppContext, VisualTestContext};
+use gpui::{
+    AppContext, Entity, Focusable, Keystroke, MouseButton, TestAppContext, VisualTestContext,
+};
 use gpui_component::Root;
-use mousecraft_core::config::{Action, ScrollDirection};
+use mousecraft_core::config::{Action, Playback, ScrollDirection, SequenceStep};
 use mousecraft_core::{AppInfo, Button, Config, Key};
 use mousecraft_ipc::Status;
 
@@ -19,7 +21,8 @@ use super::{KeyTarget, SLOW, SettingsView};
 use crate::Options;
 use crate::backend::demo::DemoBackend;
 use crate::backend::{Backend, BackendError, BackendKind, Link, Result, Risk, Session, lock};
-use crate::model::{ActionKind, ScrollField, default_scroll};
+use crate::model::presets::Preset;
+use crate::model::{ActionKind, Place, ScrollField, StepEdit, default_scroll};
 use crate::strings::Lang;
 
 /// The demo backend, with calls that can be made to fail.
@@ -613,4 +616,246 @@ fn values_beyond_the_sliders_are_kept(cx: &mut TestAppContext) {
     config.profiles[0].layers[0].name.clear();
     assert_eq!(saved, config);
     std::fs::remove_dir_all(dir).expect("clean up");
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn rows(view: &Entity<SettingsView>, cx: &mut VisualTestContext) -> Vec<Button> {
+    view.read_with(cx, |v, _| {
+        v.editor.as_ref().unwrap().visible_buttons(&v.added)
+    })
+}
+
+fn steps(view: &Entity<SettingsView>, cx: &mut VisualTestContext) -> Vec<SequenceStep> {
+    view.read_with(cx, |v, _| v.steps(MACRO).expect("a macro").to_vec())
+}
+
+/// The button the demo binds a macro to.
+const MACRO: Button = Button::Middle;
+
+/// An empty macro on [`MACRO`], with the recorder listening.
+fn record_macro(view: &Entity<SettingsView>, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| {
+            e.set_action(
+                MACRO,
+                Some(Action::Sequence {
+                    steps: Vec::new(),
+                    playback: Playback::Once,
+                    times: 1,
+                    gap_ms: 0,
+                }),
+            )
+        });
+        view.record_timing = false;
+    });
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_recorder(MACRO, window, cx)));
+    draw(cx);
+}
+
+fn press(cx: &mut VisualTestContext, key: &'static str) {
+    cx.simulate_keystrokes(key);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: Keystroke::parse(key).expect("keystroke"),
+    });
+}
+
+fn stop(view: &Entity<SettingsView>, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| view.update(cx, |view, cx| view.finish_recording(window, cx)));
+    draw(cx);
+}
+
+#[gpui::test]
+fn a_button_added_from_the_panel_keeps_its_row(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let f14 = Button::Key(Key::F14);
+    assert!(rows(&view, cx).contains(&Button::Key(Key::F13)));
+    assert!(!rows(&view, cx).contains(&f14));
+
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_add_button(window, cx)));
+    draw(cx);
+    cx.simulate_input("f14");
+    cx.simulate_keystrokes("enter");
+    assert!(view.read_with(cx, |v, _| v.add_panel.is_none()));
+    assert!(rows(&view, cx).contains(&f14));
+
+    // Rows outlive a change of profile.
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| e.select_profile(1));
+        view.reset_widgets();
+    });
+    assert!(rows(&view, cx).contains(&f14));
+
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_add_button(window, cx)));
+    draw(cx);
+    cx.simulate_keystrokes("escape");
+    assert!(view.read_with(cx, |v, _| v.add_panel.is_none()));
+}
+
+#[gpui::test]
+fn an_identified_button_gets_a_row(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| e.set_action(Button::Back, None));
+    });
+    cx.update(|window, cx| view.update(cx, |view, cx| view.identify(window, cx)));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.added.contains(&Button::Back));
+        assert_eq!(v.identified, Some(Button::Back));
+    });
+}
+
+#[gpui::test]
+fn recording_a_macro(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    record_macro(&view, cx);
+    // Escape is a key like any other, and so is Tab.
+    for key in ["ctrl-c", "escape", "tab"] {
+        press(cx, key);
+    }
+    assert!(view.read_with(cx, |v, _| v.is_listening()));
+    stop(&view, cx);
+    // Nothing to ask about: the steps are in and the panel is gone.
+    assert!(view.read_with(cx, |v, _| v.recorder.is_none() && v.can_apply()));
+    let keys = |keys: &[Key]| SequenceStep::Keys {
+        keys: keys.to_vec(),
+    };
+    let first = [
+        keys(&[Key::Ctrl, Key::C]),
+        keys(&[Key::Escape]),
+        keys(&[Key::Tab]),
+    ];
+    assert_eq!(steps(&view, cx), first);
+
+    // With steps already there, it asks.
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_recorder(MACRO, window, cx)));
+    draw(cx);
+    press(cx, "a");
+    stop(&view, cx);
+    assert!(view.read_with(cx, |v, _| v.recorder.is_some()));
+    assert_eq!(steps(&view, cx), first);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.use_recording(true, window, cx)));
+    assert_eq!(steps(&view, cx).len(), 4);
+}
+
+#[gpui::test]
+fn the_recorder_takes_clicks_and_stops_without_focus(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    record_macro(&view, cx);
+    view.update(cx, |view, cx| {
+        view.macro_key_down(&Keystroke::parse("a").unwrap(), false, false, cx)
+    });
+    cx.deactivate_window();
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.is_listening()));
+    // The held key was released.
+    assert_eq!(
+        steps(&view, cx),
+        [SequenceStep::Keys { keys: vec![Key::A] }]
+    );
+}
+
+#[gpui::test]
+fn recording_stops_after_a_minute(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    record_macro(&view, cx);
+    press(cx, "a");
+    cx.executor().advance_clock(Duration::from_secs(61));
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.is_listening()));
+    assert_eq!(steps(&view, cx).len(), 1);
+}
+
+#[gpui::test]
+fn editing_a_long_macro(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| {
+            if let Some(Action::Sequence { steps, .. }) = e.action_mut(MACRO) {
+                *steps = vec![SequenceStep::Delay { ms: 10 }; 250];
+            }
+        });
+        view.open_macro_editor(MACRO);
+    });
+    draw(cx);
+    view.update(cx, |view, cx| {
+        view.step_edit(MACRO, StepEdit::Insert(250), cx)
+    });
+    draw(cx);
+    assert_eq!(steps(&view, cx).len(), 251);
+    // Only what is in view is built.
+    let built = view.read_with(cx, |v, _| {
+        (0..251)
+            .filter(|&i| v.widgets.has_dropdown(WidgetId::StepKind(MACRO, i)))
+            .count()
+    });
+    assert!(built > 0 && built < 40, "{built} rows built");
+    view.update(cx, |view, cx| {
+        view.step_edit(MACRO, StepEdit::Remove(0), cx)
+    });
+    assert_eq!(steps(&view, cx).len(), 250);
+
+    // An error names the step.
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| {
+            if let Some(Action::Sequence { steps, .. }) = e.action_mut(MACRO) {
+                steps[2] = SequenceStep::Keys { keys: Vec::new() };
+            }
+        });
+    });
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        let invalid = v.invalid_here().expect("invalid");
+        assert!(matches!(
+            invalid.place,
+            Place::Binding { step: Some(2), .. }
+        ));
+        assert!(!v.can_apply());
+    });
+}
+
+#[gpui::test]
+fn a_ready_made_shortcut_fills_the_action(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    view.update(cx, |view, cx| {
+        view.use_preset(Button::Back, Preset::Copy, cx)
+    });
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        let action = v.editor.as_ref().unwrap().action(Button::Back);
+        assert_eq!(action, Some(&Preset::Copy.action()));
+        assert!(v.can_apply());
+    });
+}
+
+#[gpui::test]
+fn clicks_in_the_box_are_recorded(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    record_macro(&view, cx);
+    let pad = cx.debug_bounds("click-pad").expect("click box").center();
+    cx.simulate_click(pad, Default::default());
+    cx.simulate_mouse_down(pad, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(pad, MouseButton::Right, Default::default());
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| v.is_listening()));
+    press(cx, "a");
+    stop(&view, cx);
+    let click = |button| SequenceStep::Click { button };
+    assert_eq!(
+        steps(&view, cx),
+        [
+            click(Button::Left),
+            click(Button::Right),
+            SequenceStep::Keys { keys: vec![Key::A] },
+        ]
+    );
 }

@@ -57,6 +57,9 @@ pub enum WidgetId {
     StepKey(Button, usize),
     StepButton(Button, usize),
     StepDelay(Button, usize),
+    Playback(Button),
+    Times(Button),
+    Gap(Button),
     ProfileName,
     Process(usize),
     Class(usize),
@@ -79,7 +82,10 @@ impl WidgetId {
             | Self::StepKind(b, _)
             | Self::StepKey(b, _)
             | Self::StepButton(b, _)
-            | Self::StepDelay(b, _) => Some(b),
+            | Self::StepDelay(b, _)
+            | Self::Playback(b)
+            | Self::Times(b)
+            | Self::Gap(b) => Some(b),
             Self::AddKey(target) => Some(target.button),
             _ => None,
         }
@@ -104,6 +110,16 @@ impl Widgets {
         self.sliders.retain(|id, _| keep(id));
         self.inputs.retain(|id, _| keep(id));
         self.invalid.retain(keep);
+    }
+
+    /// Forget the action menu of a binding that was not changed through it.
+    pub fn forget_kind(&mut self, button: Button) {
+        self.dropdowns.remove(&WidgetId::Kind(button));
+    }
+
+    #[cfg(test)]
+    pub fn has_dropdown(&self, id: WidgetId) -> bool {
+        self.dropdowns.contains_key(&id)
     }
 
     #[cfg(test)]
