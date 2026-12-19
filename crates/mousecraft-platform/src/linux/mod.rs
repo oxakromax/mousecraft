@@ -14,7 +14,7 @@ mod spawn;
 mod tests;
 mod translate;
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io;
 use std::mem::MaybeUninit;
@@ -25,7 +25,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use evdev::{EventType, InputEvent, SynchronizationCode};
-use mousecraft_core::{Disposition, InputEvent as McInput, OutputEvent, Timestamp, WheelAxis};
+use mousecraft_core::{
+    Button, Disposition, InputEvent as McInput, Key, OutputEvent, Timestamp, WheelAxis,
+};
 use rustix::buffer::spare_capacity;
 use rustix::event::{EventfdFlags, epoll, eventfd};
 use rustix::fs::inotify;
@@ -40,8 +42,9 @@ use crate::{BackendStatus, Control, DeviceDescriptor, Hooks, PlatformError};
 use device::{Candidate, DeviceIdentity, Host, OutputSink, Source, SystemHost};
 use output::{OutputFramer, OutputRouter, OutputTarget, RoutedEvent};
 use translate::{
-    Backoff, Eligibility, FrameSplitter, WheelRole, button_from_evdev, classic_wheel_delta,
-    classify_wheel_events, device_eligibility, hi_res_rel, is_own_virtual_name, is_syn_report,
+    Backoff, Eligibility, FrameSplitter, WheelRole, button_from_evdev, button_to_evdev,
+    classic_wheel_delta, classify_wheel_events, device_eligibility, hi_res_rel,
+    is_own_virtual_name, is_syn_report, key_from_evdev,
 };
 
 const INPUT_DIR: &str = "/dev/input";
@@ -90,7 +93,8 @@ fn lock_state(shared: &Shared) -> MutexGuard<'_, SharedState> {
 enum Queued {
     /// An original event to write to the clone of the device it came from.
     Passed { device: u64, event: InputEvent },
-    /// Following outputs without an origin belong to this device.
+    /// A mouse node sent a button or wheel event; following outputs without an
+    /// origin belong to it.
     Action(u64),
     Output {
         event: OutputEvent,
@@ -107,6 +111,7 @@ struct SharedState {
     shutdown: bool,
     pending_kwin_state: Option<(bool, Option<String>)>,
     pending_session_active: Option<bool>,
+    pending_session_locked: Option<bool>,
     pending_logind_warning: Option<String>,
     status: BackendStatus,
     devices: Vec<DeviceDescriptor>,
@@ -208,6 +213,11 @@ impl logind::LogindSink for SharedLogindSink {
         self.shared.wake();
     }
 
+    fn session_locked(&self, locked: bool) {
+        lock_state(&self.shared).pending_session_locked = Some(locked);
+        self.shared.wake();
+    }
+
     fn warning(&self, message: String) {
         lock_state(&self.shared).pending_logind_warning = Some(message);
         self.shared.wake();
@@ -268,7 +278,14 @@ struct GrabbedDevice {
     dropping: bool,
     /// Key codes the source has down, as far as we processed them.
     down: BTreeSet<u16>,
+    /// Buttons down whose press was passed to the clone: their release is passed too.
+    forwarded: BTreeSet<u16>,
     source_hi: [bool; 2],
+    /// Key codes whose press went to the engine as a key trigger, and what became of
+    /// it. Their release and autorepeat follow the press, whatever `wants_keys` says.
+    triggers: BTreeMap<u16, (Key, Disposition)>,
+    /// A key node that is no longer wanted: ungrab once its keys are up.
+    retiring: bool,
 }
 
 struct PendingGrab {
@@ -324,6 +341,9 @@ struct Backend {
     kwin_warning: Option<String>,
     logind_warning: Option<String>,
     session_active: bool,
+    session_locked: bool,
+    /// `Hooks::wants_keys` as of the last reconcile, so keys cost no lock without it.
+    wants_keys: bool,
     kwin: Option<kwin::KWinBridge>,
     logind: Option<logind::LogindWatcher>,
 }
@@ -438,11 +458,13 @@ fn wait_events(wait: impl FnMut() -> rustix::io::Result<usize>) -> rustix::io::R
     retry_on_intr(wait)
 }
 
-/// Whether any of `codes` is a pointer button.
-fn pointer_button_down(source: &dyn Source) -> bool {
-    source
-        .keys_down()
-        .is_ok_and(|codes| codes.into_iter().any(|c| button_from_evdev(c).is_some()))
+/// Whether these held codes delay a grab: any key or pointer button.
+fn blocks_grab(codes: &[u16]) -> bool {
+    !codes.is_empty()
+}
+
+fn held_down(source: &dyn Source) -> bool {
+    source.keys_down().is_ok_and(|codes| blocks_grab(&codes))
 }
 
 /// Read and discard what is queued on a device.
@@ -498,17 +520,56 @@ impl Backend {
             kwin_warning: None,
             logind_warning: None,
             session_active: true,
+            session_locked: false,
+            wants_keys: false,
             kwin: None,
             logind: None,
         })
     }
 
+    /// The clone that takes outputs nothing else claims: a mouse before a key node.
     fn primary_id(&self) -> Option<u64> {
-        self.devices.first().map(|d| d.id)
+        self.devices
+            .iter()
+            .find(|d| !d.desc.is_key_node)
+            .or_else(|| self.devices.first())
+            .map(|d| d.id)
     }
 
     fn device_index(&self, id: u64) -> Option<usize> {
         self.devices.iter().position(|d| d.id == id)
+    }
+
+    /// The clone an output release of `code` goes to: the source's own, else one whose
+    /// mouse does not hold the button itself.
+    fn clone_holding(&self, code: u16, source: Option<u64>) -> Option<u64> {
+        self.devices
+            .iter()
+            .filter(|d| d.clone.down.contains(&code))
+            .min_by_key(|d| (Some(d.id) != source, d.forwarded.contains(&code)))
+            .map(|d| d.id)
+    }
+
+    /// Release `code` on every clone but `released`'s. The engine counts the holders of a
+    /// button across all mice and reports one release, while each clone has its own state:
+    /// a remap on one mouse and a click on another can leave the button down on both. A
+    /// clone whose own mouse still holds the button keeps it until that mouse lets go.
+    fn release_other_clones(&mut self, released: u64, code: u16) {
+        if let Some(button) = button_from_evdev(code) {
+            self.router.forget_button(button);
+        }
+        let stale: Vec<u64> = self
+            .devices
+            .iter()
+            .filter(|d| {
+                d.id != released && d.clone.down.contains(&code) && !d.forwarded.contains(&code)
+            })
+            .map(|d| d.id)
+            .collect();
+        for id in stale {
+            let release = InputEvent::new(EventType::KEY.0, code, 0);
+            self.emit_framed(OutputTarget::Mouse(id), release);
+        }
     }
 
     fn ensure_keyboard(&mut self) {
@@ -534,8 +595,13 @@ impl Backend {
         let mut failed: Vec<&FailedGrab> = self.failed.values().collect();
         failed.sort_by(|a, b| a.path.cmp(&b.path));
         let pending = self.pending_grabs.iter().filter(|p| p.warned).map(|p| {
+            let held = if p.desc.is_key_node {
+                "keys"
+            } else {
+                "buttons"
+            };
             format!(
-                "{} is not grabbed yet: waiting for its buttons to be released",
+                "{} is not grabbed yet: waiting for its {held} to be released",
                 p.desc.name
             )
         });
@@ -571,7 +637,12 @@ impl Backend {
     fn reconcile(&mut self, batch: &InotifyBatch) {
         self.ensure_keyboard();
         self.device_warnings.clear();
-        let candidates = self.host.enumerate();
+        let mut candidates = self.host.enumerate();
+        for c in &mut candidates {
+            c.desc.is_key_node =
+                !c.is_virtual && device_eligibility(c.traits) == Eligibility::KeyNode;
+        }
+        self.wants_keys = lock_hooks(&self.hooks).wants_keys();
         let allow_virtual = self.allow_virtual;
         let usable =
             |c: &Candidate| !is_own_virtual_name(&c.desc.name) && (allow_virtual || !c.is_virtual);
@@ -602,6 +673,11 @@ impl Backend {
             }
             match device_eligibility(candidate.traits) {
                 Eligibility::Eligible => wanted.push(candidate.clone()),
+                // Never a virtual one, so not listed above means not a key node.
+                Eligibility::KeyNode if candidate.desc.is_key_node => {
+                    wanted.push(candidate.clone());
+                }
+                Eligibility::KeyNode => {}
                 Eligibility::CombinedNotAllowed => self.device_warnings.push(format!(
                     "skipped {}: combined mouse and keyboard node; see packaging/linux/README.md \
                      to add your mouse",
@@ -624,10 +700,24 @@ impl Backend {
         }
         let mut i = 0;
         while i < self.devices.len() {
-            if is_wanted(self.devices[i].identity) {
+            let device = &mut self.devices[i];
+            let wanted_now = is_wanted(device.identity);
+            // Like the grab, the ungrab of a key node waits for its keys: the desktop
+            // never saw the press of a consumed one.
+            device.retiring = !wanted_now
+                && self.session_active
+                && device.desc.is_key_node
+                && !device.down.is_empty()
+                && candidates.iter().any(|c| c.identity == device.identity);
+            if wanted_now || device.retiring {
                 i += 1;
             } else {
-                self.release_device_at(i, "device removed or no longer wanted");
+                let identity = self.devices[i].identity;
+                if candidates.iter().any(|c| c.identity == identity) {
+                    self.release_device_at(i, "no longer wanted");
+                } else {
+                    self.release_gone_device(i, "device removed");
+                }
             }
         }
 
@@ -695,7 +785,7 @@ impl Backend {
         };
         // Try the grab even with a button down: a device held by another program sends us
         // no events, so deferring it would wait forever and forget the retries.
-        if pointer_button_down(source.as_ref()) && source.grab().is_ok() {
+        if held_down(source.as_ref()) && source.grab().is_ok() {
             let _ = source.ungrab();
             self.defer_grab(source, path, identity, desc);
         } else {
@@ -718,7 +808,7 @@ impl Backend {
             return;
         }
         log::info!(
-            "deferring grab of {} until its buttons are released",
+            "deferring grab of {} until its keys and buttons are released",
             desc.name
         );
         self.failed.remove(&identity);
@@ -759,7 +849,7 @@ impl Backend {
             self.grab_failed(identity, &path, warning, false);
             return;
         }
-        if pointer_button_down(source.as_ref()) {
+        if held_down(source.as_ref()) {
             let _ = source.ungrab();
             self.defer_grab(source, path, identity, desc);
             return;
@@ -796,8 +886,11 @@ impl Backend {
             clone: VirtualOutput::new(clone),
             frames: FrameSplitter::new(),
             dropping: false,
+            forwarded: BTreeSet::new(),
             down: BTreeSet::new(),
             source_hi,
+            triggers: BTreeMap::new(),
+            retiring: false,
         });
         self.router.set_primary(self.primary_id());
     }
@@ -809,7 +902,7 @@ impl Backend {
         // Pre-grab input is discarded: the desktop already received it.
         let ready = discard_input(self.pending_grabs[idx].source.as_mut())
             .and_then(|()| self.pending_grabs[idx].source.keys_down())
-            .map(|codes| !codes.into_iter().any(|c| button_from_evdev(c).is_some()));
+            .map(|codes| !blocks_grab(&codes));
         if matches!(ready, Ok(false)) {
             return;
         }
@@ -829,12 +922,24 @@ impl Backend {
         input: McInput,
         originals: &[InputEvent],
     ) -> Disposition {
+        self.call_on_input_forwarding(device, input, originals, false)
+    }
+
+    /// Like [`Self::call_on_input`]; with `always_forward` the originals are queued
+    /// as passed even when `on_input` consumes them.
+    fn call_on_input_forwarding(
+        &mut self,
+        device: u64,
+        input: McInput,
+        originals: &[InputEvent],
+        always_forward: bool,
+    ) -> Disposition {
         let mut hooks = lock_hooks(&self.hooks);
         let now = now_timestamp();
         let (disposition, outputs) = hooks.on_input(input, now);
         let deadline = hooks.next_deadline();
         let mut state = lock_state(&self.shared);
-        if disposition == Disposition::Pass {
+        if always_forward || disposition == Disposition::Pass {
             state
                 .queue
                 .extend(originals.iter().map(|event| Queued::Passed {
@@ -842,15 +947,17 @@ impl Backend {
                     event: *event,
                 }));
         }
-        if !outputs.is_empty() || (disposition == Disposition::Consume && deadline != self.deadline)
-        {
-            state.queue.push_back(Queued::Action(device));
-        }
+        // A key node has no pointer: its outputs go to the mouse that acted last.
+        let origin = self
+            .devices
+            .iter()
+            .any(|d| d.id == device && !d.desc.is_key_node)
+            .then_some(device);
         state
             .queue
             .extend(outputs.into_iter().map(|event| Queued::Output {
                 event,
-                source: Some(device),
+                source: origin,
             }));
         drop(state);
         drop(hooks);
@@ -875,6 +982,12 @@ impl Backend {
             match item {
                 Queued::Passed { device, event } => {
                     self.emit_framed(OutputTarget::Mouse(device), event);
+                    if event.event_type() == EventType::KEY
+                        && event.value() == 0
+                        && button_from_evdev(event.code()).is_some()
+                    {
+                        self.release_other_clones(device, event.code());
+                    }
                 }
                 Queued::Action(device) => self.router.note_action(device),
                 Queued::Output {
@@ -882,8 +995,24 @@ impl Backend {
                     ..
                 } => spawn::spawn_detached(argv),
                 Queued::Output { event, source } => {
-                    for RoutedEvent { target, event } in self.router.route(event, source) {
+                    let clone_holder = match &event {
+                        OutputEvent::Button {
+                            button,
+                            pressed: false,
+                        } => button_to_evdev(*button)
+                            .and_then(|code| self.clone_holding(code.0, source)),
+                        _ => None,
+                    };
+                    for RoutedEvent { target, event } in
+                        self.router.route_with_holder(event, source, clone_holder)
+                    {
                         self.emit_framed(target, event);
+                        if let OutputTarget::Mouse(device) = target
+                            && event.event_type() == EventType::KEY
+                            && event.value() == 0
+                        {
+                            self.release_other_clones(device, event.code());
+                        }
                     }
                 }
             }
@@ -909,14 +1038,53 @@ impl Backend {
         self.publish_grabbed();
     }
 
+    /// Release a grabbed device that disappeared, which also ends every macro.
+    fn release_gone_device(&mut self, idx: usize, reason: &str) {
+        self.release_source_buttons(idx);
+        self.stop_macros();
+        self.release_device_at(idx, reason);
+    }
+
+    /// Stop every macro and inject what releases it.
+    fn stop_macros(&mut self) {
+        {
+            let mut hooks = lock_hooks(&self.hooks);
+            let outputs = hooks.stop_macros(now_timestamp());
+            self.deadline = hooks.next_deadline();
+            self.queue_outputs(outputs);
+        }
+        self.drain_queue();
+    }
+
     /// Tell the engine that every button the device holds was released.
     fn release_source_buttons(&mut self, idx: usize) {
         let id = self.devices[idx].id;
+        self.devices[idx].forwarded.clear();
         for code in std::mem::take(&mut self.devices[idx].down) {
             if let Some(button) = button_from_evdev(code) {
                 let release = InputEvent::new(EventType::KEY.0, code, 0);
                 self.call_on_input(id, McInput::ButtonUp(button), &[release]);
             }
+        }
+        let triggers = std::mem::take(&mut self.devices[idx].triggers);
+        let mut released = Vec::new();
+        for &(key, _) in triggers.values() {
+            if released.contains(&key) {
+                continue;
+            }
+            released.push(key);
+            let originals: Vec<InputEvent> = triggers
+                .iter()
+                .filter(|(_, (k, d))| *k == key && *d == Disposition::Pass)
+                .map(|(code, _)| InputEvent::new(EventType::KEY.0, *code, 0))
+                .collect();
+            let forward = !originals.is_empty();
+            self.call_on_input_forwarding(
+                id,
+                McInput::ButtonUp(Button::Key(key)),
+                &originals,
+                forward,
+            );
         }
         self.drain_queue();
     }
@@ -934,6 +1102,7 @@ impl Backend {
         for idx in 0..self.devices.len() {
             self.release_source_buttons(idx);
         }
+        self.stop_macros();
         // Release everything on every virtual device before giving up any grab.
         for device in &mut self.devices {
             device.clone.release_all();
@@ -950,6 +1119,16 @@ impl Backend {
         self.failed.clear();
         self.session_active = false;
         self.publish_warnings();
+    }
+
+    fn set_session_locked(&mut self, locked: bool) {
+        if locked == self.session_locked {
+            return;
+        }
+        self.session_locked = locked;
+        if locked {
+            self.stop_macros();
+        }
     }
 
     fn event_loop(&mut self) -> Result<(), PlatformError> {
@@ -993,7 +1172,7 @@ impl Backend {
     /// Drain commands queued by [`Control`] and D-Bus/logind callbacks, then run due
     /// timers. Returns true on shutdown.
     fn handle_shared_actions(&mut self) -> bool {
-        let (active, refresh, reread, shutdown, kwin_state, session, logind_warning) = {
+        let (active, refresh, reread, shutdown, kwin_state, session, locked, logind_warning) = {
             let mut state = lock_state(&self.shared);
             (
                 std::mem::take(&mut state.pending_active),
@@ -1002,6 +1181,7 @@ impl Backend {
                 state.shutdown,
                 state.pending_kwin_state.take(),
                 state.pending_session_active.take(),
+                state.pending_session_locked.take(),
                 state.pending_logind_warning.take(),
             )
         };
@@ -1020,6 +1200,9 @@ impl Backend {
         }
         if let Some(active) = session {
             self.set_session_active(active);
+        }
+        if let Some(locked) = locked {
+            self.set_session_locked(locked);
         }
         if shutdown {
             return true;
@@ -1197,10 +1380,15 @@ impl Backend {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     log::warn!("read failed on {}: {e}", self.devices[idx].path.display());
-                    self.release_device_at(idx, "read error / device disappeared");
+                    self.release_gone_device(idx, "read error / device disappeared");
                     return;
                 }
             }
+        }
+        let device = &self.devices[idx];
+        if device.retiring && device.down.is_empty() {
+            self.release_device_at(idx, "no longer wanted");
+            self.publish_warnings();
         }
     }
 
@@ -1253,6 +1441,13 @@ impl Backend {
         let id = self.devices[idx].id;
         let source_hi = self.devices[idx].source_hi;
         let roles = classify_wheel_events(&frame);
+        let note_action = !self.devices[idx].desc.is_key_node
+            && frame.iter().zip(&roles).any(|(event, role)| {
+                event.event_type() == EventType::KEY || !matches!(role, WheelRole::Other)
+            });
+        if note_action {
+            lock_state(&self.shared).queue.push_back(Queued::Action(id));
+        }
         let mut hi_disposition: [Option<Disposition>; 2] = [None, None];
         let mut deferred_low: Vec<(InputEvent, WheelAxis)> = Vec::new();
 
@@ -1296,11 +1491,17 @@ impl Backend {
                                 } else {
                                     McInput::ButtonUp(button)
                                 };
-                                self.call_on_input(id, input, &[event]);
+                                let disposition = self.call_on_input(id, input, &[event]);
+                                let forwarded = &mut self.devices[idx].forwarded;
+                                if pressed && disposition == Disposition::Pass {
+                                    forwarded.insert(event.code());
+                                } else {
+                                    forwarded.remove(&event.code());
+                                }
                             }
                             // Autorepeat of a button: its press may have been consumed.
                             Some(_) => {}
-                            None => self.pass(id, event),
+                            None => self.process_key(idx, event),
                         }
                     }
                     _ => self.pass(id, event),
@@ -1314,6 +1515,53 @@ impl Backend {
             }
         }
         self.drain_queue();
+    }
+
+    /// A keyboard key: a key trigger while `wants_keys`, else forwarded without a lock.
+    /// The same key on both sides of the keyboard is one trigger, down while either is.
+    fn process_key(&mut self, idx: usize, event: InputEvent) {
+        let id = self.devices[idx].id;
+        let code = event.code();
+        match (
+            event.value(),
+            self.devices[idx].triggers.get(&code).copied(),
+        ) {
+            (1, None) if self.wants_keys => {
+                let Some(key) = key_from_evdev(code) else {
+                    return self.pass(id, event);
+                };
+                let other = self.devices[idx].triggers.values().find(|(k, _)| *k == key);
+                let disposition = match other.map(|&(_, d)| d) {
+                    Some(disposition) => {
+                        if disposition == Disposition::Pass {
+                            self.pass(id, event);
+                        }
+                        disposition
+                    }
+                    None => {
+                        let input = McInput::ButtonDown(Button::Key(key));
+                        self.call_on_input(id, input, &[event])
+                    }
+                };
+                self.devices[idx].triggers.insert(code, (key, disposition));
+            }
+            (0, Some((key, disposition))) => {
+                self.devices[idx].triggers.remove(&code);
+                if !self.devices[idx].triggers.values().any(|(k, _)| *k == key) {
+                    self.call_on_input_forwarding(
+                        id,
+                        McInput::ButtonUp(Button::Key(key)),
+                        &[event],
+                        disposition == Disposition::Pass,
+                    );
+                } else if disposition == Disposition::Pass {
+                    self.pass(id, event);
+                }
+            }
+            // Autorepeat of a consumed press.
+            (_, Some((_, Disposition::Consume))) => {}
+            _ => self.pass(id, event),
+        }
     }
 
     fn emit_framed(&mut self, target: OutputTarget, event: InputEvent) {

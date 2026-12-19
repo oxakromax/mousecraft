@@ -50,7 +50,7 @@ Fully specified in `crates/mousecraft-core/src/engine.rs`. Key decisions:
 - Macros (`Action::Sequence`) play once (`times` runs), while held, or as a toggle, with
   `gap_ms` between runs and at least 10 ms between run starts, at most one run per call;
   a `Keys` chord has at most 16 distinct keys and a zero-delay run pauses before the next
-  step after 32 output events per call, resuming 2 ms later.
+  step after 24 output events per call, resuming 2 ms later.
   Pause and a new config stop every macro; a toggle also stops on a profile change.
 - `Hooks::stop_macros` stops every macro and all scrolling. Backends call it when the
   session becomes inactive or locked and when a grabbed device disappears.
@@ -86,9 +86,9 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   touch property. A node that is also `ID_INPUT_KEYBOARD=1` needs `MOUSECRAFT_MOUSE=1` from
   the udev rule. Anything under `/sys/devices/virtual/input` is skipped (unless
   `MOUSECRAFT_ALLOW_VIRTUAL=1`). For each candidate where `wants_device` is true: wait until
-  no pointer button is down, `EVIOCGRAB` it, then create a uinput clone named
+  no key or pointer button is down, `EVIOCGRAB` it, then create a uinput clone named
   `mousecraft: <name>` (at most 78 bytes) with the same keys, relative and absolute axes,
-  properties and `EV_MSC`. A failed grab creates no clone and is retried per device identity
+  properties and `EV_MSC`, plus all pointer buttons, wheels and motion axes. A failed grab creates no clone and is retried per device identity
   after 1 s, doubling to 60 s, reset when the node is re-added. Everything except consumed
   events is written to the clone unchanged, preserving `SYN_REPORT` framing. One extra
   virtual keyboard emits `OutputEvent::Key`.
@@ -97,17 +97,37 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   `Control::inject` must be called with the lock held and never takes it itself. The daemon
   must not do I/O while holding the lock. Frames with only motion do not take it.
 - **Extra buttons.** Codes `0x118`..`0x11f` are `Extra4`..`Extra11`; every clone has them.
-- **Key nodes.** `DeviceDescriptor::is_key_node` marks the keyboard node of a gaming mouse,
-  grabbed while `wants_keys`. No backend detects one yet, and Windows does not install a
-  keyboard hook yet.
+- **Key triggers.** While `wants_keys` (read at each reconcile, so keys cost no lock without
+  it), an `EV_KEY` press of a code that has a `Key` becomes `ButtonDown(Button::Key)`. The
+  release goes where its press went, whatever `wants_keys` says by then. A release whose press
+  was forwarded (`Pass`) is always forwarded too, whatever `on_input` answers; the engine
+  still receives the release. Autorepeat is
+  dropped after a consumed press and forwarded otherwise; it never reaches the engine. Left
+  and right modifiers are one trigger, down while either is held on a device, so the engine
+  sees one press and one release, and both codes share the first press's disposition. Other
+  codes are forwarded. Sources are combined mouse nodes and key nodes.
+- **Key nodes.** The separate keyboard interface of a gaming mouse: udev
+  `MOUSECRAFT_MOUSE_KEYS=1`, `ID_INPUT_KEYBOARD=1` and not `ID_INPUT_MOUSE=1`, not
+  virtual (even with `MOUSECRAFT_ALLOW_VIRTUAL`). `DeviceDescriptor::is_key_node` marks
+  it; other keyboards are ignored. It is grabbed when `wants_device` says so, once all its
+  keys are up, and when no longer wanted it is ungrabbed once they are up again. It has
+  its own clone (LEDs are not forwarded back). Outputs its events cause go to the last mouse
+  node that sent any button or wheel event (consumed or passed), or to its own clone if no
+  mouse is grabbed; if that mouse is gone, the main mouse fallback applies. Windows does not
+  install a keyboard hook yet.
 - **Release.** A button or key is released on the source device's clone if that clone holds
-  it, otherwise on the clone that does. When the logind session becomes inactive the queue is
-  drained and everything held is released before ungrabbing. After `SYN_DROPPED` the key
-  state is read again and the lost releases are fed to the engine.
+  it, otherwise on the clone that does, otherwise the last mouse / primary fallback. The
+  engine counts holders across all mice, so one release ends the button for every clone: any
+  other clone that still has it down releases it too, unless its own mouse holds it. When the
+  logind session becomes inactive the queue is
+  drained, every macro is stopped (`Hooks::stop_macros`) and everything held is released before
+  ungrabbing. When `LockedHint` becomes true, every macro is stopped and its releases are drained
+  while devices stay grabbed. A grabbed device that disappears also stops every macro. After
+  `SYN_DROPPED` the key state is read again and the lost releases are fed to the engine.
 - **Wheel.** A hi-res wheel sends both `REL_WHEEL_HI_RES` and `REL_WHEEL`; feed the
   engine the hi-res value and drop the matching low-res event when consumed. Output:
-  write `REL_WHEEL_HI_RES = delta` and, per axis, accumulate and write `REL_WHEEL = ±1`
-  each time the sum crosses a multiple of 120, all in one SYN frame.
+  write `REL_WHEEL_HI_RES = delta` and, per axis, accumulate and write in `REL_WHEEL`
+  every whole notch (120) of the sum, without a limit, all in one SYN frame.
 - **Hotplug.** Watch `/dev/input` (inotify) and grab/release as devices come and go.
   A device that disappears mid-press must not leave outputs held (ask the engine for
   ButtonUp of everything it had down from that device).
@@ -124,7 +144,8 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   Default profile applies, and a warning says so.
 - **Permissions.** The daemon runs as the user (systemd user unit). Access comes from
   `packaging/linux/70-mousecraft.rules`, which tags `/dev/uinput`, pointer event devices
-  that are not keyboards and the listed combined mice with `uaccess`. On EACCES report a
+  that are not keyboards, the listed combined mice and the keyboard interfaces of listed gaming
+  mice with `uaccess`. On EACCES report a
   `Status.warnings` entry naming the rule file.
 - **Testing.** Unit-test the pure parts (event translation, wheel accumulation). An
   `#[ignore]` integration test creates a fake uinput mouse, lets the backend grab it,

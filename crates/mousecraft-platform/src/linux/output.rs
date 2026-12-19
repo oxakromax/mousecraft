@@ -44,6 +44,11 @@ impl OutputRouter {
         self.last_action_device = Some(device);
     }
 
+    /// The button was released without a routed release.
+    pub fn forget_button(&mut self, button: Button) {
+        self.pressed_buttons.remove(&button);
+    }
+
     pub fn forget_device(&mut self, device: u64) {
         self.pressed_buttons.retain(|_, holders| {
             holders.retain(|holder| *holder != device);
@@ -64,7 +69,19 @@ impl OutputRouter {
 
     /// Route one engine output. `Spawn` is handled by the backend and yields no
     /// event here. `explicit` is the source device for `on_input` outputs.
+    #[cfg(test)]
     pub fn route(&mut self, output: OutputEvent, explicit: Option<u64>) -> Vec<RoutedEvent> {
+        self.route_with_holder(output, explicit, None)
+    }
+
+    /// Like [`Self::route`]; `clone_holder` is the clone that really holds the
+    /// button down, used only for a release with no recorded holder.
+    pub fn route_with_holder(
+        &mut self,
+        output: OutputEvent,
+        explicit: Option<u64>,
+        clone_holder: Option<u64>,
+    ) -> Vec<RoutedEvent> {
         match output {
             OutputEvent::Button { button, pressed } => {
                 let Some(code) = button_to_evdev(button) else {
@@ -88,7 +105,8 @@ impl OutputRouter {
                             .unwrap_or(0);
                         (index < holders.len()).then(|| holders.remove(index))
                     });
-                    held.or_else(|| self.default_device(explicit))
+                    held.or(clone_holder)
+                        .or_else(|| self.default_device(explicit))
                 };
                 let Some(device) = device else {
                     return Vec::new();
@@ -343,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn wheel_output_clamps_large_delta_to_one_event() {
+    fn wheel_output_sends_a_large_delta_in_one_event() {
         let mut router = OutputRouter::new();
         router.set_primary(Some(1));
         let routed = router.route(
@@ -358,7 +376,7 @@ mod tests {
             routed[1].event.code(),
             evdev::RelativeAxisCode::REL_HWHEEL.0
         );
-        assert_eq!(routed[1].event.value(), 32);
+        assert_eq!(routed[1].event.value(), 100);
     }
 
     fn button(pressed: bool) -> OutputEvent {

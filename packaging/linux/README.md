@@ -2,8 +2,9 @@
 
 Files in this directory:
 
-- `70-mousecraft.rules`: udev rule tagging `/dev/uinput`, pointer event devices and listed
-  mice that also register as keyboards with `uaccess`.
+- `70-mousecraft.rules`: udev rule tagging `/dev/uinput`, pointer event devices, listed
+  mice that also register as keyboards and the keyboard interfaces of listed gaming mice
+  with `uaccess`.
 - `mousecraftd.service`: systemd user unit for the daemon.
 - `install.sh`: installs or removes all of it for the current user.
 - `io.github.oxakromax.mousecraft.desktop`: app menu entry.
@@ -58,6 +59,36 @@ session, and all of its keys and axes pass through the clone.
 Over Bluetooth a mouse reports a different id than through its receiver or cable, so that id
 must be added separately.
 
+## Side buttons that send keys
+
+Many gaming mice send their side buttons as keyboard keys, through a second event node that
+udev classifies as a keyboard only. To bind those keys (`key_f13` and the like), mousecraft
+has to grab that node, and it only does so when the udev rule sets
+`MOUSECRAFT_MOUSE_KEYS=1` on it. Every other keyboard is ignored. The node is grabbed only
+while the config binds a key trigger or the app is identifying a button.
+
+The rule lists Razer Naga mice and the Logitech G600, G604, G700 and G700s; they were taken
+from the openrazer and libratbag sources and have not been tried on the hardware. After
+installing or updating the rule by hand, replug the mouse or reboot; `install.sh` does not need it.
+
+The wireless Naga Pro (`1532:0090`), Naga V2 Pro (`1532:00a8`) and Naga V2 HyperSpeed
+(`1532:00b4`) are not listed, because a Razer keyboard can be paired to the same receiver and
+would be readable too. With the cable, the Naga Pro and Naga V2 Pro work as they are. If you
+never pair a keyboard to that receiver, add its id yourself as shown below.
+
+To add your own mouse, find the ids as above and put this line in
+`/etc/udev/rules.d/71-mousecraft-local.rules`:
+
+```
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ENV{ID_INPUT_MOUSE}!="1", ATTRS{id/vendor}=="xxxx", ATTRS{id/product}=="yyyy", ENV{MOUSECRAFT_MOUSE_KEYS}="1", TAG+="uaccess"
+```
+
+`udevadm info /dev/input/eventN` shows whether the property is set. Never use the ids of a
+keyboard, or of a receiver that has a keyboard paired to it.
+
+A key trigger is one of the keys mousecraft knows by name; other keys pass through. Left and
+right Ctrl, Shift, Alt and Super are the same trigger.
+
 ## Other remappers and virtual devices
 
 Devices under `/sys/devices/virtual/input` (input-remapper and other remappers, and our own
@@ -75,6 +106,10 @@ The udev rule grants `uaccess` on `/dev/uinput`. That lets **any process running
 active local user create uinput devices**, including virtual keyboards, and therefore
 inject input system-wide. This is required for mousecraft's virtual mouse clones and its
 virtual keyboard device; only install it on trusted single-user desktops.
+
+The keyboard interfaces listed in the rule also get `uaccess`, so **any process of the active
+local user can read the keys they send**, and grab them. That is only the mouse's own keys,
+including any macro typed by its onboard memory.
 
 While the logind session is inactive (VT switch or fast user switching), mousecraftd
 releases all grabbed devices and injects nothing.
