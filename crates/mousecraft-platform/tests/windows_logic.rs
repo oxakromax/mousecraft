@@ -2022,3 +2022,13 @@ fn print_screen_still_runs_after_an_alt_release() {
     }
     assert_eq!(w.ran.len(), 6, "three presses ran {:?}", w.ran);
 }
+
+#[test]
+fn letters_and_digits_decode_by_virtual_key_not_punctuation_scan() {
+    assert_eq!(keys::decode(0x4D, false, 0x27), Some(Key::M)); // AZERTY M
+    assert_eq!(keys::decode(0x53, false, 0x27), Some(Key::S)); // Dvorak S
+    assert_eq!(keys::decode(0x57, false, 0x28), Some(Key::W));
+    assert_eq!(keys::decode(0x56, false, 0x2B), Some(Key::V));
+    assert_eq!(keys::decode(0x5A, false, 0x33), Some(Key::Z));
+    assert_eq!(keys::decode(0x31, false, 0x27), Some(Key::Digit1));
+}

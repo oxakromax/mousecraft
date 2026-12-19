@@ -78,6 +78,11 @@ fn punctuation_from_vk(vk: u16) -> Option<Key> {
     })
 }
 
+/// Letters and top-row digits are decoded by their virtual key on every layout.
+fn is_letter_or_digit(vk: u16) -> bool {
+    (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk)
+}
+
 /// Decode `vk`, the `LLKHF_EXTENDED` flag and scan code into a [`Key`].
 ///
 /// The mapping matches the keys `map::key_code` can send (the left-hand modifiers
@@ -85,8 +90,9 @@ fn punctuation_from_vk(vk: u16) -> Option<Key> {
 /// AltGr. Right Alt (which Windows reports as `VK_RMENU`, extended) and the Ctrl
 /// Windows synthesizes for AltGr are ignored so AltGr typing stays intact even
 /// when a binding uses `key_ctrl` or `key_alt`. Punctuation is a US key position:
-/// its scan code wins over the layout's virtual key; the virtual key is used only
-/// when the scan code is 0.
+/// its scan code wins over the layout's virtual key, except for letters and
+/// digits, which always decode by virtual key; the virtual key is used only when
+/// the scan code is 0.
 pub(super) fn decode(vk: u16, extended: bool, scan_code: u32) -> Option<Key> {
     if vk == VK_PACKET {
         return None;
@@ -102,6 +108,7 @@ pub(super) fn decode(vk: u16, extended: bool, scan_code: u32) -> Option<Key> {
     let scan = (scan_code & 0xFF) as u8;
     if scan != 0
         && !extended
+        && !is_letter_or_digit(vk)
         && let Some(key) = punctuation_from_scan(scan)
     {
         return Some(key);
