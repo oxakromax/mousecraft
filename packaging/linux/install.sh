@@ -1,11 +1,20 @@
 #!/bin/sh
 # Install mousecraft for the current user, or remove it with --uninstall.
+# Works from the repository, where it builds first, and from a release archive,
+# where the programs are next to this script.
 set -eu
 
 app=io.github.oxakromax.mousecraft
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-root=$(CDPATH='' cd -- "$here/../.." && pwd)
-built=$root/target/release
+if [ -x "$here/mousecraftd" ]; then
+    root=
+    built=$here
+    logo=$here/mousecraft.svg
+else
+    root=$(CDPATH='' cd -- "$here/../.." && pwd)
+    built=$root/target/release
+    logo=$root/assets/mousecraft.svg
+fi
 bin=$HOME/.local/bin
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 rule=/etc/udev/rules.d/70-mousecraft.rules
@@ -81,7 +90,7 @@ if ! cmp -s "$here/70-mousecraft.rules" "$rule"; then
     has sudo || die "sudo is needed to install the udev rule in $rule"
 fi
 
-if [ "$mode" = install ]; then
+if [ "$mode" = install ] && [ -n "$root" ]; then
     has cargo || die "cargo is needed to build; see https://rustup.rs"
     # Without the old files, a build that lands elsewhere cannot pass unnoticed.
     rm -f "$built/mousecraft" "$built/mousecraftd"
@@ -111,7 +120,7 @@ fi
 
 install -Dm0755 -t "$bin" "$built/mousecraft" "$built/mousecraftd"
 install -Dm0644 -t "$units" "$here/mousecraftd.service"
-install -Dm0644 "$root/assets/mousecraft.svg" "$data/icons/hicolor/scalable/apps/$app.svg"
+install -Dm0644 "$logo" "$data/icons/hicolor/scalable/apps/$app.svg"
 install -d "$data/applications"
 # The menu may not have ~/.local/bin in its PATH.
 sed "s|^Exec=.*|Exec=\"$bin/mousecraft\"|" "$here/$app.desktop" >"$data/applications/$app.desktop"
@@ -125,5 +134,7 @@ sleep 1
 if ! systemctl --user is-active --quiet mousecraftd.service; then
     die "installed, but the service does not stay up; see: journalctl --user -u mousecraftd"
 fi
+missing=$(ldd "$bin/mousecraft" 2>/dev/null | sed -n 's/^[[:space:]]*\(.*\) => not found$/\1/p' | tr '\n' ' ')
+[ -z "$missing" ] || echo "warning: the settings window needs these libraries: $missing" >&2
 [ -w /dev/uinput ] || echo "warning: no access to /dev/uinput yet; reboot to finish" >&2
 echo "mousecraft is running and starts with your desktop. Open \"mousecraft\" from the app menu."

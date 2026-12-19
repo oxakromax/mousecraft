@@ -1,7 +1,8 @@
 //! Every user-facing string, in English and Spanish.
 //!
-//! The language comes from `LC_ALL`, then `LC_MESSAGES`, then `LANG`, then, on
-//! Windows, the user's locale; anything that does not start with `es` is English.
+//! Unless the user picks one (see `language.rs`), the language comes from
+//! `LC_ALL`, then `LC_MESSAGES`, then `LANG`, then, on Windows, the user's
+//! locale; anything that does not start with `es` is English.
 
 use mousecraft_core::config::{KeyMode, ScrollDirection, ScrollMode};
 use mousecraft_core::{Button, Key};
@@ -18,6 +19,24 @@ pub enum Lang {
 }
 
 impl Lang {
+    pub const ALL: [Lang; 2] = [Lang::En, Lang::Es];
+
+    /// The language's name in itself, so it can be found from any other one.
+    pub fn own_name(self) -> &'static str {
+        match self {
+            Lang::En => "English",
+            Lang::Es => "Español",
+        }
+    }
+
+    /// The ISO 639-1 code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Es => "es",
+        }
+    }
+
     pub fn from_env() -> Self {
         Self::from_vars(|name| std::env::var(name).ok(), system_locale)
     }
@@ -75,6 +94,10 @@ macro_rules! strings {
 
 strings! {
     window_title: "mousecraft settings", "Ajustes de mousecraft";
+    language: "Language", "Idioma";
+    system_language: "Same as the system", "El del sistema";
+    language_not_saved: "The language could not be saved, so it lasts until this window closes:",
+        "No se pudo guardar el idioma, así que dura hasta cerrar esta ventana:";
     profiles: "Profiles", "Perfiles";
     add_profile: "Add app…", "Añadir app…";
     duplicate: "Duplicate", "Duplicar";

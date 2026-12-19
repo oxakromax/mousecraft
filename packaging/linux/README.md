@@ -1,6 +1,6 @@
 # mousecraft on Linux
 
-Files in this directory:
+Files in this directory (the last two are only in the repository):
 
 - `70-mousecraft.rules`: udev rule tagging `/dev/uinput`, pointer event devices, listed
   mice that also register as keyboards and the keyboard interfaces of listed gaming mice
@@ -8,19 +8,28 @@ Files in this directory:
 - `mousecraftd.service`: systemd user unit for the daemon.
 - `install.sh`: installs or removes all of it for the current user.
 - `io.github.oxakromax.mousecraft.desktop`: app menu entry.
+- `package.sh`: puts a built release and these files in one archive.
 - `kwin/mousecraft.js`: KWin script used for active-window reporting on KDE Plasma 6.
 
 ## Install
 
-From the repository root, as your normal user (it asks for `sudo` only for the udev rule):
+Run it as your normal user; it asks for `sudo` only for the udev rule. In the folder of an
+extracted release archive:
+
+```sh
+./install.sh
+```
+
+From the repository root, which builds a release first and needs the
+[Rust toolchain](https://rustup.rs):
 
 ```sh
 packaging/linux/install.sh
 ```
 
-It builds a release, puts both programs in `~/.local/bin`, adds the app menu entry, the icon
+It puts both programs in `~/.local/bin`, adds the app menu entry, the icon
 and the systemd user unit, and starts the daemon now and with every desktop session. Run it
-again to update. `packaging/linux/install.sh --uninstall` removes everything except your
+again to update. With `--uninstall` it removes everything except your
 settings. The udev rule is shared by all accounts of the PC, so removing it stops mousecraft
 for the others too.
 

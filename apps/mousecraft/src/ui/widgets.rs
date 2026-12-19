@@ -110,6 +110,13 @@ impl Widgets {
         self.invalid.retain(keep);
     }
 
+    /// Forget the widgets that keep a text of the app, after the language
+    /// changed. A field with an invalid number still holds what was typed.
+    pub fn forget_texts(&mut self) {
+        self.dropdowns.clear();
+        self.inputs.retain(|id, _| self.invalid.contains(id));
+    }
+
     /// Forget the action menu of a binding that was not changed through it.
     pub fn forget_kind(&mut self, button: Button) {
         self.dropdowns.remove(&WidgetId::Kind(button));
