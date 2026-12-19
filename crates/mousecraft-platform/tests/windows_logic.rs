@@ -878,7 +878,6 @@ const LSHIFT: Phys = (0xA0, false, 0x2A);
 const RSHIFT: Phys = (0xA1, true, 0x36);
 const LCTRL: Phys = (0xA2, false, 0x1D);
 const RCTRL: Phys = (0xA3, true, 0x1D);
-const LWIN: Phys = (0x5B, true, 0x5B);
 const RWIN: Phys = (0x5C, true, 0x5C);
 const W: Phys = (0x57, false, 0x11);
 const Q: Phys = (0x51, false, 0x10);
@@ -1997,4 +1996,29 @@ fn random_key_sequences_with_late_answers_one_side_are_safe() {
         sides: false,
         ..NO_FAULTS
     });
+}
+
+#[test]
+fn print_screen_up_after_alt_releases_the_trigger() {
+    let mut w = World::new(bind(&[(Button::Key(Key::PrintScreen), hold(Key::Ctrl))]));
+    w.down(ALT_PRTSC); // with Alt held
+    assert!(w.held.contains(&Button::Key(Key::Ctrl)));
+    w.up(PRTSC); // Alt went up first
+    assert!(
+        !w.held.contains(&Button::Key(Key::Ctrl)),
+        "Ctrl stays down after PrintScreen was released"
+    );
+}
+
+#[test]
+fn print_screen_still_runs_after_an_alt_release() {
+    let mut w = World::new(bind(&[(Button::Key(Key::PrintScreen), tap(Key::A))]));
+    w.down(ALT_PRTSC);
+    w.up(PRTSC);
+    w.ran.clear();
+    for _ in 0..3 {
+        w.down(PRTSC);
+        w.up(PRTSC);
+    }
+    assert_eq!(w.ran.len(), 6, "three presses ran {:?}", w.ran);
 }

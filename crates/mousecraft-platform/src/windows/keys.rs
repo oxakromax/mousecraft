@@ -21,6 +21,8 @@ const VK_RCONTROL: u16 = 0xA3;
 const VK_LMENU: u16 = 0xA4;
 const VK_LWIN: u16 = 0x5B;
 const VK_RWIN: u16 = 0x5C;
+/// PrintScreen has two scan codes (0x54 with Alt, E0 37 otherwise).
+const VK_SNAPSHOT: u16 = 0x2C;
 /// `KEYEVENTF_UNICODE` input: scan code holds a character, not a scan code.
 const VK_PACKET: u16 = 0xE7;
 
@@ -193,7 +195,7 @@ pub(super) fn decode(vk: u16, extended: bool, scan_code: u32) -> Option<Key> {
         (0x28, true) => Down,
         (0x25, true) => Left,
         (0x27, true) => Right,
-        (0x2C, _) => PrintScreen,
+        (VK_SNAPSHOT, _) => PrintScreen,
         (0x91, false) => ScrollLock,
         (0x13, false) => Pause,
         (0x5D, _) => Menu,
@@ -235,6 +237,10 @@ enum Physical {
 }
 
 fn physical(vk: u16, extended: bool, scan_code: u32) -> Physical {
+    // PrintScreen has two scan codes; pair both with each other and with its vk.
+    if vk == VK_SNAPSHOT {
+        return Physical::Virtual(vk);
+    }
     let code = (scan_code & 0xFF) as u8;
     if code == 0 {
         Physical::Virtual(vk)
