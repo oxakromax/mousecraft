@@ -49,8 +49,8 @@ pub struct DeviceDescriptor {
     pub product_id: u16,
     /// The device reports at least one of BTN_LEFT..=BTN_TASK or a wheel.
     pub is_pointer: bool,
-    /// The keyboard node of a gaming mouse. The backends do not detect these yet
-    /// and always report `false`.
+    /// The keyboard node of a gaming mouse. Linux reports these; Windows does not
+    /// detect them yet and always reports `false`.
     pub is_key_node: bool,
 }
 

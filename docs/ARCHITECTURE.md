@@ -84,7 +84,7 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   touch property. A node that is also `ID_INPUT_KEYBOARD=1` needs `MOUSECRAFT_MOUSE=1` from
   the udev rule. Anything under `/sys/devices/virtual/input` is skipped (unless
   `MOUSECRAFT_ALLOW_VIRTUAL=1`). For each candidate where `wants_device` is true: wait until
-  no pointer button is down, `EVIOCGRAB` it, then create a uinput clone named
+  no key or pointer button is down, `EVIOCGRAB` it, then create a uinput clone named
   `mousecraft: <name>` (at most 78 bytes) with the same keys, relative and absolute axes,
   properties and `EV_MSC`, plus all pointer buttons, wheels and motion axes. A failed grab creates no clone and is retried per device identity
   after 1 s, doubling to 60 s, reset when the node is re-added. Everything except consumed
@@ -103,12 +103,13 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   sees one press and one release, and both codes share the first press's disposition. Other
   codes are forwarded. Sources are combined mouse nodes and key nodes.
 - **Key nodes.** The separate keyboard interface of a gaming mouse: udev
-  `MOUSECRAFT_MOUSE_KEYS=1` and `ID_INPUT_KEYBOARD=1`, not virtual (even with
-  `MOUSECRAFT_ALLOW_VIRTUAL`). `DeviceDescriptor::is_key_node` marks it; other keyboards are
-  ignored. It is grabbed when `wants_device` says so, once all its keys are up, and when no
-  longer wanted it is ungrabbed once they are up again. It has its own clone (LEDs are not
-  forwarded back). Outputs its events cause go to the mouse that acted last, or to its own
-  clone if no mouse is grabbed. Windows does not install a keyboard hook yet.
+  `MOUSECRAFT_MOUSE_KEYS=1`, `ID_INPUT_KEYBOARD=1` and not `ID_INPUT_MOUSE=1`, not
+  virtual (even with `MOUSECRAFT_ALLOW_VIRTUAL`). `DeviceDescriptor::is_key_node` marks
+  it; other keyboards are ignored. It is grabbed when `wants_device` says so, once all its
+  keys are up, and when no longer wanted it is ungrabbed once they are up again. It has
+  its own clone (LEDs are not forwarded back). Outputs its events cause go to the mouse
+  that acted last, or to its own clone if no mouse is grabbed. Windows does not install a
+  keyboard hook yet.
 - **Release.** A button or key is released on the source device's clone if that clone holds
   it, otherwise on the clone that does. When the logind session becomes inactive the queue is
   drained, every macro is stopped (`Hooks::stop_macros`) and everything held is released before

@@ -1,5 +1,7 @@
 //! Loop decisions, exercised with fake devices.
 
+mod grab_rules;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -800,9 +802,9 @@ fn a_busy_device_stays_busy_and_retried_during_a_click() {
 }
 
 #[test]
-fn a_held_keyboard_key_does_not_defer_the_grab() {
+fn a_held_keyboard_key_defers_the_grab() {
     let mut rig = Rig::new();
-    rig.plug(
+    let fake = rig.plug(
         1,
         Fake {
             keys_down: vec![KeyCode::KEY_A.0],
@@ -810,6 +812,9 @@ fn a_held_keyboard_key_does_not_defer_the_grab() {
         },
     );
     rig.reconcile();
+    assert_eq!(rig.count("event1 clone"), 0);
+    fake.borrow_mut().keys_down.clear();
+    rig.backend.handle_pending_readable(1);
     assert_eq!(rig.count("event1 clone"), 1);
 }
 

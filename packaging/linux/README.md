@@ -75,7 +75,7 @@ To add your own mouse, find the ids as above and put this line in
 `/etc/udev/rules.d/71-mousecraft-local.rules`:
 
 ```
-SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ATTRS{id/vendor}=="xxxx", ATTRS{id/product}=="yyyy", ENV{MOUSECRAFT_MOUSE_KEYS}="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ENV{ID_INPUT_MOUSE}!="1", ATTRS{id/vendor}=="xxxx", ATTRS{id/product}=="yyyy", ENV{MOUSECRAFT_MOUSE_KEYS}="1", TAG+="uaccess"
 ```
 
 `udevadm info /dev/input/eventN` shows whether the property is set. Never use the ids of a
