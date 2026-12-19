@@ -1073,3 +1073,48 @@ fn punctuation_keys_follow_us_positions_by_scan_code() {
     // Keypad slash (extended) is not the main Slash key.
     assert_eq!(keys::decode(0xBF, true, 0x35), None);
 }
+
+#[test]
+fn keys_without_keypad_twins_ignore_the_extended_flag() {
+    use mousecraft_core::Key::*;
+    assert_eq!(keys::decode(0x2C, false, 0x54), Some(PrintScreen));
+    assert_eq!(keys::decode(0x2C, true, 0x54), Some(PrintScreen));
+    let plain = [
+        (0x5B, Super),
+        (0x5C, Super),
+        (0x5D, Menu),
+        (0xAF, VolumeUp),
+        (0xAE, VolumeDown),
+        (0xAD, VolumeMute),
+        (0xB3, MediaPlayPause),
+        (0xB0, MediaNext),
+        (0xB1, MediaPrevious),
+        (0xB2, MediaStop),
+        (0xA6, BrowserBack),
+        (0xA7, BrowserForward),
+        (0xA8, BrowserRefresh),
+        (0xAC, BrowserHome),
+    ];
+    for (vk, key) in plain {
+        assert_eq!(keys::decode(vk, true, 0), Some(key), "extended {vk:#x}");
+        assert_eq!(keys::decode(vk, false, 0), Some(key), "plain {vk:#x}");
+    }
+    // The keypad twins still never match.
+    assert_eq!(keys::decode(0x0D, false, 0x1C), Some(Enter));
+    assert_eq!(keys::decode(0x0D, true, 0x1C), None);
+    for (vk, key) in [
+        (0x2D, Insert),
+        (0x2E, Delete),
+        (0x24, Home),
+        (0x23, End),
+        (0x21, PageUp),
+        (0x22, PageDown),
+        (0x26, Up),
+        (0x28, Down),
+        (0x25, Left),
+        (0x27, Right),
+    ] {
+        assert_eq!(keys::decode(vk, true, 0), Some(key), "extended {vk:#x}");
+        assert_eq!(keys::decode(vk, false, 0), None, "keypad {vk:#x}");
+    }
+}
