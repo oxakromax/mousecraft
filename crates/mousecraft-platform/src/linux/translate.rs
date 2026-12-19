@@ -93,6 +93,20 @@ pub fn button_to_evdev(button: Button) -> Option<KeyCode> {
     }
 }
 
+/// Map a keyboard code to the [`Key`] a key trigger is bound to. Both modifiers of a
+/// pair give the same [`Key`]: side buttons may send either one. Mouse buttons and
+/// codes without a [`Key`] give `None`.
+pub fn key_from_evdev(code: u16) -> Option<Key> {
+    let code = match KeyCode(code) {
+        KeyCode::KEY_RIGHTCTRL => KeyCode::KEY_LEFTCTRL,
+        KeyCode::KEY_RIGHTSHIFT => KeyCode::KEY_LEFTSHIFT,
+        KeyCode::KEY_RIGHTALT => KeyCode::KEY_LEFTALT,
+        KeyCode::KEY_RIGHTMETA => KeyCode::KEY_LEFTMETA,
+        code => code,
+    };
+    Key::ALL.into_iter().find(|key| key_to_evdev(*key) == code)
+}
+
 /// Map a relative axis code to its wheel axis and whether it is a hi-res axis.
 pub fn wheel_axis_from_rel(code: u16) -> Option<(WheelAxis, bool)> {
     match code {
@@ -213,9 +227,6 @@ pub struct WheelOutputAcc {
     rem: [i32; 2],
 }
 
-/// Maximum classic notches emitted in one REL_WHEEL/REL_HWHEEL event.
-pub const MAX_WHEEL_NOTCHES: i32 = 32;
-
 impl WheelOutputAcc {
     fn index(axis: WheelAxis) -> usize {
         match axis {
@@ -225,13 +236,12 @@ impl WheelOutputAcc {
     }
 
     /// Feed `delta` hi-res units for `axis`; returns the single classic
-    /// REL_WHEEL/REL_HWHEEL value to emit (clamped to ±32), or 0 for no event.
+    /// REL_WHEEL/REL_HWHEEL value to emit, or 0 for no event.
     pub fn push(&mut self, axis: WheelAxis, delta: i32) -> i32 {
         let idx = Self::index(axis);
         let total = i64::from(self.rem[idx]) + i64::from(delta);
-        let notches = total / 120;
         self.rem[idx] = (total % 120) as i32;
-        notches.clamp(i64::from(-MAX_WHEEL_NOTCHES), i64::from(MAX_WHEEL_NOTCHES)) as i32
+        (total / 120) as i32
     }
 }
 
@@ -248,6 +258,9 @@ pub struct DeviceTraits {
     pub udev_keyboard: bool,
     /// udev `MOUSECRAFT_MOUSE=1`, set by our rule for known combined mice.
     pub allowed_combined: bool,
+    /// udev `MOUSECRAFT_MOUSE_KEYS=1`, set by our rule for the keyboard interfaces of
+    /// known gaming mice.
+    pub mouse_keys: bool,
     /// REL_X, REL_Y and BTN_LEFT are all present.
     pub relative_pointer: bool,
     /// Any of ABS_X, ABS_Y or ABS_MT_*.
@@ -262,6 +275,8 @@ pub struct DeviceTraits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Eligibility {
     Eligible,
+    /// The separate keyboard interface of a gaming mouse.
+    KeyNode,
     /// A mouse that also reports as a keyboard and is not on the allow list.
     CombinedNotAllowed,
     NotAMouse,
@@ -272,6 +287,8 @@ pub enum Eligibility {
 /// Only relative pointing devices that udev classifies as mice are ever grabbed.
 /// Absolute pointers, touchpads and tablets are left to the desktop. A node that is also
 /// a keyboard needs `MOUSECRAFT_MOUSE=1`, so keystrokes of real keyboards stay unreadable.
+/// The one other kind of node is a keyboard that the udev rule marks as part of a
+/// mouse (`MOUSECRAFT_MOUSE_KEYS=1`) and that is not itself a mouse.
 pub fn device_eligibility(traits: DeviceTraits) -> Eligibility {
     let mouse = traits.udev_mouse
         && traits.relative_pointer
@@ -280,12 +297,14 @@ pub fn device_eligibility(traits: DeviceTraits) -> Eligibility {
         && !traits.buttonpad
         && !traits.semi_mt
         && !traits.top_button_pad;
-    if !mouse {
-        Eligibility::NotAMouse
-    } else if traits.udev_keyboard && !traits.allowed_combined {
+    if mouse && (!traits.udev_keyboard || traits.allowed_combined) {
+        Eligibility::Eligible
+    } else if traits.udev_keyboard && traits.mouse_keys && !traits.udev_mouse {
+        Eligibility::KeyNode
+    } else if mouse {
         Eligibility::CombinedNotAllowed
     } else {
-        Eligibility::Eligible
+        Eligibility::NotAMouse
     }
 }
 
@@ -610,6 +629,24 @@ mod tests {
     }
 
     #[test]
+    fn key_triggers_map_every_key_and_both_modifiers() {
+        for key in Key::ALL {
+            assert_eq!(key_from_evdev(key_to_evdev(key).0), Some(key));
+        }
+        for (code, key) in [
+            (KeyCode::KEY_RIGHTCTRL, Key::Ctrl),
+            (KeyCode::KEY_RIGHTSHIFT, Key::Shift),
+            (KeyCode::KEY_RIGHTALT, Key::Alt),
+            (KeyCode::KEY_RIGHTMETA, Key::Super),
+        ] {
+            assert_eq!(key_from_evdev(code.0), Some(key));
+        }
+        for code in POINTER_BUTTONS.into_iter().chain(EXTRA_BUTTONS) {
+            assert_eq!(key_from_evdev(code.0), None);
+        }
+    }
+
+    #[test]
     fn wheel_translation() {
         assert_eq!(
             wheel_axis_from_rel(RelativeAxisCode::REL_WHEEL.0),
@@ -726,9 +763,10 @@ mod tests {
         // Vertical and horizontal accumulators are independent.
         assert_eq!(acc.push(WheelAxis::Vertical, 120), 1);
         assert_eq!(acc.push(WheelAxis::Vertical, 240), 2);
-        // A single frame is clamped to ±32 notches.
-        assert_eq!(acc.push(WheelAxis::Vertical, 120 * 100), 32);
-        assert_eq!(acc.push(WheelAxis::Vertical, -120 * 100), -32);
+        // A macro step of 100 notches keeps all of them, like its hi-res event.
+        assert_eq!(acc.push(WheelAxis::Vertical, 120 * 100), 100);
+        assert_eq!(acc.push(WheelAxis::Vertical, -120 * 100), -100);
+        assert_eq!(acc.push(WheelAxis::Vertical, i32::MAX), i32::MAX / 120);
     }
 
     #[test]
@@ -786,6 +824,24 @@ mod tests {
             }),
             Eligibility::Eligible
         );
+        let keyboard = DeviceTraits {
+            udev_keyboard: true,
+            mouse_keys: true,
+            ..Default::default()
+        };
+        assert_eq!(device_eligibility(keyboard), Eligibility::KeyNode);
+        for ignored in [
+            DeviceTraits {
+                mouse_keys: false,
+                ..keyboard
+            },
+            DeviceTraits {
+                udev_keyboard: false,
+                ..keyboard
+            },
+        ] {
+            assert_eq!(device_eligibility(ignored), Eligibility::NotAMouse);
+        }
     }
 
     #[test]

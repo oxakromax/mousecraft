@@ -15,7 +15,7 @@ use gpui_component::select::{SelectEvent, SelectState};
 use gpui_component::slider::{SliderEvent, SliderState, SliderValue};
 use mousecraft_core::{AppInfo, Button};
 
-use super::{KeyTarget, SettingsView};
+use super::SettingsView;
 use crate::model::ScrollField;
 use crate::strings::Lang;
 
@@ -52,11 +52,13 @@ pub enum WidgetId {
     Scroll(Button, ScrollField),
     ScrollNumber(Button, ScrollField),
     Argv(Button),
-    AddKey(KeyTarget),
     StepKind(Button, usize),
     StepKey(Button, usize),
     StepButton(Button, usize),
     StepDelay(Button, usize),
+    Playback(Button),
+    Times(Button),
+    Gap(Button),
     ProfileName,
     Process(usize),
     Class(usize),
@@ -79,8 +81,10 @@ impl WidgetId {
             | Self::StepKind(b, _)
             | Self::StepKey(b, _)
             | Self::StepButton(b, _)
-            | Self::StepDelay(b, _) => Some(b),
-            Self::AddKey(target) => Some(target.button),
+            | Self::StepDelay(b, _)
+            | Self::Playback(b)
+            | Self::Times(b)
+            | Self::Gap(b) => Some(b),
             _ => None,
         }
     }
@@ -106,13 +110,30 @@ impl Widgets {
         self.invalid.retain(keep);
     }
 
+    /// Forget the action menu of a binding that was not changed through it.
+    pub fn forget_kind(&mut self, button: Button) {
+        self.dropdowns.remove(&WidgetId::Kind(button));
+    }
+
+    /// The binding and macro step of an invalid number field, if any.
+    pub fn invalid_place(&self) -> Option<(Button, Option<usize>)> {
+        self.invalid
+            .iter()
+            .filter_map(|id| match *id {
+                WidgetId::StepDelay(button, step) => Some((button, Some(step))),
+                other => other.parameter_of().map(|button| (button, None)),
+            })
+            .min_by_key(|&(button, step)| (button, step))
+    }
+
+    #[cfg(test)]
+    pub fn has_dropdown(&self, id: WidgetId) -> bool {
+        self.dropdowns.contains_key(&id)
+    }
+
     #[cfg(test)]
     pub fn has_slider(&self, id: WidgetId) -> bool {
         self.sliders.contains_key(&id)
-    }
-
-    pub fn forget_add_key(&mut self, target: KeyTarget) {
-        self.dropdowns.remove(&WidgetId::AddKey(target));
     }
 }
 

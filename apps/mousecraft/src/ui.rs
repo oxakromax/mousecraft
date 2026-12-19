@@ -1,6 +1,7 @@
 //! The window: its state, and how backend results flow into it.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -8,23 +9,29 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui::{AppContext, Context, FocusHandle, Keystroke, Subscription, Window};
+use gpui::{AppContext, Context, FocusHandle, Keystroke, ScrollHandle, Subscription, Window};
+use gpui_component::VirtualListScrollHandle;
 use mousecraft_core::config::{Action, AppMatch, Config, SequenceStep, default_path};
 use mousecraft_core::{Button, Key};
 use mousecraft_ipc::Status;
 
 use crate::Options;
 use crate::backend::{
-    Backend, BackendError, BackendKind, Link, Result, Risk, SaveRequest, Saved, Session, Snapshot,
-    connect_for_capture, guard, lock, monitor,
+    Backend, BackendError, BackendKind, CaptureState, Link, Result, Risk, SaveRequest, Saved,
+    Session, Snapshot, connect_for_capture, guard, lock, monitor,
 };
+use crate::model::presets::Preset;
 use crate::model::{Editor, left_still_clicks, recorded_key};
 use crate::service;
 use crate::strings::Lang;
 
+mod add_button;
+mod macro_editor;
 mod view;
 mod widgets;
 
+use add_button::AddPanel;
+use macro_editor::MacroRecorder;
 use widgets::{NewProfileForm, Widgets};
 
 const CAPTURE_MS: u32 = 5000;
@@ -93,6 +100,8 @@ pub struct SettingsView {
     status: Option<Status>,
     editor: Option<Editor>,
     load_error: Option<BackendError>,
+    /// The newest config snapshot that arrived while a recorder panel was open.
+    pending_snapshot: Option<Snapshot>,
     conflict: bool,
     applying: bool,
     message: Option<Message>,
@@ -109,6 +118,7 @@ pub struct SettingsView {
     widgets: Widgets,
     new_profile: Option<NewProfileForm>,
     capturing: bool,
+    capture_watch: Option<Arc<Mutex<CaptureState>>>,
     identified: Option<Button>,
     recording: Option<KeyTarget>,
     /// What was being recorded when the mouse went down; the Record button uses
@@ -117,6 +127,21 @@ pub struct SettingsView {
     /// The last key pressed while recording could not be recorded.
     unrecordable: bool,
     focus: FocusHandle,
+    /// Rows the user asked for; they stay until the window closes.
+    added: BTreeSet<Button>,
+    table_scroll: ScrollHandle,
+    add_panel: Option<AddPanel>,
+    /// The row whose macro editor is open.
+    open_macro: Option<Button>,
+    step_scroll: VirtualListScrollHandle,
+    /// A moved step's button to focus on the next frame.
+    step_focus: Option<(Button, &'static str, usize)>,
+    /// The row whose playback is "N times" even while the number is 1.
+    counting: Option<Button>,
+    recorder: Option<MacroRecorder>,
+    record_timing: bool,
+    /// Recorder panels opened so far.
+    recordings: u64,
     /// `--show`, applied once the config is there.
     show: Option<String>,
     _keystrokes: Subscription,
@@ -140,7 +165,8 @@ impl SettingsView {
                 return;
             }
             let Some(view) = weak.upgrade() else { return };
-            if view.read(cx).recording.is_none() {
+            let macro_recording = view.read(cx).is_listening();
+            if view.read(cx).recording.is_none() && !macro_recording {
                 return;
             }
             cx.stop_propagation();
@@ -148,12 +174,17 @@ impl SettingsView {
             let shift = event.keystroke.modifiers.shift || window.modifiers().shift;
             let spanish = is_spanish(cx.keyboard_layout().name());
             view.update(cx, |view, cx| {
-                view.record(&event.keystroke, shift, spanish, cx)
+                if macro_recording {
+                    view.macro_key_down(&event.keystroke, shift, spanish, cx)
+                } else {
+                    view.record(&event.keystroke, shift, spanish, cx)
+                }
             });
         });
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.stop_recording(cx);
+                this.finish_recording(window, cx);
             }
         });
 
@@ -196,6 +227,7 @@ impl SettingsView {
             status: None,
             editor: None,
             load_error: None,
+            pending_snapshot: None,
             conflict: false,
             applying: false,
             message: None,
@@ -207,11 +239,22 @@ impl SettingsView {
             widgets: Widgets::default(),
             new_profile: None,
             capturing: false,
+            capture_watch: None,
             identified: None,
             recording: None,
             recording_before_click: None,
             unrecordable: false,
             focus,
+            added: BTreeSet::new(),
+            table_scroll: ScrollHandle::new(),
+            add_panel: None,
+            open_macro: None,
+            step_scroll: VirtualListScrollHandle::new(),
+            step_focus: None,
+            counting: None,
+            recorder: None,
+            record_timing: true,
+            recordings: 0,
             show: options.show.clone(),
             _keystrokes: keystrokes,
             _activation: activation,
@@ -364,6 +407,11 @@ impl SettingsView {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recorder.is_some() {
+            self.pending_snapshot = Some(snapshot);
+            return;
+        }
+        self.pending_snapshot = None;
         let was_rejected = self.config_error().is_some();
         self.kind = Some(snapshot.kind);
         self.status = snapshot.status;
@@ -397,11 +445,37 @@ impl SettingsView {
         }
     }
 
-    /// `--show`: `add`, or `PROFILE:LAYER` as 0-based indices.
+    /// Apply the snapshot held back while a recorder panel was open.
+    fn apply_pending_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recorder.is_none()
+            && let Some(snapshot) = self.pending_snapshot.take()
+        {
+            self.apply_snapshot(snapshot, window, cx);
+        }
+    }
+
+    /// `--show`: `PROFILE:LAYER` as 0-based indices, or one of the panels:
+    /// `add`, `add-button`, and `macro` or `record` for the first macro.
     fn show_view(&mut self, show: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if show == "add" {
-            self.open_new_profile(window, cx);
-            return;
+        match show {
+            "add" => return self.open_new_profile(window, cx),
+            "add-button" => return self.open_add_button(window, cx),
+            "macro" | "record" => {
+                let first = self.editor.as_ref().and_then(|editor| {
+                    let bindings = &editor.layer().bindings;
+                    bindings
+                        .iter()
+                        .find(|(_, a)| matches!(a, Action::Sequence { .. }))
+                        .map(|(&button, _)| button)
+                });
+                let Some(button) = first else { return };
+                self.open_macro_editor(button);
+                if show == "record" {
+                    self.open_recorder(button, window, cx);
+                }
+                return;
+            }
+            _ => {}
         }
         let Some(editor) = &mut self.editor else {
             return;
@@ -413,10 +487,25 @@ impl SettingsView {
 
     /// Change the draft. Clears the "Saved." note.
     pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Editor)) {
+        let mut unset = Vec::new();
         if let Some(editor) = &mut self.editor {
             let before = default_left(editor);
             let selected = editor.layer_index();
+            let profile = editor.profile_index();
+            let profiles = editor.draft.profiles.len();
+            let bound: Vec<Button> = editor.layer().bindings.keys().copied().collect();
             change(editor);
+            // Once a profile is deleted its index is another profile.
+            if editor.profile_index() == profile
+                && editor.layer_index() == selected
+                && editor.draft.profiles.len() == profiles
+            {
+                unset.extend(
+                    bound
+                        .into_iter()
+                        .filter(|&button| editor.action(button).is_none()),
+                );
+            }
             let after = default_left(editor);
             self.track_left(&before, &after, selected);
             self.message = None;
@@ -425,6 +514,7 @@ impl SettingsView {
             self.confirm_overwrite = None;
             cx.notify();
         }
+        self.added.extend(unset);
     }
 
     /// Ask about a Left button of Default that an edit took the click from.
@@ -483,6 +573,10 @@ impl SettingsView {
         self.widgets = Widgets::default();
         self.recording = None;
         self.confirm_remove_layer = false;
+        self.open_macro = None;
+        self.step_focus = None;
+        self.counting = None;
+        self.recorder = None;
     }
 
     fn can_apply(&self) -> bool {
@@ -493,7 +587,7 @@ impl SettingsView {
             && self
                 .editor
                 .as_ref()
-                .is_some_and(|e| e.is_dirty() && e.draft.validate().is_ok())
+                .is_some_and(|e| e.is_dirty() && e.invalid().is_none())
     }
 
     /// Why the daemon is running on defaults instead of the config file.
@@ -706,15 +800,41 @@ impl SettingsView {
         self.capturing = true;
         self.identified = None;
         self.message = None;
+        let watch = CaptureState::new();
+        self.capture_watch = Some(watch.clone());
+        let request = watch.clone();
+        let done = watch.clone();
         self.call(
             Duration::from_millis(CAPTURE_MS.into()) + SLOW,
             window,
             cx,
-            move |_| connect_for_capture(kind)?.capture_button(CAPTURE_MS),
-            |this, result, _, _| {
-                this.capturing = false;
+            move |_| {
+                if CaptureState::is_cancelled(&request) {
+                    return Ok(None);
+                }
+                let (mut backend, cancel) = connect_for_capture(kind)?;
+                if !CaptureState::register(&request, cancel) {
+                    return Ok(None);
+                }
+                backend.capture_button(CAPTURE_MS)
+            },
+            move |this, result, window, cx| {
+                let current = this
+                    .capture_watch
+                    .as_ref()
+                    .is_some_and(|watch| Arc::ptr_eq(watch, &done));
+                if current {
+                    this.capture_watch = None;
+                    this.capturing = false;
+                }
+                if !current || CaptureState::is_cancelled(&done) {
+                    return;
+                }
                 match result.and_then(|result| result) {
-                    Ok(Some(button)) => this.identified = Some(button),
+                    Ok(Some(button)) => {
+                        this.identified = Some(button);
+                        this.add_button(button, window, cx);
+                    }
                     Ok(None) => this.fail(this.lang.identify_timeout().into()),
                     Err(error) => this.fail_with(&error),
                 }
@@ -722,6 +842,12 @@ impl SettingsView {
         )
         .detach();
         cx.notify();
+    }
+
+    pub(super) fn cancel_capture(&mut self) {
+        if let Some(watch) = &self.capture_watch {
+            CaptureState::cancel(watch);
+        }
     }
 
     fn open_new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -759,6 +885,30 @@ impl SettingsView {
             self.reset_widgets();
             self.close_new_profile(window, cx);
         }
+    }
+
+    /// Keep a row for `button` until the window closes, and scroll to it.
+    fn reveal(&mut self, button: Button) {
+        self.added.insert(button);
+        self.reveal_row(button);
+    }
+
+    fn reveal_row(&mut self, button: Button) {
+        let Some(editor) = &self.editor else { return };
+        let rows = editor.visible_buttons(&self.added);
+        if let Some(index) = rows.iter().position(|&b| b == button) {
+            self.table_scroll.scroll_to_item(index);
+        }
+    }
+
+    /// The "Common shortcuts" menu: fill the binding with a ready-made action.
+    fn use_preset(&mut self, button: Button, preset: Preset, cx: &mut Context<Self>) {
+        self.edit(cx, |editor| {
+            editor.set_action(button, Some(preset.action()))
+        });
+        self.widgets.forget_kind(button);
+        self.widgets.forget_parameters(button);
+        self.recording = None;
     }
 
     /// The key list at `target`, if it still holds keys.

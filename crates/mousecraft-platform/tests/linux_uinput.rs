@@ -135,6 +135,7 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
         KeyCode::BTN_MIDDLE,
         KeyCode::BTN_SIDE,
         KeyCode::BTN_EXTRA,
+        KeyCode(0x118),
     ] {
         keys.insert(key);
     }
@@ -255,6 +256,12 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
     ])
     .expect("emit physical wheel frame");
 
+    // The first Extra button, which no hook binds: it comes out as it went in.
+    fake.emit(&[key(KeyCode(0x118), 1)])
+        .expect("emit Extra4 down");
+    fake.emit(&[key(KeyCode(0x118), 0)])
+        .expect("emit Extra4 up");
+
     let mut received: Vec<InputEvent> = Vec::new();
     let completed = wait_for(Duration::from_secs(3), || {
         match clone_dev.fetch_events() {
@@ -262,7 +269,7 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => panic!("reading clone failed: {e}"),
         }
-        (split_frames(&received).len() >= 4).then_some(())
+        (split_frames(&received).len() >= 6).then_some(())
     });
     assert!(
         completed.is_some(),
@@ -299,6 +306,8 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
             rel(RelativeAxisCode::REL_WHEEL, 1),
             syn,
         ],
+        vec![(EventType::KEY.0, 0x118, 1), syn],
+        vec![(EventType::KEY.0, 0x118, 0), syn],
     ];
     assert_eq!(frames, expected, "unexpected clone frames");
 
@@ -310,6 +319,11 @@ fn fake_uinput_device_passes_motion_and_injects_hook_output() {
     assert!(
         seen.contains(&McInputEvent::ButtonUp(Button::Back)),
         "hook did not see BTN_SIDE up: {seen:?}"
+    );
+
+    assert!(
+        seen.contains(&McInputEvent::ButtonDown(Button::Extra4)),
+        "hook did not see Extra4 down: {seen:?}"
     );
 
     control.shutdown();

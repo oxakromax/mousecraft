@@ -18,6 +18,8 @@ gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["wayland", "x11", "font-kit"] }
 gpui-component = "1.0"
 gpui-kit-assets = { version = "1.0", features = ["bundled"] }
+# The window icon.
+image = { version = "0.25", default-features = false }
 
 [dev-dependencies]
 # Headless window and keystroke simulation for the keyboard tests.

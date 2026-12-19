@@ -10,3 +10,16 @@ SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ENV{ID_INPUT_KEY
 # here, so that the session cannot read the keystrokes of real keyboards. See README.md.
 # Logitech LIGHTSPEED mice; ids from libratbag's data/devices.
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ATTRS{id/vendor}=="046d", ATTRS{id/product}=="4053|405d|4067|406c|4070|4074|4079|407f|4085|4086|4087|4093|4099|409d|409f", ENV{MOUSECRAFT_MOUSE}="1", TAG+="uaccess"
+
+# Gaming mice that send side buttons as keys through a keyboard interface of their own.
+# MOUSECRAFT_MOUSE_KEYS lets mousecraft grab that interface for key triggers, and uaccess
+# lets the session read it. Never list a keyboard here. Add your own mouse in a separate
+# file; see README.md.
+# Razer Naga mice (the NAGA ids, without the dock), from openrazer:
+# https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.h
+# The wireless receivers 0090, 00a8 and 00b4 are left out on purpose: a Razer keyboard can be
+# paired to them, and its node would match too. See README.md.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ENV{ID_INPUT_MOUSE}!="1", ATTRS{id/vendor}=="1532", ATTRS{id/product}=="0015|001f|002e|0036|003e|0040|0041|0050|0053|0067|008d|008f|0096|00a7", ENV{MOUSECRAFT_MOUSE_KEYS}="1", TAG+="uaccess"
+# Logitech G600, G604, G700 (cable and receiver) and G700s, from libratbag:
+# https://github.com/libratbag/libratbag/tree/master/data/devices (logitech-g*.device)
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ENV{ID_INPUT_MOUSE}!="1", ATTRS{id/vendor}=="046d", ATTRS{id/product}=="4085|c06b|c07c|c24a|c531", ENV{MOUSECRAFT_MOUSE_KEYS}="1", TAG+="uaccess"
