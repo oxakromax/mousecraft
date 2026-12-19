@@ -1175,7 +1175,8 @@ impl SettingsView {
                 )
             });
         let unrecordable = recording && self.unrecordable;
-        column().child(line).when(recording, |this| {
+        let editor = column().when(in_step, |this| this.debug_selector(|| "step-keys".into()));
+        editor.child(line).when(recording, |this| {
             this.child(
                 div()
                     .text_xs()
@@ -1193,15 +1194,11 @@ impl SettingsView {
         })
     }
 
-    fn footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The status line and its color, the most urgent first.
+    pub(super) fn footer_note(&self, cx: &Context<Self>) -> (String, Hsla) {
         let lang = self.lang;
         let theme = cx.theme();
-        let (danger, muted, warning, border) = (
-            theme.danger,
-            theme.muted_foreground,
-            theme.warning,
-            theme.border,
-        );
+        let (danger, muted, warning) = (theme.danger, theme.muted_foreground, theme.warning);
         let dirty = self.editor.as_ref().is_some_and(|e| e.is_dirty());
         let invalid = !self.widgets.invalid.is_empty();
         let invalid_place = self.widgets.invalid_place();
@@ -1216,8 +1213,7 @@ impl SettingsView {
             Some(lang.invalid(&invalid, profile.map(|p| p.name.as_str())))
         });
 
-        // Most urgent first.
-        let (text, color) = if let Some(error) = &self.load_error {
+        if let Some(error) = &self.load_error {
             let error = lang.backend_error(error);
             (format!("{} {error}", lang.load_failed()), danger)
         } else if let Some(message) = self.message.as_ref().filter(|m| m.error) {
@@ -1234,14 +1230,28 @@ impl SettingsView {
             (lang.applying().into(), muted)
         } else if let Some(notice) = &self.notice {
             (notice.clone(), warning)
-        } else if let Some(empty_warning) = empty_warning {
-            (empty_warning, warning)
-        } else if dirty {
-            (lang.unsaved().into(), muted)
         } else {
-            let saved = self.message.as_ref().map(|m| m.text.clone());
-            (saved.unwrap_or_default(), muted)
-        };
+            let state = if dirty {
+                lang.unsaved().into()
+            } else {
+                let saved = self.message.as_ref().map(|m| m.text.clone());
+                saved.unwrap_or_default()
+            };
+            match empty_warning {
+                // An empty macro can be applied, so the result still shows.
+                Some(empty) if state.is_empty() => (empty, warning),
+                Some(empty) => (format!("{}. {empty}", state.trim_end_matches('.')), warning),
+                None => (state, muted),
+            }
+        }
+    }
+
+    fn footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let lang = self.lang;
+        let border = cx.theme().border;
+        let dirty = self.editor.as_ref().is_some_and(|e| e.is_dirty());
+        let invalid = !self.widgets.invalid.is_empty();
+        let (text, color) = self.footer_note(cx);
         let identified = self
             .identified
             .map(|button| format!("{} {}", lang.identified(), lang.button(button)));

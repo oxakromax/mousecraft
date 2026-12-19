@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, InteractiveElement, IntoElement, KeyUpEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseUpEvent,
-    NavigationDirection, ParentElement, ScrollStrategy, Styled, Subscription, Window, div, px,
-    size,
+    AnyElement, App, Context, Div, FocusHandle, InteractiveElement, IntoElement, KeyUpEvent,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseUpEvent,
+    NavigationDirection, ParentElement, ScrollStrategy, SharedString, Styled, Subscription,
+    TextRun, Window, div, font, px, size,
 };
 use gpui_component::button::{Button as Btn, ButtonVariants};
 use gpui_component::select::Select;
@@ -25,20 +25,100 @@ use super::widgets::WidgetId;
 use super::{KeyTarget, SettingsView};
 use crate::model::recorder::{RECORD_LIMIT_MS, Recorder, Recording};
 use crate::model::{
-    ALL_KEYS, MAX_DELAY_MS, MAX_STEPS, Place, RunMode, StepEdit, StepKind, parse_delay,
-    recorded_key,
+    ALL_KEYS, MAX_CHORD_KEYS, MAX_DELAY_MS, MAX_STEPS, Place, RunMode, StepEdit, StepKind,
+    parse_delay, recorded_key,
 };
+use crate::strings::Lang;
 
-/// Heights of a step row. A chord may wrap, and recording one adds a hint.
+/// Height of a step row whose content fits on one line.
 const ROW: f32 = 34.;
-const CHORD_ROW: f32 = 64.;
-const RECORDING_ROW: f32 = 116.;
 /// The step list scrolls beyond this height.
 const LIST: f32 = 290.;
 
-/// Too little room to keep a short chord on one line.
-fn narrow(window: &Window) -> bool {
-    window.viewport_size().width < px(1100.)
+/// Width of everything in the window beside the keys of a step.
+const BESIDE_KEYS: f32 = 628.;
+
+/// Size of a text of `rem` size that wraps at `room`.
+fn text_size(text: &str, rem: f32, room: f32, window: &Window, cx: &App) -> (f32, f32) {
+    let size = window.rem_size() * rem;
+    let run = TextRun {
+        len: text.len(),
+        font: font(cx.theme().font_family.clone()),
+        color: cx.theme().foreground,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line_height = (size * 1.62).ceil();
+    let text = SharedString::from(text.to_owned());
+    window
+        .text_system()
+        .shape_text(text, size, &[run], Some(px(room)), None)
+        .unwrap_or_default()
+        .iter()
+        .map(|line| line.size(line_height))
+        .fold((0., 0.), |(width, height), line| {
+            (
+                f32::max(width, line.width.into()),
+                height + f32::from(line.height),
+            )
+        })
+}
+
+/// Height of the row of a chord. Rows of the virtual list have a fixed height,
+/// so this works out in advance where `key_editor` wraps.
+fn chord_height(
+    lang: Lang,
+    keys: &[Key],
+    recording: bool,
+    unrecordable: bool,
+    window: &Window,
+    cx: &App,
+) -> f32 {
+    const XS: f32 = 0.75;
+    const SM: f32 = 0.875;
+    const GAP: f32 = 8.;
+    let room = f32::from(window.viewport_size().width) - BESIDE_KEYS;
+    let text = |text: &str, rem| text_size(text, rem, room, window, cx);
+
+    // The same items in the same order as `key_editor`, with the padding and
+    // border of the buttons.
+    let mut items = Vec::new();
+    if keys.is_empty() {
+        items.push(text(lang.no_keys(), SM));
+    }
+    for &key in keys {
+        items.push((text(&format!("{} ×", lang.key(key)), XS).0 + 11., 20.));
+    }
+    let record = if recording {
+        lang.recording()
+    } else {
+        lang.record()
+    };
+    items.extend([(text(record, SM).0 + 19., 24.), (24., 24.)]);
+    if keys.len() >= MAX_CHORD_KEYS {
+        items.push(text(lang.chord_full(), XS));
+    }
+
+    let mut height = 0.;
+    let (mut used, mut tallest) = (0., 0.);
+    for (width, tall) in items {
+        if used > 0. && used + GAP + width > room {
+            height += tallest + GAP;
+            (used, tallest) = (0., 0.);
+        }
+        used += if used > 0. { GAP + width } else { width };
+        tallest = f32::max(tallest, tall);
+    }
+    height += tallest;
+    if recording {
+        height += GAP + text(lang.record_hint(), XS).1;
+        if unrecordable {
+            height += GAP + text(lang.unrecordable(), SM).1;
+        }
+    }
+    // The row has a little padding.
+    f32::max(ROW, height + 10.)
 }
 
 pub struct MacroRecorder {
@@ -99,9 +179,14 @@ impl SettingsView {
         let mut at = None;
         self.edit_steps(button, cx, |steps| at = edit.apply(steps));
         if let Some(at) = at {
+            let mut follow = |name| {
+                // The row takes the focus when it is drawn, so it must be in view.
+                self.step_focus = Some((button, name, at));
+                self.step_scroll.scroll_to_item(at, ScrollStrategy::Top);
+            };
             match edit {
-                StepEdit::Up(_) => self.step_focus = Some((button, "step-up", at)),
-                StepEdit::Down(_) => self.step_focus = Some((button, "step-down", at)),
+                StepEdit::Up(_) => follow("step-up"),
+                StepEdit::Down(_) => follow("step-down"),
                 StepEdit::Insert(_) | StepEdit::Duplicate(_) => {
                     self.step_scroll.scroll_to_item(at, ScrollStrategy::Center);
                 }
@@ -275,21 +360,29 @@ impl SettingsView {
         controls
     }
 
-    /// Rows of the virtual list have a fixed height, so say in advance where
-    /// the keys of a chord will wrap.
-    fn step_height(&self, button: Button, index: usize, step: &SequenceStep, narrow: bool) -> f32 {
-        let recording = self.recording
-            == Some(KeyTarget {
-                button,
-                step: Some(index),
-            });
-        match step {
-            SequenceStep::Keys { .. } if recording => RECORDING_ROW,
-            SequenceStep::Keys { keys } if keys.len() > 3 || (narrow && !keys.is_empty()) => {
-                CHORD_ROW
-            }
-            _ => ROW,
-        }
+    fn step_height(
+        &self,
+        button: Button,
+        index: usize,
+        step: &SequenceStep,
+        window: &Window,
+        cx: &App,
+    ) -> f32 {
+        let SequenceStep::Keys { keys } = step else {
+            return ROW;
+        };
+        let target = KeyTarget {
+            button,
+            step: Some(index),
+        };
+        chord_height(
+            self.lang,
+            keys,
+            self.recording == Some(target),
+            self.unrecordable,
+            window,
+            cx,
+        )
     }
 
     pub(super) fn macro_editor(
@@ -305,7 +398,7 @@ impl SettingsView {
         let heights: Vec<f32> = steps
             .iter()
             .enumerate()
-            .map(|(i, s)| self.step_height(button, i, s, narrow(window)))
+            .map(|(i, s)| self.step_height(button, i, s, window, cx))
             .collect();
         let height = heights.iter().sum::<f32>().min(LIST);
         let sizes = Rc::new(
@@ -410,7 +503,7 @@ impl SettingsView {
         let Some(step) = steps.get(index).cloned() else {
             return div();
         };
-        let height = self.step_height(button, index, &step, narrow(window));
+        let height = self.step_height(button, index, &step, window, cx);
         let kind = StepKind::of(&step);
         let kinds = self.dropdown(
             WidgetId::StepKind(button, index),

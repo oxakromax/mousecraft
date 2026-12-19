@@ -492,9 +492,14 @@ impl SettingsView {
             let before = default_left(editor);
             let selected = editor.layer_index();
             let profile = editor.profile_index();
+            let profiles = editor.draft.profiles.len();
             let bound: Vec<Button> = editor.layer().bindings.keys().copied().collect();
             change(editor);
-            if editor.profile_index() == profile && editor.layer_index() == selected {
+            // Once a profile is deleted its index is another profile.
+            if editor.profile_index() == profile
+                && editor.layer_index() == selected
+                && editor.draft.profiles.len() == profiles
+            {
                 unset.extend(
                     bound
                         .into_iter()

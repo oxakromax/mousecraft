@@ -1367,3 +1367,128 @@ fn enye_while_holding_w_does_not_release_w(cx: &mut TestAppContext) {
         );
     });
 }
+
+fn forty_numbered_steps(view: &Entity<SettingsView>, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| {
+            if let Some(Action::Sequence { steps, .. }) = e.action_mut(MACRO) {
+                *steps = (1..=40).map(|ms| SequenceStep::Delay { ms }).collect();
+            }
+        });
+        view.widgets.forget_parameters(MACRO);
+        view.open_macro_editor(MACRO);
+    });
+    draw(cx);
+}
+
+#[gpui::test]
+fn moving_a_step_past_the_visible_rows_keeps_going(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    forty_numbered_steps(&view, cx);
+    let at = |view: &Entity<SettingsView>, cx: &mut VisualTestContext| {
+        let moved = SequenceStep::Delay { ms: 1 };
+        steps(view, cx).iter().position(|s| *s == moved).unwrap()
+    };
+    for (edit, range) in [
+        (StepEdit::Down(0), (1..39).collect::<Vec<_>>()),
+        (StepEdit::Up(38), (0..38).rev().collect()),
+    ] {
+        view.update(cx, |view, cx| view.step_edit(MACRO, edit, cx));
+        draw(cx);
+        for expected in range {
+            assert_eq!(at(&view, cx), expected);
+            assert!(view.read_with(cx, |v, _| v.step_focus.is_none()));
+            if (1..38).contains(&expected) {
+                press(cx, "enter");
+                draw(cx);
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn deleting_a_profile_adds_no_rows(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| e.select_profile(1));
+        view.edit(cx, |e| {
+            e.set_action(Button::Key(Key::F20), Some(Action::Disabled));
+        });
+        view.edit(cx, |e| e.delete_profile());
+        assert!(view.added.is_empty(), "{:?}", view.added);
+    });
+}
+
+#[gpui::test]
+fn the_empty_macro_warning_does_not_hide_the_state(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| {
+            if let Some(Action::Sequence { steps, .. }) = e.action_mut(MACRO) {
+                steps.clear();
+            }
+            // In the selected profile it is an error, elsewhere a warning.
+            e.select_profile(1);
+        });
+        let (text, _) = view.footer_note(cx);
+        let empty = Lang::En.empty_macro();
+        assert!(text.starts_with(Lang::En.unsaved()), "{text}");
+        assert!(text.ends_with(empty), "{text}");
+    });
+    cx.update(|window, cx| view.update(cx, |view, cx| view.apply(window, cx)));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        let saved = view.message.as_ref().expect("a result").text.clone();
+        let (text, _) = view.footer_note(cx);
+        assert!(text.starts_with(saved.trim_end_matches('.')), "{text}");
+        assert!(text.ends_with(Lang::En.empty_macro()), "{text}");
+    });
+}
+
+#[gpui::test]
+fn a_chord_of_any_size_fits_its_step_row(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    // The longest names first.
+    let mut longest = crate::model::ALL_KEYS.to_vec();
+    longest.sort_by_key(|&key| std::cmp::Reverse(Lang::Es.key(key).chars().count()));
+    let shortest: Vec<Key> = longest.iter().rev().copied().collect();
+    let target = KeyTarget {
+        button: MACRO,
+        step: Some(0),
+    };
+    for lang in [Lang::En, Lang::Es] {
+        for keys in [&longest, &shortest] {
+            for count in [0, 1, 3, 4, 9, 10, 15, 16] {
+                view.update(cx, |view, cx| {
+                    view.lang = lang;
+                    view.edit(cx, |e| {
+                        if let Some(Action::Sequence { steps, .. }) = e.action_mut(MACRO) {
+                            *steps = vec![SequenceStep::Keys {
+                                keys: keys[..count].to_vec(),
+                            }];
+                        }
+                    });
+                    view.reset_widgets();
+                    view.open_macro_editor(MACRO);
+                });
+                for width in [900., 1180., 1600.] {
+                    cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+                    for (recording, unrecordable) in [(false, false), (true, false), (true, true)] {
+                        view.update(cx, |view, _| {
+                            view.recording = recording.then_some(target);
+                            view.unrecordable = unrecordable;
+                        });
+                        draw(cx);
+                        let row = cx.debug_bounds("step-row").expect("step row");
+                        let editor = cx.debug_bounds("step-keys").expect("keys");
+                        assert!(
+                            editor.bottom() <= row.bottom(),
+                            "{count} keys at {width}, {lang:?}, recording {recording}: \
+                             {editor:?} outside {row:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
