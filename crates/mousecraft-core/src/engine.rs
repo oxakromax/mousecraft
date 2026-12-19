@@ -101,7 +101,7 @@
 //! reference-counted outputs still down, and return those release events. While paused
 //! every event is Passed, except a one-shot swallowed ButtonUp for a consumed press
 //! released earlier, which is Consumed. A passed ButtonDown while paused is remembered
-//! as a physical hold.
+//! as a physical hold, and its ButtonUp is passed even if one was due to be swallowed.
 
 use std::collections::BTreeSet;
 
@@ -341,6 +341,8 @@ impl Engine {
             match event {
                 InputEvent::ButtonDown(button) => {
                     let idx = button.index();
+                    // The system sees this press, so it must see its release too.
+                    self.swallow_next_up[idx] = false;
                     if self.held[idx].is_none() {
                         self.held[idx] = Some(HeldButton { action: None });
                     }
@@ -2431,7 +2433,7 @@ mod tests {
 
         // While paused normal events are passed through untouched.
         for event in [
-            InputEvent::ButtonDown(Button::Left),
+            InputEvent::ButtonDown(Button::Forward),
             InputEvent::ButtonUp(Button::Forward),
             InputEvent::Wheel {
                 axis: WheelAxis::Vertical,
@@ -3118,8 +3120,9 @@ mod tests {
         let out = engine.handle(InputEvent::ButtonDown(Button::Back), ts(3));
         assert_eq!(out.disposition, Disposition::Pass);
         assert!(out.events.is_empty());
+        // That press was passed, so its release is passed too.
         let out = engine.handle(InputEvent::ButtonUp(Button::Back), ts(4));
-        assert_eq!(out.disposition, Disposition::Consume);
+        assert_eq!(out.disposition, Disposition::Pass);
         assert!(out.events.is_empty());
 
         assert!(engine.set_paused(false, ts(5)).is_empty());
@@ -4324,6 +4327,19 @@ mod tests {
                 assert!(engine.next_deadline().is_none(), "no late inertia");
             }
         }
+    }
+
+    #[test]
+    fn a_press_passed_while_paused_also_passes_its_release() {
+        let mut engine = one_binding(Button::Back, macro_of(click_right(), Playback::Once, 1, 0));
+        let down = press(&mut engine, Button::Back, 0);
+        assert_eq!(down.disposition, Disposition::Consume);
+        engine.set_paused(true, ts(MS));
+        // The release of the consumed press was lost, and the button is pressed again.
+        let down = press(&mut engine, Button::Back, 2);
+        assert_eq!(down.disposition, Disposition::Pass);
+        let up = release(&mut engine, Button::Back, 3);
+        assert_eq!(up.disposition, Disposition::Pass);
     }
 
     #[test]
