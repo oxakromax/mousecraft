@@ -14,6 +14,7 @@ mod keys;
 #[path = "../src/windows/output.rs"]
 mod output;
 
+use std::collections::BTreeSet;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -857,4 +858,178 @@ fn only_higher_or_unreadable_processes_are_out_of_reach() {
         health::focus(4, Some(0x2000), Some(0x3000)),
         Focus::Reachable
     );
+}
+
+const VK_F13: u16 = 0x7C;
+const F13: Button = Button::Key(Key::F13);
+
+/// `hook::State` and the system, with the inputs/apps mirrored for key tests.
+struct World {
+    core: RealCore,
+    router: Router,
+    keys: Keys,
+    down: BTreeSet<Button>,
+    output: BTreeSet<Button>,
+    /// What applications get: (button, pressed).
+    seen: Vec<(Button, bool)>,
+    busy: bool,
+}
+
+impl World {
+    fn new(config: mousecraft_core::Config) -> Self {
+        config.validate().unwrap();
+        Self {
+            core: RealCore::new(config),
+            router: Router::default(),
+            keys: Keys::default(),
+            down: BTreeSet::new(),
+            output: BTreeSet::new(),
+            seen: Vec::new(),
+            busy: false,
+        }
+    }
+
+    fn flush(&mut self) {
+        for event in std::mem::take(&mut self.core.out) {
+            let (button, pressed) = match event {
+                OutputEvent::Button { button, pressed } => (button, pressed),
+                OutputEvent::Key { key, pressed } => (Button::Key(key), pressed),
+                _ => continue,
+            };
+            if pressed {
+                self.output.insert(button);
+            } else {
+                self.output.remove(&button);
+            }
+            self.deliver(button, pressed);
+        }
+    }
+
+    fn deliver(&mut self, button: Button, pressed: bool) {
+        if pressed {
+            self.down.insert(button);
+        } else {
+            self.down.remove(&button);
+        }
+        self.seen.push((button, pressed));
+    }
+
+    fn input(&mut self, event: InputEvent) -> Disposition {
+        let os_down = match event {
+            ButtonUp(b) => !self.output.contains(&b) && self.down.contains(&b),
+            _ => false,
+        };
+        let core = (!self.busy).then_some(&mut self.core as &mut dyn Core);
+        let disposition = self.router.handle(event, core, os_down);
+        if disposition == Pass {
+            match event {
+                ButtonDown(b) => self.deliver(b, true),
+                ButtonUp(b) => self.deliver(b, false),
+                _ => {}
+            }
+        }
+        self.flush();
+        disposition
+    }
+
+    fn key(&mut self, vk: u16, scan: u32, up: bool) -> Disposition {
+        match self.keys.event(vk, false, scan, up) {
+            KeyAction::Press(k) => self.input(ButtonDown(Button::Key(k))),
+            KeyAction::Release(k) => self.input(ButtonUp(Button::Key(k))),
+            KeyAction::Repeat(k) => {
+                let d = self.router.repeat(Button::Key(k));
+                if d == Pass {
+                    self.deliver(Button::Key(k), !up);
+                }
+                d
+            }
+            KeyAction::Ignore => Pass,
+        }
+    }
+
+    fn release_all(&mut self) {
+        self.router.release_all();
+        if !self.busy {
+            self.router.drain(&mut self.core);
+            self.flush();
+        }
+    }
+
+    fn session_loss(&mut self) {
+        let out = self.core.engine.stop_macros(mousecraft_core::Timestamp(0));
+        self.core.out.extend(out);
+        self.flush();
+        self.release_all();
+    }
+
+    fn remove_keyboard_hook(&mut self) {
+        self.keys.reset();
+    }
+}
+
+fn bind(bindings: &[(Button, mousecraft_core::Action)]) -> mousecraft_core::Config {
+    let mut config = mousecraft_core::Config::default();
+    for (button, action) in bindings {
+        config.profiles[0].layers[0]
+            .bindings
+            .insert(*button, action.clone());
+    }
+    config
+}
+
+fn tap(key: Key) -> mousecraft_core::Action {
+    mousecraft_core::Action::Keys {
+        keys: vec![key],
+        mode: mousecraft_core::config::KeyMode::Tap,
+    }
+}
+
+fn hold(key: Key) -> mousecraft_core::Action {
+    mousecraft_core::Action::Keys {
+        keys: vec![key],
+        mode: mousecraft_core::config::KeyMode::Hold,
+    }
+}
+
+#[test]
+fn a_release_under_another_layout_ends_the_press() {
+    let mut w = World::new(bind(&[(Button::Key(Key::Q), hold(Key::Ctrl))]));
+    // Scan code 0x10 is VK_Q under US and VK_A under French.
+    assert_eq!(w.key(0x51, 0x10, false), Consume);
+    assert!(w.down.contains(&Button::Key(Key::Ctrl)));
+    w.key(0x41, 0x10, true); // same physical key, after the focus moved
+    assert!(!w.down.contains(&Button::Key(Key::Ctrl)), "Ctrl stays down");
+}
+
+#[test]
+fn left_and_right_modifiers_are_separate_physical_keys() {
+    let mut w = World::new(bind(&[(Button::Key(Key::Shift), hold(Key::Ctrl))]));
+    assert_eq!(w.key(0xA0, 0x2A, false), Consume); // left
+    assert_eq!(w.key(0xA1, 0x36, false), Consume); // right, a second finger
+    w.seen.clear();
+    assert_eq!(w.key(0xA0, 0x2A, true), Consume); // left goes up
+    assert_eq!(w.seen, [], "the first release ended the trigger too early");
+    assert_eq!(w.key(0xA1, 0x36, true), Consume); // right goes up
+    assert_eq!(w.seen, [(Button::Key(Key::Ctrl), false)]);
+
+    let mut w = World::new(mousecraft_core::Config::default());
+    assert_eq!(w.key(0xA0, 0x2A, false), Pass);
+    assert_eq!(w.key(0xA1, 0x36, false), Pass);
+    assert_eq!(w.key(0xA0, 0x2A, true), Pass);
+    assert_eq!(w.key(0xA1, 0x36, true), Pass);
+    assert_eq!(
+        w.seen,
+        [
+            (Button::Key(Key::Shift), true),
+            (Button::Key(Key::Shift), true),
+            (Button::Key(Key::Shift), false),
+            (Button::Key(Key::Shift), false),
+        ]
+    );
+}
+
+#[test]
+fn fake_shift_events_with_scan_bit_200_are_ignored() {
+    assert_eq!(keys::decode(0xA0, false, 0x22A), None);
+    assert_eq!(keys::decode(0xA0, false, 0x236), None);
 }

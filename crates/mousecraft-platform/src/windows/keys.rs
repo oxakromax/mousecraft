@@ -2,12 +2,13 @@
 //! [`Key`], autorepeat filtering and AltGr protection. No Windows types, so
 //! `tests/windows_logic.rs` exercises it on every platform.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use mousecraft_core::Key;
 
-/// Scan code flag Windows sets on the Ctrl synthesized by AltGr.
-pub(super) const ALTGR_CTRL_SCAN: u32 = 0x200;
+/// Scan code flag Windows sets on the synthetic Ctrl for AltGr and the synthetic
+/// Shift up/down for Shift + keypad with Num Lock on.
+pub(super) const SYNTHETIC_SCAN: u32 = 0x200;
 
 // Virtual keys from WinUser.h, kept here so the decoder builds off Windows too.
 const VK_SHIFT: u16 = 0x10;
@@ -43,7 +44,12 @@ pub(super) enum KeyAction {
 /// Windows synthesizes for AltGr are ignored so AltGr typing stays intact even
 /// when a binding uses `key_ctrl` or `key_alt`.
 pub(super) fn decode(vk: u16, extended: bool, scan_code: u32) -> Option<Key> {
-    if vk == VK_LCONTROL && scan_code & ALTGR_CTRL_SCAN != 0 {
+    if scan_code & SYNTHETIC_SCAN != 0
+        && matches!(
+            vk,
+            VK_LCONTROL | VK_CONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT
+        )
+    {
         return None;
     }
     use Key::*;
@@ -161,26 +167,68 @@ pub(super) fn decode(vk: u16, extended: bool, scan_code: u32) -> Option<Key> {
     Some(key)
 }
 
-/// Which keys this hook has already seen go down.
+/// A physical key: scan code and extended flag, or the virtual key when the
+/// scan code is unavailable (0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Physical {
+    Scan { code: u8, extended: bool },
+    Virtual(u16),
+}
+
+fn physical(vk: u16, extended: bool, scan_code: u32) -> Physical {
+    let code = (scan_code & 0xFF) as u8;
+    if code == 0 {
+        Physical::Virtual(vk)
+    } else {
+        Physical::Scan { code, extended }
+    }
+}
+
+/// Which physical keys this hook has already seen go down, and the trigger each
+/// press resolved to.
 #[derive(Debug, Default)]
 pub(super) struct Keys {
-    down: BTreeSet<Key>,
+    down: BTreeMap<Physical, Key>,
 }
 
 impl Keys {
     /// Classify one keyboard hook event.
     pub fn event(&mut self, vk: u16, extended: bool, scan_code: u32, up: bool) -> KeyAction {
-        let Some(key) = decode(vk, extended, scan_code) else {
+        if scan_code & SYNTHETIC_SCAN != 0
+            && matches!(
+                vk,
+                VK_LCONTROL | VK_CONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT
+            )
+        {
             return KeyAction::Ignore;
-        };
+        }
+        let id = physical(vk, extended, scan_code);
         if up {
-            self.down.remove(&key);
-            KeyAction::Release(key)
-        } else if self.down.contains(&key) {
+            let key = match self.down.remove(&id) {
+                Some(key) => key,
+                None => match decode(vk, extended, scan_code) {
+                    Some(key) => key,
+                    None => return KeyAction::Ignore,
+                },
+            };
+            if self.down.values().any(|&held| held == key) {
+                KeyAction::Repeat(key)
+            } else {
+                KeyAction::Release(key)
+            }
+        } else if let Some(&key) = self.down.get(&id) {
             KeyAction::Repeat(key)
         } else {
-            self.down.insert(key);
-            KeyAction::Press(key)
+            let Some(key) = decode(vk, extended, scan_code) else {
+                return KeyAction::Ignore;
+            };
+            let held = self.down.values().any(|&other| other == key);
+            self.down.insert(id, key);
+            if held {
+                KeyAction::Repeat(key)
+            } else {
+                KeyAction::Press(key)
+            }
         }
     }
 
