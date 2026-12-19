@@ -138,12 +138,13 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   right) to `InputEvent`. Return 1 to consume, else `CallNextHookEx`. Ignore events with
   `LLMHF_INJECTED` whose `dwExtraInfo` carries our signature (pass them through).
   The callback must return within a few ms (Windows silently drops slow LL hooks).
-- **Key triggers.** While `Hooks::wants_keys()` is true, `WH_KEYBOARD_LL` is installed on
-  the same hook thread; it is removed when that turns false (re-checked on
-  `Control::refresh_devices`) and goes through the same health checks. Map VK plus the
-  extended flag to `Key` (main Enter, extended arrows/Home/End/Insert/Delete/PageUp/Down,
-  left-hand modifiers), feed `ButtonDown/ButtonUp(Button::Key(k))` through the same
-  `Router`, and return 1 only when the engine consumed the event. Autorepeat keydowns
+- **Key triggers.** While `Hooks::wants_keys()` is true (or a consumed key still waits
+  for its Up), `WH_KEYBOARD_LL` is installed on the same hook thread; it is removed when
+  neither applies (re-checked on `Control::refresh_devices`) and reinstalled on stalls
+  with the mouse hook. Map VK plus the extended flag to `Key` (main Enter, extended
+  arrows/Home/End/Insert/Delete/PageUp/Down, left-hand modifiers), feed
+  `ButtonDown/ButtonUp(Button::Key(k))` through the same `Router`, and return 1 only when
+  the engine consumed the event. Autorepeat keydowns
   (a key already down) never reach `Hooks`: the router swallows them if the original
   press was consumed and passes them otherwise. Ignore our own injected events by
   `LLKHF_INJECTED` + `dwExtraInfo`. Windows cannot tell which device sent a key, so a
