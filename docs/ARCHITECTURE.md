@@ -98,8 +98,8 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   must not do I/O while holding the lock. Frames with only motion do not take it.
 - **Extra buttons.** Codes `0x118`..`0x11f` are `Extra4`..`Extra11`; every clone has them.
 - **Key nodes.** `DeviceDescriptor::is_key_node` marks the keyboard node of a gaming mouse,
-  grabbed while `wants_keys`. No backend detects one yet, and Windows does not install a
-  keyboard hook yet.
+  grabbed while `wants_keys`. No backend detects one yet; Windows uses `WH_KEYBOARD_LL`
+  instead.
 - **Release.** A button or key is released on the source device's clone if that clone holds
   it, otherwise on the clone that does. When the logind session becomes inactive the queue is
   drained and everything held is released before ungrabbing. After `SYN_DROPPED` the key
@@ -170,7 +170,11 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
   equivalent and are ignored on input and output. A key trigger fires from any
   keyboard because Windows does not say which device sent a key. Losing the session
   (lock, disconnect, secure desktop) stops running macros and releases what they hold
-  before consumed buttons are released on the engine's behalf.
+  before consumed buttons are released on the engine's behalf; an elevated window
+  taking the focus or a hook-thread stall only releases consumed buttons, so a Toggle
+  macro keeps running. A keyboard hook that Windows removes on its own is not detected
+  separately: health sampling watches mouse callbacks, cursor movement and
+  `GetLastInputInfo`, not key callbacks.
 - **Testing.** Pure mapping, key decoding, AltGr, autorepeat and hook-health logic is
   tested on every platform through `tests/windows_logic.rs`; the Windows CI job also
   runs the Key → VK / decode roundtrip and integration tests. The coordinator cannot

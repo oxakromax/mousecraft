@@ -13,11 +13,14 @@
 //! The hook thread never blocks on the `Hooks` lock. The mouse hook waits for it
 //! briefly; if it stays busy, events pass, except releases of consumed buttons, and
 //! releases are fed later. Keyboard autorepeats never reach `Hooks`. When physical
-//! releases may never arrive (lock screen, secure desktop, session switch, an
-//! elevated window taking the focus, or the hook thread stalling) running macros are
-//! stopped and the consumed buttons are released on the engine's behalf. An Up the
-//! system waits for is never swallowed. A hook that seems to have been removed is
-//! reinstalled; the keyboard hook exists only while `Hooks::wants_keys()` is true.
+//! releases may never arrive (lock screen, secure desktop, session switch) running
+//! macros are stopped and consumed buttons are released on the engine's behalf; an
+//! elevated window taking the focus or a hook-thread stall only releases consumed
+//! buttons, so a Toggle macro keeps running (a stall keeps a passed button the
+//! system still reports down). An Up the system waits for is never swallowed unless
+//! a binding still holds the button. The mouse hook is reinstalled when it seems to
+//! have been removed; the keyboard hook exists while `Hooks::wants_keys()` is true
+//! or a consumed key waits for its Up.
 //!
 //! Limits:
 //! - Without admin rights the hooks do not see input aimed at elevated windows, and
