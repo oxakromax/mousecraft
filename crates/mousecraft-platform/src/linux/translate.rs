@@ -292,7 +292,7 @@ pub enum Eligibility {
 /// Absolute pointers, touchpads and tablets are left to the desktop. A node that is also
 /// a keyboard needs `MOUSECRAFT_MOUSE=1`, so keystrokes of real keyboards stay unreadable.
 /// The one other kind of node is a keyboard that the udev rule marks as part of a
-/// mouse (`MOUSECRAFT_MOUSE_KEYS=1`).
+/// mouse (`MOUSECRAFT_MOUSE_KEYS=1`) and that is not itself a mouse.
 pub fn device_eligibility(traits: DeviceTraits) -> Eligibility {
     let mouse = traits.udev_mouse
         && traits.relative_pointer
@@ -303,7 +303,7 @@ pub fn device_eligibility(traits: DeviceTraits) -> Eligibility {
         && !traits.top_button_pad;
     if mouse && (!traits.udev_keyboard || traits.allowed_combined) {
         Eligibility::Eligible
-    } else if traits.udev_keyboard && traits.mouse_keys {
+    } else if traits.udev_keyboard && traits.mouse_keys && !traits.udev_mouse {
         Eligibility::KeyNode
     } else if mouse {
         Eligibility::CombinedNotAllowed

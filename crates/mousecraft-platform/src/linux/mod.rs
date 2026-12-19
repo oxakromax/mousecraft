@@ -455,17 +455,13 @@ fn wait_events(wait: impl FnMut() -> rustix::io::Result<usize>) -> rustix::io::R
     retry_on_intr(wait)
 }
 
-/// Whether these held codes delay a grab: any key of a key node, else a pointer button.
-fn blocks_grab(codes: &[u16], key_node: bool) -> bool {
-    codes
-        .iter()
-        .any(|c| key_node || button_from_evdev(*c).is_some())
+/// Whether these held codes delay a grab: any key or pointer button.
+fn blocks_grab(codes: &[u16]) -> bool {
+    !codes.is_empty()
 }
 
-fn held_down(source: &dyn Source, key_node: bool) -> bool {
-    source
-        .keys_down()
-        .is_ok_and(|codes| blocks_grab(&codes, key_node))
+fn held_down(source: &dyn Source) -> bool {
+    source.keys_down().is_ok_and(|codes| blocks_grab(&codes))
 }
 
 /// Read and discard what is queued on a device.
@@ -754,7 +750,7 @@ impl Backend {
         };
         // Try the grab even with a button down: a device held by another program sends us
         // no events, so deferring it would wait forever and forget the retries.
-        if held_down(source.as_ref(), desc.is_key_node) && source.grab().is_ok() {
+        if held_down(source.as_ref()) && source.grab().is_ok() {
             let _ = source.ungrab();
             self.defer_grab(source, path, identity, desc);
         } else {
@@ -818,7 +814,7 @@ impl Backend {
             self.grab_failed(identity, &path, warning, false);
             return;
         }
-        if held_down(source.as_ref(), desc.is_key_node) {
+        if held_down(source.as_ref()) {
             let _ = source.ungrab();
             self.defer_grab(source, path, identity, desc);
             return;
@@ -868,10 +864,9 @@ impl Backend {
             return;
         };
         // Pre-grab input is discarded: the desktop already received it.
-        let key_node = self.pending_grabs[idx].desc.is_key_node;
         let ready = discard_input(self.pending_grabs[idx].source.as_mut())
             .and_then(|()| self.pending_grabs[idx].source.keys_down())
-            .map(|codes| !blocks_grab(&codes, key_node));
+            .map(|codes| !blocks_grab(&codes));
         if matches!(ready, Ok(false)) {
             return;
         }
