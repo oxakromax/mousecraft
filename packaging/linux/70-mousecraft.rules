@@ -17,7 +17,9 @@ SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ATTRS{id/vendor}
 # file; see README.md.
 # Razer Naga mice (the NAGA ids, without the dock), from openrazer:
 # https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.h
-SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ATTRS{id/vendor}=="1532", ATTRS{id/product}=="0015|001f|002e|0036|003e|0040|0041|0050|0053|0067|008d|008f|0090|0096|00a7|00a8|00b4", ENV{MOUSECRAFT_MOUSE_KEYS}="1", TAG+="uaccess"
+# The wireless receivers 0090, 00a8 and 00b4 are left out on purpose: a Razer keyboard can be
+# paired to them, and its node would match too. See README.md.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ATTRS{id/vendor}=="1532", ATTRS{id/product}=="0015|001f|002e|0036|003e|0040|0041|0050|0053|0067|008d|008f|0096|00a7", ENV{MOUSECRAFT_MOUSE_KEYS}="1", TAG+="uaccess"
 # Logitech G600, G604, G700 (cable and receiver) and G700s, from libratbag:
 # https://github.com/libratbag/libratbag/tree/master/data/devices (logitech-g*.device)
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ATTRS{id/vendor}=="046d", ATTRS{id/product}=="4085|c06b|c07c|c24a|c531", ENV{MOUSECRAFT_MOUSE_KEYS}="1", TAG+="uaccess"

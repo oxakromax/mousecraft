@@ -71,6 +71,11 @@ The rule lists Razer Naga mice and the Logitech G600, G604, G700 and G700s; they
 from the openrazer and libratbag sources and have not been tried on the hardware. After
 installing or updating the rule, replug the mouse or reboot.
 
+The wireless Naga Pro (`1532:0090`), Naga V2 Pro (`1532:00a8`) and Naga V2 HyperSpeed
+(`1532:00b4`) are not listed, because a Razer keyboard can be paired to the same receiver and
+would be readable too. With the cable, the Naga Pro and Naga V2 Pro work as they are. If you
+never pair a keyboard to that receiver, add its id yourself as shown below.
+
 To add your own mouse, find the ids as above and put this line in
 `/etc/udev/rules.d/71-mousecraft-local.rules`:
 
@@ -79,7 +84,7 @@ SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ATTRS{id/vend
 ```
 
 `udevadm info /dev/input/eventN` shows whether the property is set. Never use the ids of a
-keyboard, or of a receiver that a keyboard can be paired with.
+keyboard, or of a receiver that has a keyboard paired to it.
 
 A key trigger is one of the keys mousecraft knows by name; other keys pass through. Left and
 right Ctrl, Shift, Alt and Super are the same trigger.
