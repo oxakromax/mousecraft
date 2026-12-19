@@ -69,19 +69,6 @@ impl Recorder {
 
     fn release_at(&mut self, index: usize, at: u64) {
         let (_, held) = self.held.remove(index);
-        if let Held::Key(key) = held
-            && !is_modifier(key)
-            && self.held[..index]
-                .iter()
-                .any(|(_, h)| matches!(h, Held::Key(k) if !is_modifier(*k)))
-            && matches!(self.events.last(), Some((_, SequenceStep::KeyDown { key: down })) if *down == key)
-        {
-            // A key tapped while another non-modifier stays down is a tap, not a
-            // chord with the held key.
-            self.events.last_mut().expect("checked above").1 =
-                SequenceStep::Keys { keys: vec![key] };
-            return;
-        }
         self.events
             .push((at.min(RECORD_LIMIT_MS), step(held, false)));
     }
@@ -186,7 +173,7 @@ impl Recorder {
             last = Some(at);
             steps.push(step);
         }
-        let mut steps = simplify_steps(steps);
+        let mut steps = simplify_steps(collapse_nested_taps(steps));
         let truncated = steps.len() > MAX_STEPS;
         steps.truncate(MAX_STEPS);
         // Rounding up may not take a run past what a macro may wait.
@@ -207,6 +194,43 @@ impl Recorder {
 
 fn is_modifier(key: Key) -> bool {
     matches!(key, Key::Ctrl | Key::Alt | Key::Shift | Key::Super)
+}
+
+/// A key tapped while another non-modifier stays down is a tap, not a chord
+/// with the held key, when a lone key with the same timing would simplify to
+/// one. A delay or another event between its press and release keeps them apart.
+fn collapse_nested_taps(steps: Vec<SequenceStep>) -> Vec<SequenceStep> {
+    let mut out = Vec::with_capacity(steps.len());
+    let mut open_non_modifiers: Vec<Key> = Vec::new();
+    let mut steps = steps.into_iter().peekable();
+    while let Some(step) = steps.next() {
+        match step {
+            SequenceStep::KeyDown { key } => {
+                if !is_modifier(key)
+                    && !open_non_modifiers.is_empty()
+                    && matches!(steps.peek(), Some(SequenceStep::KeyUp { key: up }) if *up == key)
+                {
+                    steps.next();
+                    out.push(SequenceStep::Keys { keys: vec![key] });
+                } else {
+                    if !is_modifier(key) {
+                        open_non_modifiers.push(key);
+                    }
+                    out.push(SequenceStep::KeyDown { key });
+                }
+            }
+            SequenceStep::KeyUp { key } => {
+                if !is_modifier(key)
+                    && let Some(index) = open_non_modifiers.iter().rposition(|k| *k == key)
+                {
+                    open_non_modifiers.remove(index);
+                }
+                out.push(SequenceStep::KeyUp { key });
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn step(held: Held, down: bool) -> SequenceStep {
@@ -354,6 +378,45 @@ mod tests {
         rec.key_down("b", Key::B, 1);
         rec.key_down("a", Key::A, 2);
         assert_eq!(held_keys(&rec), [Key::A, Key::B]);
+    }
+
+    #[test]
+    fn nested_key_keeps_hold_time_and_collapses_only_adjacent_taps() {
+        let nested = |a_up: u64, timing: bool| {
+            let mut rec = Recorder::default();
+            rec.key_down("w", Key::W, 0);
+            rec.key_down("a", Key::A, 500);
+            rec.key_up("a", Some(Key::A), a_up);
+            rec.key_up("w", Some(Key::W), 3000);
+            rec.finish(3100, timing).steps
+        };
+        assert_eq!(
+            nested(2500, true),
+            [
+                SequenceStep::KeyDown { key: Key::W },
+                delay(500),
+                SequenceStep::KeyDown { key: Key::A },
+                delay(2000),
+                SequenceStep::KeyUp { key: Key::A },
+                delay(500),
+                SequenceStep::KeyUp { key: Key::W }
+            ]
+        );
+        let tap = [
+            SequenceStep::KeyDown { key: Key::W },
+            delay(500),
+            SequenceStep::Keys { keys: vec![Key::A] },
+            delay(2500),
+            SequenceStep::KeyUp { key: Key::W },
+        ];
+        assert_eq!(nested(505, true), tap);
+        let no_delays = [
+            SequenceStep::KeyDown { key: Key::W },
+            SequenceStep::Keys { keys: vec![Key::A] },
+            SequenceStep::KeyUp { key: Key::W },
+        ];
+        assert_eq!(nested(2500, false), no_delays);
+        assert_eq!(nested(505, false), no_delays);
     }
 
     #[test]
