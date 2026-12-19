@@ -88,6 +88,13 @@ fn saved_name(view: &Entity<SettingsView>, cx: &mut VisualTestContext) -> String
 }
 
 fn open(cx: &mut TestAppContext) -> (Entity<SettingsView>, &mut VisualTestContext) {
+    open_lang(cx, Lang::En)
+}
+
+fn open_lang(
+    cx: &mut TestAppContext,
+    lang: Lang,
+) -> (Entity<SettingsView>, &mut VisualTestContext) {
     cx.update(gpui_component::init);
     let slot = Rc::new(RefCell::new(None));
     let out = slot.clone();
@@ -98,7 +105,7 @@ fn open(cx: &mut TestAppContext) -> (Entity<SettingsView>, &mut VisualTestContex
             show: None,
             start_daemon: false,
         };
-        let view = cx.new(|cx| SettingsView::new(&options, Lang::En, window, cx));
+        let view = cx.new(|cx| SettingsView::new(&options, lang, window, cx));
         *out.borrow_mut() = Some(view.clone());
         Root::new(view, window, cx)
     });
@@ -858,4 +865,179 @@ fn clicks_in_the_box_are_recorded(cx: &mut TestAppContext) {
             SequenceStep::Keys { keys: vec![Key::A] },
         ]
     );
+}
+
+fn macro_with_steps(view: &Entity<SettingsView>, cx: &mut VisualTestContext, n: usize) {
+    view.update(cx, |view, cx| {
+        view.edit(cx, |e| {
+            e.set_action(
+                MACRO,
+                Some(Action::Sequence {
+                    steps: vec![SequenceStep::Delay { ms: 1 }; n],
+                    playback: Playback::Once,
+                    times: 1,
+                    gap_ms: 0,
+                }),
+            )
+        });
+        view.widgets.forget_parameters(MACRO);
+        view.open_macro_editor(MACRO);
+    });
+    draw(cx);
+}
+
+#[gpui::test]
+fn edit_macro_button_stays_visible_at_900_in_spanish(cx: &mut TestAppContext) {
+    let (view, cx) = open_lang(cx, Lang::Es);
+    view.update(cx, |view, _| view.open_macro_editor(MACRO));
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(560.)));
+    draw(cx);
+    let bounds = cx.debug_bounds("edit-macro").expect("edit macro button");
+    assert!(bounds.left() >= gpui::px(0.), "{bounds:?}");
+    assert!(bounds.right() <= gpui::px(900.), "{bounds:?}");
+    assert!(bounds.size.width > gpui::px(0.), "{bounds:?}");
+}
+
+#[gpui::test]
+fn recorder_panel_fits_at_900x560_in_spanish(cx: &mut TestAppContext) {
+    let (view, cx) = open_lang(cx, Lang::Es);
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(560.)));
+    draw(cx);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_recorder(MACRO, window, cx)));
+    draw(cx);
+    let bounds = cx.debug_bounds("recorder-panel").expect("recorder panel");
+    assert!(bounds.left() >= gpui::px(0.), "{bounds:?}");
+    assert!(bounds.top() >= gpui::px(0.), "{bounds:?}");
+    assert!(bounds.right() <= gpui::px(900.), "{bounds:?}");
+    assert!(bounds.bottom() <= gpui::px(560.), "{bounds:?}");
+}
+
+#[gpui::test]
+fn append_overflow_is_reported(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    macro_with_steps(&view, cx, 510);
+    view.update(cx, |v, _| v.record_timing = false);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_recorder(MACRO, window, cx)));
+    draw(cx);
+    for k in ["a", "b", "c", "d", "e"] {
+        press(cx, k);
+    }
+    stop(&view, cx);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.use_recording(true, window, cx)));
+    let n = steps(&view, cx).len();
+    let (msg, notice) = view.read_with(cx, |v, _| (v.message.is_some(), v.notice.clone()));
+    assert!(
+        msg || notice.is_some(),
+        "{n} steps, 3 recorded keys dropped without a word"
+    );
+}
+
+#[gpui::test]
+fn closing_the_editor_forgets_invalid_numbers(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    macro_with_steps(&view, cx, 3);
+    let id = WidgetId::StepDelay(MACRO, 1);
+    let input = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.input(id, "", "", window, cx, |_, _, _| {})
+        })
+    });
+    cx.update(|window, cx| input.focus_handle(cx).focus(window, cx));
+    cx.simulate_input("x");
+    view.read_with(cx, |v, _| assert!(v.widgets.invalid.contains(&id)));
+    view.update(cx, |v, cx| v.toggle_macro(MACRO, cx));
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.open_macro.is_none());
+        assert!(v.invalid_here().is_none(), "nothing marks the row");
+        assert!(
+            v.can_apply(),
+            "Apply blocked by a field that is not on screen"
+        );
+    });
+}
+
+#[gpui::test]
+fn config_pushed_while_recording_keeps_it(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    view.update(cx, |v, _| v.record_timing = false);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_recorder(MACRO, window, cx)));
+    draw(cx);
+    press(cx, "a");
+    let mut other = view.read_with(cx, |v, _| v.editor.as_ref().unwrap().draft.clone());
+    other.profiles[0].layers[0].name = "pushed".into();
+    view.update(cx, |v, _| lock(&v.session).backend().save(&other).unwrap());
+    cx.update(|window, cx| view.update(cx, |v, cx| v.refresh(window, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    let focused = cx.update(|window, cx| window.focused(cx).is_some());
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.recorder.is_some(),
+            "recording thrown away; message={} notice={:?} focused={focused}",
+            v.message.is_some(),
+            v.notice
+        );
+        assert!(v.pending_snapshot.is_some());
+    });
+    stop(&view, cx);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.use_recording(false, window, cx)));
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.recorder.is_none() && v.pending_snapshot.is_none());
+        assert_eq!(
+            v.steps(MACRO).unwrap(),
+            [SequenceStep::Keys { keys: vec![Key::A] }]
+        );
+        assert!(v.conflict);
+        assert_eq!(
+            v.editor.as_ref().unwrap().saved().profiles[0].layers[0].name,
+            "pushed"
+        );
+    });
+}
+
+#[gpui::test]
+fn enye_while_holding_w_does_not_release_w(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    view.update(cx, |v, _| v.record_timing = false);
+    record_macro(&view, cx);
+    let ks = |key: &str, c: &str| gpui::Keystroke {
+        key: key.into(),
+        key_char: Some(c.into()),
+        ..Default::default()
+    };
+    let (w, n, a) = (ks("w", "w"), ks(";", "ñ"), ks("a", "a"));
+    let down = |k: &gpui::Keystroke| gpui::KeyDownEvent {
+        keystroke: k.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let up = |k: &gpui::Keystroke| gpui::KeyUpEvent {
+        keystroke: k.clone(),
+    };
+    cx.simulate_event(down(&w));
+    cx.simulate_event(down(&n));
+    cx.simulate_event(up(&n));
+    cx.simulate_event(down(&a));
+    cx.simulate_event(up(&a));
+    cx.simulate_event(up(&w));
+    stop(&view, cx);
+    view.read_with(cx, |v, _| {
+        let Some(super::macro_editor::RecorderState::Done(done)) =
+            v.recorder.as_ref().map(|r| &r.state)
+        else {
+            panic!("not done")
+        };
+        assert_eq!(
+            done.steps,
+            [
+                SequenceStep::KeyDown { key: Key::W },
+                SequenceStep::Keys { keys: vec![Key::A] },
+                SequenceStep::KeyUp { key: Key::W }
+            ],
+            "unmapped {:?}",
+            done.unmapped
+        );
+    });
 }

@@ -117,6 +117,17 @@ impl Widgets {
         self.dropdowns.remove(&WidgetId::Kind(button));
     }
 
+    /// The binding and macro step of an invalid number field, if any.
+    pub fn invalid_place(&self) -> Option<(Button, Option<usize>)> {
+        self.invalid
+            .iter()
+            .filter_map(|id| match *id {
+                WidgetId::StepDelay(button, step) => Some((button, Some(step))),
+                other => other.parameter_of().map(|button| (button, None)),
+            })
+            .min_by_key(|&(button, step)| (button, step))
+    }
+
     #[cfg(test)]
     pub fn has_dropdown(&self, id: WidgetId) -> bool {
         self.dropdowns.contains_key(&id)

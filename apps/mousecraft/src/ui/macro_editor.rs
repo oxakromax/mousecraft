@@ -107,6 +107,7 @@ impl SettingsView {
     pub(super) fn toggle_macro(&mut self, button: Button, cx: &mut Context<Self>) {
         self.recording = None;
         if self.open_macro == Some(button) {
+            self.widgets.forget_parameters(button);
             self.open_macro = None;
         } else {
             self.open_macro_editor(button);
@@ -116,6 +117,11 @@ impl SettingsView {
 
     /// Open the editor under the row of `button` and bring the row into view.
     pub(super) fn open_macro_editor(&mut self, button: Button) {
+        if let Some(previous) = self.open_macro
+            && previous != button
+        {
+            self.widgets.forget_parameters(previous);
+        }
         self.open_macro = Some(button);
         self.step_scroll = VirtualListScrollHandle::new();
         self.reveal_row(button);
@@ -143,10 +149,12 @@ impl SettingsView {
         };
         row()
             .h(px(24.))
-            .child(div().text_sm().child(summary))
+            .child(div().flex_1().min_w_0().truncate().text_sm().child(summary))
             .child(
                 Btn::new(id("edit-macro", button, 0))
                     .small()
+                    .flex_shrink_0()
+                    .debug_selector(|| "edit-macro".into())
                     .label(label)
                     .accessibility_label(format!("{label}: {}", lang.button(button)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_macro(button, cx))),
@@ -796,25 +804,33 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(button) = self.recorder.as_ref().map(|r| r.button) else {
+            return;
+        };
+        let count = match self.recorder.as_ref().map(|r| &r.state) {
+            Some(RecorderState::Done(done)) => done.steps.len(),
+            _ => return,
+        };
+        let existing = self.steps(button).map_or(0, <[_]>::len);
+        if append && existing + count > MAX_STEPS {
+            let room = MAX_STEPS.saturating_sub(existing);
+            self.notice = Some(self.lang.append_overflow(room));
+            cx.notify();
+            return;
+        }
         let Some(recorder) = self.recorder.as_mut() else {
             return;
         };
-        let button = recorder.button;
         let RecorderState::Done(done) = &mut recorder.state else {
             return;
         };
         let steps = std::mem::take(&mut done.steps);
-        let first = if append {
-            self.steps(button).map_or(0, <[_]>::len)
-        } else {
-            0
-        };
+        let first = if append { existing } else { 0 };
         self.edit_steps(button, cx, |old| {
             if !append {
                 old.clear();
             }
             old.extend(steps);
-            old.truncate(MAX_STEPS);
         });
         self.step_scroll.scroll_to_item(first, ScrollStrategy::Top);
         self.close_recorder(window, cx);
@@ -823,6 +839,7 @@ impl SettingsView {
     pub(super) fn close_recorder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recorder = None;
         self.focus.focus(window, cx);
+        self.apply_pending_snapshot(window, cx);
         cx.notify();
     }
 
@@ -836,6 +853,7 @@ impl SettingsView {
 
         let body = column()
             .id("recorder")
+            .debug_selector(|| "recorder-panel".into())
             .w(px(520.))
             .gap_3()
             .p_4()
@@ -929,6 +947,7 @@ impl SettingsView {
             }
             RecorderState::Done(done) => {
                 let count = done.steps.len();
+                let overflow = count > 0 && existing > 0 && existing + count > MAX_STEPS;
                 let summary = if count == 0 {
                     lang.nothing_recorded().to_string()
                 } else {
@@ -959,6 +978,7 @@ impl SettingsView {
                         this.child(
                             Btn::new("append-steps")
                                 .label(lang.append_steps())
+                                .disabled(overflow)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.use_recording(true, window, cx)
                                 })),
@@ -993,6 +1013,14 @@ impl SettingsView {
                                 .text_sm()
                                 .text_color(warning)
                                 .child(lang.recording_truncated()),
+                        )
+                    })
+                    .when(overflow, |this| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(warning)
+                                .child(lang.append_overflow(MAX_STEPS.saturating_sub(existing))),
                         )
                     })
                     .child(choices)

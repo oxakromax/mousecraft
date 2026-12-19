@@ -24,6 +24,9 @@ pub struct Recorder {
     held: Vec<(String, Held)>,
     /// Keys that could not be turned into a [`Key`], as typed.
     unmapped: Vec<String>,
+    /// Unmapped keys that are down, so their release is not mistaken for a
+    /// release of a mapped key that is still held.
+    unmapped_down: Vec<String>,
 }
 
 /// What a finished recording amounts to.
@@ -56,6 +59,19 @@ impl Recorder {
 
     fn release_at(&mut self, index: usize, at: u64) {
         let (_, held) = self.held.remove(index);
+        if let Held::Key(key) = held
+            && !is_modifier(key)
+            && self.held[..index]
+                .iter()
+                .any(|(_, h)| matches!(h, Held::Key(k) if !is_modifier(*k)))
+            && matches!(self.events.last(), Some((_, SequenceStep::KeyDown { key: down })) if *down == key)
+        {
+            // A key tapped while another non-modifier stays down is a tap, not a
+            // chord with the held key.
+            self.events.last_mut().expect("checked above").1 =
+                SequenceStep::Keys { keys: vec![key] };
+            return;
+        }
         self.events
             .push((at.min(RECORD_LIMIT_MS), step(held, false)));
     }
@@ -72,20 +88,29 @@ impl Recorder {
             .held
             .iter()
             .position(|(n, h)| matches!(h, Held::Key(_)) && n == name);
-        let by_key = || {
-            let key = key?;
-            self.held.iter().position(|(_, h)| *h == Held::Key(key))
-        };
-        let only = || {
+        let by_key = key.and_then(|key| self.held.iter().position(|(_, h)| *h == Held::Key(key)));
+        if let Some(index) = by_name.or(by_key) {
+            self.release_at(index, at);
+            return;
+        }
+        // The release of a key we could not map may arrive under a different
+        // name than anything we hold; it must not close the only held key.
+        if self.unmapped_down.pop().is_some() {
+            return;
+        }
+        let only = {
             let mut plain = self
                 .held
                 .iter()
                 .enumerate()
                 .filter(|(_, (_, h))| matches!(h, Held::Key(k) if !is_modifier(*k)));
-            let first = plain.next()?.0;
-            plain.next().is_none().then_some(first)
+            let first = plain.next().map(|(index, _)| index);
+            match first {
+                Some(index) if plain.next().is_none() => Some(index),
+                _ => None,
+            }
         };
-        if let Some(index) = by_name.or_else(by_key).or_else(only) {
+        if let Some(index) = only {
             self.release_at(index, at);
         }
     }
@@ -119,6 +144,9 @@ impl Recorder {
     pub fn unmapped(&mut self, typed: &str) {
         if !self.unmapped.iter().any(|t| t == typed) {
             self.unmapped.push(typed.to_string());
+        }
+        if !self.unmapped_down.iter().any(|t| t == typed) {
+            self.unmapped_down.push(typed.to_string());
         }
     }
 
@@ -292,5 +320,27 @@ mod tests {
         let done = rec.finish(700, false);
         assert!(done.truncated);
         assert_eq!(done.steps.len(), MAX_STEPS);
+    }
+
+    #[test]
+    fn unmapped_release_must_not_release_held_key() {
+        // Hold W, tap ñ on a Spanish layout (GPUI names it ";", recorded_key -> None).
+        let mut rec = Recorder::default();
+        rec.key_down("w", Key::W, 0);
+        assert_eq!(
+            crate::model::recorded_key(";", Some("ñ"), false, true, true),
+            None
+        );
+        rec.unmapped("ñ");
+        rec.key_up(";", None, 100);
+        rec.key_up("w", Some(Key::W), 2000);
+        assert_eq!(
+            rec.finish(2100, true).steps,
+            [
+                SequenceStep::KeyDown { key: Key::W },
+                delay(2000),
+                SequenceStep::KeyUp { key: Key::W }
+            ]
+        );
     }
 }

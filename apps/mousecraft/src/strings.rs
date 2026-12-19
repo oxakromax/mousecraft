@@ -182,8 +182,8 @@ strings! {
     record_timing: "Record timing", "Grabar las pausas";
     record_click_here: "Type on the keyboard. Click in this box to record mouse clicks.",
         "Escribe en el teclado. Haz clic en este recuadro para grabar clics del ratón.";
-    record_limits: "Stops by itself after 60 s. Shortcuts that the desktop takes, such as many with Alt or Super, never reach this window: add them by hand with “Add step”.",
-        "Se detiene sola a los 60 s. Los atajos que se queda el escritorio, como muchos con Alt o Super, no llegan a esta ventana: añádelos a mano con «Añadir paso».";
+    record_limits: "Stops after 60 s. Add by hand any shortcut the desktop takes (Alt, Super), and AltGr, Caps Lock or Num Lock, which cannot be recorded. Buttons that already have an action still run it while recording.",
+        "Se detiene a los 60 s. Añade a mano los atajos que toma el escritorio (Alt, Super) y AltGr, Bloq Mayús o Bloq Num, que no se pueden grabar. Los botones que ya tienen una acción la siguen ejecutando mientras grabas.";
     stop_recording: "Stop", "Detener";
     nothing_recorded: "Nothing was recorded.", "No se grabó nada.";
     record_again: "Record again", "Grabar de nuevo";
@@ -350,6 +350,20 @@ impl Lang {
         match self {
             Lang::En => format!("Not recorded, this app cannot send these keys: {keys}"),
             Lang::Es => format!("Sin grabar, esta app no puede enviar estas teclas: {keys}"),
+        }
+    }
+
+    /// Why Append is disabled, and how many recorded steps still fit.
+    pub fn append_overflow(self, room: usize) -> String {
+        match (self, room) {
+            (Lang::En, 1) => "Only 1 more step fits in a macro; Append is disabled.".into(),
+            (Lang::En, n) => format!("Only {n} more steps fit in a macro; Append is disabled."),
+            (Lang::Es, 1) => {
+                "Solo cabe 1 paso más en una macro; Añadir al final está desactivado.".into()
+            }
+            (Lang::Es, n) => {
+                format!("Solo caben {n} pasos más en una macro; Añadir al final está desactivado.")
+            }
         }
     }
 
@@ -566,6 +580,15 @@ impl Lang {
         }
     }
 
+    /// A footer message for an invalid number in a binding or macro step.
+    pub fn invalid_number_at(self, button: Button, step: Option<usize>) -> String {
+        let mut at = vec![self.button(button)];
+        if let Some(step) = step {
+            at.push(self.step_number(step + 1));
+        }
+        format!("{}: {}", at.join(" · "), self.invalid_number())
+    }
+
     /// A validation error, saying where it is.
     pub fn invalid(self, invalid: &Invalid, profile: Option<&str>) -> String {
         let mut at: Vec<String> = profile.map(str::to_string).into_iter().collect();
@@ -649,5 +672,27 @@ mod tests {
     fn digit_keys_drop_the_prefix() {
         assert_eq!(Lang::En.key(Key::Digit7), "7");
         assert_eq!(Lang::En.key(Key::F5), "F5");
+    }
+
+    #[test]
+    fn recorder_hint_names_keys_that_cannot_be_recorded() {
+        let en = Lang::En.record_limits();
+        assert!(en.contains("AltGr"), "{en}");
+        assert!(en.contains("Caps Lock"), "{en}");
+        assert!(en.contains("Num Lock"), "{en}");
+        let es = Lang::Es.record_limits();
+        assert!(es.contains("AltGr"), "{es}");
+        assert!(es.contains("Bloq Mayús"), "{es}");
+        assert!(es.contains("Bloq Num"), "{es}");
+    }
+
+    #[test]
+    fn recorder_hint_says_bound_buttons_still_run_while_recording() {
+        let en = Lang::En.record_limits();
+        assert!(en.contains("already have an action"), "{en}");
+        assert!(en.contains("still run it"), "{en}");
+        let es = Lang::Es.record_limits();
+        assert!(es.contains("ya tienen una acción"), "{es}");
+        assert!(es.contains("siguen ejecutando"), "{es}");
     }
 }

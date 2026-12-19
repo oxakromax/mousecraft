@@ -1181,6 +1181,7 @@ impl SettingsView {
         );
         let dirty = self.editor.as_ref().is_some_and(|e| e.is_dirty());
         let invalid = !self.widgets.invalid.is_empty();
+        let invalid_place = self.widgets.invalid_place();
         let rejected = self.editor.as_ref().and_then(|e| {
             let invalid = e.invalid()?;
             let profile = invalid.profile.and_then(|i| e.draft.profiles.get(i));
@@ -1193,6 +1194,8 @@ impl SettingsView {
             (format!("{} {error}", lang.load_failed()), danger)
         } else if let Some(message) = self.message.as_ref().filter(|m| m.error) {
             (message.text.clone(), danger)
+        } else if let Some((button, step)) = invalid_place {
+            (lang.invalid_number_at(button, step), danger)
         } else if invalid {
             (lang.invalid_number().into(), danger)
         } else if let Some(rejected) = rejected {

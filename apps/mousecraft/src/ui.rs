@@ -100,6 +100,8 @@ pub struct SettingsView {
     status: Option<Status>,
     editor: Option<Editor>,
     load_error: Option<BackendError>,
+    /// The newest config snapshot that arrived while a recorder panel was open.
+    pending_snapshot: Option<Snapshot>,
     conflict: bool,
     applying: bool,
     message: Option<Message>,
@@ -222,6 +224,7 @@ impl SettingsView {
             status: None,
             editor: None,
             load_error: None,
+            pending_snapshot: None,
             conflict: false,
             applying: false,
             message: None,
@@ -399,6 +402,11 @@ impl SettingsView {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recorder.is_some() {
+            self.pending_snapshot = Some(snapshot);
+            return;
+        }
+        self.pending_snapshot = None;
         let was_rejected = self.config_error().is_some();
         self.kind = Some(snapshot.kind);
         self.status = snapshot.status;
@@ -429,6 +437,15 @@ impl SettingsView {
         }
         if self.editor.as_ref().is_some_and(|e| !e.is_dirty()) {
             self.conflict = false;
+        }
+    }
+
+    /// Apply the snapshot held back while a recorder panel was open.
+    fn apply_pending_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recorder.is_none()
+            && let Some(snapshot) = self.pending_snapshot.take()
+        {
+            self.apply_snapshot(snapshot, window, cx);
         }
     }
 
