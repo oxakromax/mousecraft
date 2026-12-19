@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::buttons::{Core, Router};
 use super::health::Focus;
-use super::keys::{KeyAction, Keys};
+use super::keys::{KeyAction, Keys, decode, held_before};
 use super::output::Message;
 use super::{Shared, app, map};
 use crate::{Hooks, PlatformError};
@@ -156,8 +156,11 @@ impl State {
     /// A physical event from the keyboard hook.
     fn on_key(&self, vk: u16, extended: bool, scan_code: u32, up: bool) -> Disposition {
         // The callback runs before the asynchronous key state is updated, so a
-        // key already down here was held before this event (and before the hook).
-        let system_down = map::key_is_down(vk);
+        // key already down here was held before this event (and before the hook),
+        // except when our own injected output is what holds it.
+        let own_output = decode(vk, extended, scan_code)
+            .is_some_and(|key| self.shared.output_holds(Button::Key(key)));
+        let system_down = held_before(map::key_is_down(vk), own_output);
         let action = self
             .keys
             .borrow_mut()

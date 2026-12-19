@@ -208,6 +208,13 @@ pub(super) fn decode(vk: u16, extended: bool, scan_code: u32) -> Option<Key> {
     Some(key)
 }
 
+/// Whether a `GetAsyncKeyState` "down" reading means the key was already held
+/// before this event. Our own injected output also makes the system report the
+/// key down; if both are true we cannot tell them apart, so treat it as a press.
+pub(super) fn held_before(raw_down: bool, own_output: bool) -> bool {
+    raw_down && !own_output
+}
+
 /// A physical key: scan code and extended flag, or the virtual key when the
 /// scan code is unavailable (0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

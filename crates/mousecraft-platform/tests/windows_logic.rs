@@ -945,8 +945,10 @@ impl World {
     }
 
     fn key(&mut self, vk: u16, scan: u32, up: bool) -> Disposition {
-        let system_down =
-            keys::decode(vk, false, scan).is_some_and(|key| self.down.contains(&Button::Key(key)));
+        let decoded = keys::decode(vk, false, scan);
+        let raw_down = decoded.is_some_and(|key| self.down.contains(&Button::Key(key)));
+        let own_output = decoded.is_some_and(|key| self.output.contains(&Button::Key(key)));
+        let system_down = keys::held_before(raw_down, own_output);
         match self.keys.event(vk, false, scan, up, system_down) {
             KeyAction::Press(k) => self.input(ButtonDown(Button::Key(k))),
             KeyAction::Release(k) => self.input(ButtonUp(Button::Key(k))),
@@ -1511,4 +1513,31 @@ fn serve_caps_a_late_tick_batch_and_not_an_on_time_one() {
     assert_eq!(late, [wheel(1_200)]);
     let on_time = serve_tick(Instant::now());
     assert_eq!(on_time, [wheel(32_760), wheel(3_240)]);
+}
+
+#[test]
+fn a_trigger_key_held_by_our_own_output_still_runs_on_a_physical_press() {
+    // Holding F13 emits W down; W is itself a trigger bound to A.
+    let mut w = World::new(bind(&[
+        (F13, hold(Key::W)),
+        (Button::Key(Key::W), tap(Key::A)),
+    ]));
+    assert_eq!(w.key(VK_F13, 0x64, false), Consume);
+    assert!(w.output.contains(&Button::Key(Key::W)));
+    w.seen.clear();
+    // Physical W press (scan 0x11): our own output holds W, so GetAsyncKeyState
+    // sees it down, but this is a new press and must run the binding.
+    assert_eq!(w.key(0x57, 0x11, false), Consume);
+    assert_eq!(
+        w.seen,
+        [(Button::Key(Key::A), true), (Button::Key(Key::A), false)]
+    );
+}
+
+#[test]
+fn a_key_down_because_our_output_holds_it_was_not_held_before() {
+    assert!(keys::held_before(true, false));
+    assert!(!keys::held_before(true, true));
+    assert!(!keys::held_before(false, false));
+    assert!(!keys::held_before(false, true));
 }
