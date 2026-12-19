@@ -287,6 +287,8 @@ impl Recovery for Recover<'_> {
     fn remove_keyboard_hook(&mut self) {
         *self.keyboard_hook = None;
         self.state.keys.borrow_mut().reset();
+        self.state.router.borrow_mut().remove_keyboard_hook();
+        self.state.shared.signal();
     }
 
     fn release_buttons(&mut self) {
@@ -334,7 +336,8 @@ fn event_loop(
         let wanted = state
             .try_hooks()
             .map(|locked| locked.hooks.wants_keys())
-            .unwrap_or_else(|| health.keyboard_wanted());
+            .unwrap_or_else(|| health.keyboard_wanted())
+            || state.router.borrow().has_consumed_key();
         health.sync_keyboard(now, wanted, recover);
         if health.sample_due(now) {
             health.observe(now, sample(state), recover);

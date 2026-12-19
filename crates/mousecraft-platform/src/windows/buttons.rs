@@ -114,6 +114,39 @@ impl Router {
         }
     }
 
+    /// Whether a consumed key trigger is still waiting for its Up. The keyboard
+    /// hook stays installed until then (or until a session loss/desktop switch).
+    pub fn has_consumed_key(&self) -> bool {
+        self.consumed.iter().any(|button| button.is_key())
+    }
+
+    /// The keyboard hook is going away: feed the Up of every held key to the
+    /// engine and drop released keys so a late Up is not swallowed by a new hook.
+    pub fn remove_keyboard_hook(&mut self) {
+        let mut keys = Vec::new();
+        self.consumed.retain(|button| {
+            if button.is_key() {
+                keys.push(*button);
+                false
+            } else {
+                true
+            }
+        });
+        self.passed.retain(|button| {
+            if button.is_key() {
+                keys.push(*button);
+                false
+            } else {
+                true
+            }
+        });
+        self.released.retain(|button| !button.is_key());
+        for button in keys {
+            self.pending
+                .push_back(Pending::Input(InputEvent::ButtonUp(button)));
+        }
+    }
+
     fn feed(&mut self, core: &mut dyn Core, event: InputEvent) -> Disposition {
         let disposition = core.input(event);
         match event {

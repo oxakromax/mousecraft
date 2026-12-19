@@ -982,6 +982,15 @@ impl World {
         self.release_all();
         self.keys.reset();
     }
+
+    fn remove_keyboard_hook(&mut self) {
+        self.router.remove_keyboard_hook();
+        if !self.busy {
+            self.router.drain(&mut self.core);
+            self.flush();
+        }
+        self.keys.reset();
+    }
 }
 
 fn bind(bindings: &[(Button, mousecraft_core::Action)]) -> mousecraft_core::Config {
@@ -1289,4 +1298,54 @@ fn random_sequences_without_faults_match_the_expected_button_state() {
 #[test]
 fn random_sequences_with_faults_never_leave_a_button_stuck() {
     fuzz(true, false);
+}
+
+#[test]
+fn removing_the_keyboard_hook_feeds_a_held_key_up_to_the_engine() {
+    let mut w = World::new(bind(&[(Button::Key(Key::F14), tap(Key::B))]));
+    assert_eq!(w.key(VK_F13, 0x64, false), Pass); // unbound
+    let out = w.core.engine.set_config(
+        mousecraft_core::Config::default(),
+        mousecraft_core::Timestamp(0),
+    );
+    w.core.out.extend(out);
+    w.remove_keyboard_hook();
+    w.down.remove(&F13); // the Up is not seen
+    let out = w
+        .core
+        .engine
+        .set_config(bind(&[(F13, tap(Key::A))]), mousecraft_core::Timestamp(0));
+    w.core.out.extend(out);
+    assert_eq!(w.key(VK_F13, 0x64, false), Consume, "a bound key was typed");
+}
+
+#[test]
+fn a_consumed_key_keeps_the_keyboard_hook_wanted_until_release_or_loss() {
+    let (mut router, mut engine) = (Router::default(), Engine::default());
+    let trigger = Button::Key(Key::F13);
+    assert!(!router.has_consumed_key());
+    assert_eq!(free(&mut router, &mut engine, ButtonDown(trigger)), Consume);
+    assert!(router.has_consumed_key());
+    assert_eq!(free(&mut router, &mut engine, ButtonUp(trigger)), Consume);
+    assert!(!router.has_consumed_key());
+    assert_eq!(free(&mut router, &mut engine, ButtonDown(trigger)), Consume);
+    router.release_all();
+    assert!(!router.has_consumed_key());
+}
+
+#[test]
+fn removing_the_keyboard_hook_releases_consumed_keys_and_drops_released_ones() {
+    let (mut router, mut engine) = (Router::default(), Engine::default());
+    let trigger = Button::Key(Key::F13);
+    assert_eq!(free(&mut router, &mut engine, ButtonDown(trigger)), Consume);
+    engine.take();
+    router.remove_keyboard_hook();
+    router.drain(&mut engine);
+    assert_eq!(engine.take(), [ButtonUp(trigger)]);
+
+    assert_eq!(free(&mut router, &mut engine, ButtonDown(trigger)), Consume);
+    router.release_all();
+    assert_eq!(router.repeat(trigger), Consume);
+    router.remove_keyboard_hook();
+    assert_eq!(router.repeat(trigger), Pass);
 }
