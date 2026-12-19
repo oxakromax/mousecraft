@@ -36,13 +36,53 @@ pub(super) enum KeyAction {
     Ignore,
 }
 
-/// Decode `vk` and the `LLKHF_EXTENDED` flag into a [`Key`].
+/// The 11 US punctuation positions, by hardware scan code.
+fn punctuation_from_scan(scan: u8) -> Option<Key> {
+    use Key::*;
+    Some(match scan {
+        0x0C => Minus,
+        0x0D => Equal,
+        0x1A => LeftBracket,
+        0x1B => RightBracket,
+        0x2B => Backslash,
+        0x27 => Semicolon,
+        0x28 => Apostrophe,
+        0x29 => Grave,
+        0x33 => Comma,
+        0x34 => Period,
+        0x35 => Slash,
+        _ => return None,
+    })
+}
+
+/// The same positions by US virtual key, used only when the scan code is 0.
+fn punctuation_from_vk(vk: u16) -> Option<Key> {
+    use Key::*;
+    Some(match vk {
+        0xBD => Minus,
+        0xBB => Equal,
+        0xDB => LeftBracket,
+        0xDD => RightBracket,
+        0xDC => Backslash,
+        0xBA => Semicolon,
+        0xDE => Apostrophe,
+        0xC0 => Grave,
+        0xBC => Comma,
+        0xBE => Period,
+        0xBF => Slash,
+        _ => return None,
+    })
+}
+
+/// Decode `vk`, the `LLKHF_EXTENDED` flag and scan code into a [`Key`].
 ///
 /// The mapping matches the keys `map::key_code` can send (the left-hand modifiers
 /// and extended navigation keys), plus the right-hand modifiers that are not
 /// AltGr. Right Alt (which Windows reports as `VK_RMENU`, extended) and the Ctrl
 /// Windows synthesizes for AltGr are ignored so AltGr typing stays intact even
-/// when a binding uses `key_ctrl` or `key_alt`.
+/// when a binding uses `key_ctrl` or `key_alt`. Punctuation is a US key position:
+/// its scan code wins over the layout's virtual key; the virtual key is used only
+/// when the scan code is 0.
 pub(super) fn decode(vk: u16, extended: bool, scan_code: u32) -> Option<Key> {
     if scan_code & SYNTHETIC_SCAN != 0
         && matches!(
@@ -51,6 +91,18 @@ pub(super) fn decode(vk: u16, extended: bool, scan_code: u32) -> Option<Key> {
         )
     {
         return None;
+    }
+    let scan = (scan_code & 0xFF) as u8;
+    if scan != 0
+        && !extended
+        && let Some(key) = punctuation_from_scan(scan)
+    {
+        return Some(key);
+    }
+    if scan == 0
+        && let Some(key) = punctuation_from_vk(vk)
+    {
+        return Some(key);
     }
     use Key::*;
     let key = match (vk, extended) {
@@ -140,17 +192,6 @@ pub(super) fn decode(vk: u16, extended: bool, scan_code: u32) -> Option<Key> {
         (0x91, false) => ScrollLock,
         (0x13, false) => Pause,
         (0x5D, true) => Menu,
-        (0xBD, false) => Minus,
-        (0xBB, false) => Equal,
-        (0xDB, false) => LeftBracket,
-        (0xDD, false) => RightBracket,
-        (0xDC, false) => Backslash,
-        (0xBA, false) => Semicolon,
-        (0xDE, false) => Apostrophe,
-        (0xC0, false) => Grave,
-        (0xBC, false) => Comma,
-        (0xBE, false) => Period,
-        (0xBF, false) => Slash,
         (0xAF, true) => VolumeUp,
         (0xAE, true) => VolumeDown,
         (0xAD, true) => VolumeMute,

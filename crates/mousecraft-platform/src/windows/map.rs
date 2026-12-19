@@ -274,14 +274,9 @@ pub(super) fn button_is_down(button: Button) -> bool {
     button_vk(physical(button, buttons_swapped())).is_some_and(is_down)
 }
 
-/// Whether the system holds a key trigger's virtual key down.
-pub(super) fn key_is_down(key: Key) -> bool {
-    match key {
-        Key::Ctrl => is_down(VK_LCONTROL) || is_down(VK_RCONTROL),
-        Key::Shift => is_down(VK_LSHIFT) || is_down(VK_RSHIFT),
-        Key::Super => is_down(VK_LWIN) || is_down(VK_RWIN),
-        _ => is_down(key_code(key).vk),
-    }
+/// Whether the system holds the virtual key of this keyboard event down.
+pub(super) fn key_is_down(vk: u16) -> bool {
+    is_down(vk as VIRTUAL_KEY)
 }
 
 fn key_input(vk: VIRTUAL_KEY, scan: u16, extended: bool, pressed: bool) -> INPUT {

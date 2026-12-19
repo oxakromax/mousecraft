@@ -122,22 +122,7 @@ impl State {
         }
     }
 
-    /// A physical event from the mouse hook.
-    fn on_input(&self, event: InputEvent) -> Disposition {
-        // Read before `Hooks` runs: during the callback the system has not applied
-        // this event yet (documented for the keyboard hook: "the callback function
-        // is called before the asynchronous state of the key is updated"), so "down"
-        // means it saw the press. A button our own output holds says nothing.
-        let os_down = match event {
-            InputEvent::ButtonUp(button) => {
-                !self.shared.output_holds(button)
-                    && match button {
-                        Button::Key(key) => map::key_is_down(key),
-                        _ => map::button_is_down(button),
-                    }
-            }
-            _ => false,
-        };
+    fn route(&self, event: InputEvent, os_down: bool) -> Disposition {
         let mut locked = self.hooks_within(LOCK_WAIT);
         let core = locked.as_mut().map(|locked| locked as &mut dyn Core);
         let disposition = self.router.borrow_mut().handle(event, core, os_down);
@@ -147,12 +132,30 @@ impl State {
         disposition
     }
 
+    /// A physical event from the mouse hook.
+    fn on_input(&self, event: InputEvent) -> Disposition {
+        // Read before `Hooks` runs: during the callback the system has not applied
+        // this event yet (documented for the keyboard hook: "the callback function
+        // is called before the asynchronous state of the key is updated"), so "down"
+        // means it saw the press. A button our own output holds says nothing.
+        let os_down = match event {
+            InputEvent::ButtonUp(button) if !button.is_key() => {
+                !self.shared.output_holds(button) && map::button_is_down(button)
+            }
+            _ => false,
+        };
+        self.route(event, os_down)
+    }
+
     /// A physical event from the keyboard hook.
     fn on_key(&self, vk: u16, extended: bool, scan_code: u32, up: bool) -> Disposition {
         let action = self.keys.borrow_mut().event(vk, extended, scan_code, up);
         match action {
             KeyAction::Press(key) => self.on_input(InputEvent::ButtonDown(Button::Key(key))),
-            KeyAction::Release(key) => self.on_input(InputEvent::ButtonUp(Button::Key(key))),
+            KeyAction::Release(key) => {
+                let os_down = !self.shared.output_holds(Button::Key(key)) && map::key_is_down(vk);
+                self.route(InputEvent::ButtonUp(Button::Key(key)), os_down)
+            }
             // Autorepeats never reach the engine; swallow them only if the press
             // was consumed.
             KeyAction::Repeat(key) => self.router.borrow_mut().repeat(Button::Key(key)),

@@ -1033,3 +1033,43 @@ fn fake_shift_events_with_scan_bit_200_are_ignored() {
     assert_eq!(keys::decode(0xA0, false, 0x22A), None);
     assert_eq!(keys::decode(0xA0, false, 0x236), None);
 }
+
+#[test]
+fn punctuation_keys_follow_us_positions_by_scan_code() {
+    use mousecraft_core::Key::*;
+    let rows = [
+        (0x0C, 0xBD, Minus),
+        (0x0D, 0xBB, Equal),
+        (0x1A, 0xDB, LeftBracket),
+        (0x1B, 0xDD, RightBracket),
+        (0x2B, 0xDC, Backslash),
+        (0x27, 0xBA, Semicolon),
+        (0x28, 0xDE, Apostrophe),
+        (0x29, 0xC0, Grave),
+        (0x33, 0xBC, Comma),
+        (0x34, 0xBE, Period),
+        (0x35, 0xBF, Slash),
+    ];
+    for (scan, vk, key) in rows {
+        assert_eq!(
+            keys::decode(vk, false, scan),
+            Some(key),
+            "US scan {scan:#x}"
+        );
+        assert_eq!(keys::decode(vk, false, 0), Some(key), "fallback vk {vk:#x}");
+    }
+    // Spanish: the key right of L (n-tilde) is scan 0x27 with VK_OEM_3.
+    assert_eq!(keys::decode(0xC0, false, 0x27), Some(Semicolon));
+    assert_ne!(
+        keys::decode(0xC0, false, 0x27),
+        Some(Grave),
+        "n-tilde fired key_grave"
+    );
+    // German row: o-umlaut/right of L is 0x27, the grave position is 0x29 with VK_OEM_5.
+    assert_eq!(keys::decode(0xC0, false, 0x27), Some(Semicolon));
+    assert_eq!(keys::decode(0xDC, false, 0x29), Some(Grave));
+    assert_eq!(keys::decode(0xDB, false, 0x2B), Some(Backslash));
+    assert_eq!(keys::decode(0xC0, false, 0x28), Some(Apostrophe));
+    // Keypad slash (extended) is not the main Slash key.
+    assert_eq!(keys::decode(0xBF, true, 0x35), None);
+}
