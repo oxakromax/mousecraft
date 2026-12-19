@@ -21,6 +21,8 @@ enum Pending {
 pub(super) struct Router {
     /// Down was consumed and Up has not been seen.
     consumed: BTreeSet<Button>,
+    /// Down passed and was fed to `Hooks`; the engine counts it as physically held.
+    passed: BTreeSet<Button>,
     /// Down passed without `Hooks` knowing.
     unfed: BTreeSet<Button>,
     /// Released on the engine's behalf; the physical Up is still to come.
@@ -109,9 +111,14 @@ impl Router {
         match event {
             InputEvent::ButtonDown(button) if disposition == Disposition::Consume => {
                 self.consumed.insert(button);
+                self.passed.remove(&button);
             }
-            InputEvent::ButtonDown(button) | InputEvent::ButtonUp(button) => {
+            InputEvent::ButtonDown(button) => {
+                self.passed.insert(button);
+            }
+            InputEvent::ButtonUp(button) => {
                 self.consumed.remove(&button);
+                self.passed.remove(&button);
             }
             InputEvent::Wheel { .. } => {}
         }
@@ -134,10 +141,16 @@ impl Router {
         self.pending.push_back(Pending::App(info));
     }
 
-    /// Release every consumed button: the physical releases may never reach us.
+    /// Release every consumed button and every passed press the engine counted as
+    /// physically held: the physical releases may never reach us. Consumed buttons
+    /// swallow their late Up; passed ones do not, since the OS saw that press.
     pub fn release_all(&mut self) {
         for button in std::mem::take(&mut self.consumed) {
             self.released.insert(button);
+            self.pending
+                .push_back(Pending::Input(InputEvent::ButtonUp(button)));
+        }
+        for button in std::mem::take(&mut self.passed) {
             self.pending
                 .push_back(Pending::Input(InputEvent::ButtonUp(button)));
         }

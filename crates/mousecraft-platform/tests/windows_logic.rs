@@ -59,6 +59,139 @@ fn busy(router: &mut Router, event: InputEvent) -> Disposition {
     router.handle(event, None, false)
 }
 
+/// The real engine, recording the output events it returns.
+struct RealCore {
+    engine: mousecraft_core::Engine,
+    out: Vec<OutputEvent>,
+}
+
+impl RealCore {
+    fn new(config: mousecraft_core::Config) -> Self {
+        Self {
+            engine: mousecraft_core::Engine::new(config),
+            out: Vec::new(),
+        }
+    }
+
+    fn take(&mut self) -> Vec<OutputEvent> {
+        std::mem::take(&mut self.out)
+    }
+}
+
+impl Core for RealCore {
+    fn input(&mut self, event: InputEvent) -> Disposition {
+        let output = self.engine.handle(event, mousecraft_core::Timestamp(0));
+        self.out.extend(output.events);
+        output.disposition
+    }
+
+    fn app(&mut self, info: AppInfo) {
+        self.out.extend(
+            self.engine
+                .set_active_app(&info, mousecraft_core::Timestamp(0)),
+        );
+    }
+}
+
+#[test]
+fn a_lost_up_of_a_passed_press_is_released_on_the_engines_behalf() {
+    use mousecraft_core::Action;
+    let mut config = mousecraft_core::Config::default();
+    config.profiles[0].layers[0].bindings.insert(
+        BACK,
+        Action::Button {
+            button: Button::Left,
+        },
+    );
+    config.validate().unwrap();
+    let mut core = RealCore::new(config);
+    let mut router = Router::default();
+
+    // Left is unbound: it passes and is fed to the engine as a physical hold.
+    assert_eq!(
+        router.handle(ButtonDown(Button::Left), Some(&mut core), false),
+        Pass
+    );
+    assert_eq!(core.take(), []);
+    // Its Up is lost. release_all clears the hold on the engine's behalf...
+    router.release_all();
+    router.drain(&mut core);
+    assert_eq!(core.take(), []);
+
+    // ...and Back = Left works again.
+    for _ in 0..3 {
+        assert_eq!(
+            router.handle(ButtonDown(BACK), Some(&mut core), false),
+            Consume
+        );
+        assert_eq!(
+            router.handle(ButtonUp(BACK), Some(&mut core), false),
+            Consume
+        );
+    }
+    let left_down = OutputEvent::Button {
+        button: Button::Left,
+        pressed: true,
+    };
+    let left_up = OutputEvent::Button {
+        button: Button::Left,
+        pressed: false,
+    };
+    assert_eq!(
+        core.take(),
+        [
+            left_down.clone(),
+            left_up.clone(),
+            left_down.clone(),
+            left_up.clone(),
+            left_down,
+            left_up
+        ]
+    );
+    // A late physical Up still passes.
+    assert_eq!(
+        router.handle(ButtonUp(Button::Left), Some(&mut core), false),
+        Pass
+    );
+}
+
+#[test]
+fn a_lost_up_of_a_passed_key_trigger_is_released_on_the_engines_behalf() {
+    use mousecraft_core::Action;
+    let trigger = Button::Key(Key::F13);
+    let mut core = RealCore::new(mousecraft_core::Config::default());
+    let mut router = Router::default();
+
+    assert_eq!(
+        router.handle(ButtonDown(trigger), Some(&mut core), false),
+        Pass
+    );
+    // Its Up is lost; release_all feeds it to the engine, so a binding added
+    // afterwards is not silenced by a stale physical hold.
+    router.release_all();
+    router.drain(&mut core);
+    let mut config = mousecraft_core::Config::default();
+    config.profiles[0].layers[0]
+        .bindings
+        .insert(trigger, Action::Disabled);
+    config.validate().unwrap();
+    core.engine
+        .set_config(config, mousecraft_core::Timestamp(0));
+    assert_eq!(
+        router.handle(ButtonDown(trigger), Some(&mut core), false),
+        Consume
+    );
+    assert_eq!(
+        router.handle(ButtonUp(trigger), Some(&mut core), false),
+        Consume
+    );
+    // A late physical Up still passes.
+    assert_eq!(
+        router.handle(ButtonUp(trigger), Some(&mut core), false),
+        Pass
+    );
+}
+
 #[test]
 fn a_release_while_busy_reaches_the_engine_later() {
     let (mut router, mut engine) = Default::default();
