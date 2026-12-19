@@ -23,7 +23,7 @@ use buttons::{Core, Router};
 use health::{Fault, Focus, Health, Recovery, Sample};
 use keys::{KeyAction, Keys};
 use mousecraft_core::{AppInfo, Button, Disposition, InputEvent, Key, OutputEvent, WheelAxis};
-use output::{Injector, Message, Origin, Os, coalesce, is_late, serve};
+use output::{Batch, Injector, Message, Origin, Os, coalesce, is_late, serve};
 
 use Disposition::{Consume, Pass};
 use InputEvent::{ButtonDown, ButtonUp};
@@ -1406,4 +1406,109 @@ fn a_passed_physical_up_clears_the_output_hold() {
     w.down.insert(Button::Left);
     w.input(ButtonUp(Button::Left));
     assert!(w.down.is_empty(), "Left stays down");
+}
+
+#[test]
+fn keys_reset_forgets_held_physical_keys() {
+    let mut keys = Keys::default();
+    assert_eq!(
+        keys.event(0x7C, false, 0, false, false),
+        KeyAction::Press(Key::F13)
+    );
+    keys.reset();
+    assert_eq!(
+        keys.event(0x7C, false, 0, false, false),
+        KeyAction::Press(Key::F13),
+        "a reset key still repeated"
+    );
+}
+
+#[test]
+fn right_ctrl_is_decoded() {
+    assert_eq!(keys::decode(0xA3, true, 0x1D), Some(Key::Ctrl));
+}
+
+#[test]
+fn a_passed_press_is_forgotten_when_its_up_passes() {
+    let (mut router, mut engine) = (Router::default(), Engine::default());
+    assert_eq!(
+        free(&mut router, &mut engine, ButtonDown(Button::Left)),
+        Pass
+    );
+    assert_eq!(free(&mut router, &mut engine, ButtonUp(Button::Left)), Pass);
+    engine.take();
+    router.release_all();
+    router.drain(&mut engine);
+    assert_eq!(engine.take(), [], "a stale passed press sent a late Up");
+}
+
+struct Flip {
+    calls: Vec<InputEvent>,
+}
+
+impl Core for Flip {
+    fn input(&mut self, event: InputEvent) -> Disposition {
+        self.calls.push(event);
+        if matches!(event, ButtonDown(Button::Left)) {
+            let downs = self
+                .calls
+                .iter()
+                .filter(|e| matches!(e, ButtonDown(Button::Left)))
+                .count();
+            if downs == 1 { Pass } else { Consume }
+        } else {
+            Consume
+        }
+    }
+
+    fn app(&mut self, _: AppInfo) {}
+}
+
+#[test]
+fn a_consumed_press_replaces_a_previous_passed_press() {
+    let mut router = Router::default();
+    let mut flip = Flip { calls: Vec::new() };
+    assert_eq!(
+        router.handle(ButtonDown(Button::Left), Some(&mut flip), false),
+        Pass
+    );
+    assert_eq!(
+        router.handle(ButtonDown(Button::Left), Some(&mut flip), false),
+        Consume
+    );
+    flip.calls.clear();
+    router.release_all();
+    router.drain(&mut flip);
+    assert_eq!(
+        flip.calls,
+        [ButtonUp(Button::Left)],
+        "the consumed press was released twice"
+    );
+}
+
+fn serve_tick(due: Instant) -> Vec<OutputEvent> {
+    let (report, sent) = mpsc::channel();
+    let (messages, inbox) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        let system = System {
+            report: Some(report),
+            ..System::default()
+        };
+        let mut injector = Injector::new(system);
+        serve(&inbox, &mut injector);
+    });
+    messages
+        .send(Message::Events(Batch::tick(vec![wheel(600); 60], due)))
+        .unwrap();
+    messages.send(Message::Stop).unwrap();
+    thread.join().unwrap();
+    sent.try_iter().collect()
+}
+
+#[test]
+fn serve_caps_a_late_tick_batch_and_not_an_on_time_one() {
+    let late = serve_tick(Instant::now() - Duration::from_millis(150));
+    assert_eq!(late, [wheel(1_200)]);
+    let on_time = serve_tick(Instant::now());
+    assert_eq!(on_time, [wheel(32_760), wheel(3_240)]);
 }

@@ -13,7 +13,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use mousecraft_core::{
-    AppInfo, Button, Disposition, InputEvent, OutputEvent, Timestamp, WheelAxis,
+    AppInfo, Button, Disposition, InputEvent, Key, OutputEvent, Timestamp, WheelAxis,
 };
 use mousecraft_platform::windows::MOUSECRAFT_SIGNATURE;
 use mousecraft_platform::{Control, DeviceDescriptor, Hooks, run};
@@ -36,6 +36,9 @@ struct Fake {
     titles: Vec<String>,
     /// Take longer than the hook timeout over the next press.
     stall_press: bool,
+    /// Whether the backend should keep the keyboard hook installed.
+    want_keys: bool,
+    stop_macros_calls: usize,
 }
 
 impl Hooks for Fake {
@@ -63,11 +66,12 @@ impl Hooks for Fake {
             }
             _ => {}
         }
-        // Middle is the button the engine leaves to the applications.
+        // Middle and F14 are left to the applications; F13 is a bound trigger.
         let disposition = match event {
-            InputEvent::ButtonDown(Button::Middle) | InputEvent::ButtonUp(Button::Middle) => {
-                Disposition::Pass
-            }
+            InputEvent::ButtonDown(Button::Middle)
+            | InputEvent::ButtonUp(Button::Middle)
+            | InputEvent::ButtonDown(Button::Key(Key::F14))
+            | InputEvent::ButtonUp(Button::Key(Key::F14)) => Disposition::Pass,
             _ => Disposition::Consume,
         };
         (disposition, output)
@@ -93,11 +97,15 @@ impl Hooks for Fake {
     }
 
     fn wants_keys(&self) -> bool {
-        false
+        self.want_keys
     }
 
     fn stop_macros(&mut self, _now: Timestamp) -> Vec<OutputEvent> {
-        Vec::new()
+        self.stop_macros_calls += 1;
+        vec![OutputEvent::Button {
+            button: Button::Left,
+            pressed: false,
+        }]
     }
 }
 
@@ -143,6 +151,71 @@ fn start_observer(procedure: HOOKPROC) {
         installed.recv().unwrap(),
         "cannot install the observer hook"
     );
+}
+
+type KeyLog = Mutex<Vec<(u32, u32)>>;
+
+/// What a keyboard hook behind the backend sees: (message, virtual key).
+static PASSED_KEYS: KeyLog = Mutex::new(Vec::new());
+
+unsafe extern "system" fn observe_keys_behind(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if code == HC_ACTION as i32 {
+            // SAFETY: for HC_ACTION, `lparam` points to a KBDLLHOOKSTRUCT.
+            let data = &*(lparam as *const KBDLLHOOKSTRUCT);
+            PASSED_KEYS
+                .lock()
+                .unwrap()
+                .push((wparam as u32, data.vkCode));
+        }
+        CallNextHookEx(null_mut(), code, wparam, lparam)
+    }
+}
+
+fn start_keyboard_observer(procedure: HOOKPROC) {
+    let (ready, installed) = mpsc::channel();
+    thread::spawn(move || unsafe {
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, procedure, GetModuleHandleW(null()), 0);
+        ready.send(!hook.is_null()).unwrap();
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {}
+    });
+    assert!(
+        installed.recv().unwrap(),
+        "cannot install the observer keyboard hook"
+    );
+}
+
+fn passed_keys(vk: VIRTUAL_KEY) -> Vec<u32> {
+    PASSED_KEYS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, key)| *key == u32::from(vk))
+        .map(|(message, _)| *message)
+        .collect()
+}
+
+fn send_key(vk: VIRTUAL_KEY, scan: u16, up: bool) {
+    let flags = if up { KEYEVENTF_KEYUP } else { 0 };
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+    assert_eq!(sent, 1, "{}", std::io::Error::last_os_error());
 }
 
 /// Events from somebody else that reached the applications.
@@ -222,14 +295,42 @@ fn consumed_buttons(fake: &Mutex<Fake>) {
     let take_input_away: [&dyn Fn(); 2] = [&lock, &desktop_switch];
     for take_away in take_input_away {
         PASSED.lock().unwrap().clear();
+        SEEN.lock().unwrap().clear();
         xbutton(true, XBUTTON1);
         wait_for("press", || !fake.lock().unwrap().inputs.is_empty());
+        let calls = fake.lock().unwrap().stop_macros_calls;
         take_away();
+        wait_for("stop_macros call", || {
+            fake.lock().unwrap().stop_macros_calls == calls + 1
+        });
         expect_inputs(fake, &[down, up]);
+        wait_for("stop_macros release", || own().contains(&(WM_LBUTTONUP, 0)));
         xbutton(false, XBUTTON1);
         expect_inputs(fake, &[]);
         assert_eq!(passed(), []);
     }
+
+    // Lock busy when input is taken away: stop_macros and the releases wait for
+    // the event loop to pick them up.
+    PASSED.lock().unwrap().clear();
+    SEEN.lock().unwrap().clear();
+    xbutton(true, XBUTTON1);
+    wait_for("press", || !fake.lock().unwrap().inputs.is_empty());
+    let calls = fake.lock().unwrap().stop_macros_calls;
+    {
+        let _busy = fake.lock().unwrap();
+        lock();
+    }
+    wait_for("deferred stop_macros call", || {
+        fake.lock().unwrap().stop_macros_calls == calls + 1
+    });
+    wait_for("deferred stop_macros release", || {
+        own().contains(&(WM_LBUTTONUP, 0))
+    });
+    expect_inputs(fake, &[down, up]);
+    xbutton(false, XBUTTON1);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(std::mem::take(&mut fake.lock().unwrap().inputs), []);
 
     // A stalled hook thread: the hook is reinstalled and buttons are released.
     let wheel = |delta| InputEvent::Wheel {
@@ -375,6 +476,92 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// The keyboard hook follows `wants_keys`: bound F13 is consumed (repeats too),
+/// unbound F14 passes, and removing the hook lets F13 pass. Every wait is bounded.
+fn keyboard_hook(fake: &Mutex<Fake>, control: &Arc<dyn Control>) {
+    fake.lock().unwrap().want_keys = true;
+    control.refresh_devices();
+    let mut installed = false;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        fake.lock().unwrap().inputs.clear();
+        send_key(VK_F13, 0x64, false);
+        send_key(VK_F13, 0x64, true);
+        thread::sleep(Duration::from_millis(30));
+        if fake.lock().unwrap().inputs.len() >= 2 {
+            installed = true;
+            break;
+        }
+    }
+    assert!(installed, "the keyboard hook did not install");
+
+    fake.lock().unwrap().inputs.clear();
+    PASSED_KEYS.lock().unwrap().clear();
+    send_key(VK_F13, 0x64, false);
+    send_key(VK_F13, 0x64, false);
+    send_key(VK_F13, 0x64, true);
+    wait_for("F13 inputs", || fake.lock().unwrap().inputs.len() >= 2);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        std::mem::take(&mut fake.lock().unwrap().inputs),
+        [
+            InputEvent::ButtonDown(Button::Key(Key::F13)),
+            InputEvent::ButtonUp(Button::Key(Key::F13)),
+        ]
+    );
+    assert_eq!(
+        passed_keys(VK_F13),
+        [],
+        "consumed F13 reached the application"
+    );
+
+    fake.lock().unwrap().inputs.clear();
+    PASSED_KEYS.lock().unwrap().clear();
+    send_key(VK_F14, 0x65, false);
+    send_key(VK_F14, 0x65, true);
+    wait_for("F14 inputs", || fake.lock().unwrap().inputs.len() >= 2);
+    wait_for("F14 passed", || passed_keys(VK_F14).len() >= 2);
+    assert_eq!(
+        std::mem::take(&mut fake.lock().unwrap().inputs),
+        [
+            InputEvent::ButtonDown(Button::Key(Key::F14)),
+            InputEvent::ButtonUp(Button::Key(Key::F14)),
+        ]
+    );
+    assert_eq!(passed_keys(VK_F14), [WM_KEYDOWN, WM_KEYUP]);
+
+    fake.lock().unwrap().want_keys = false;
+    control.refresh_devices();
+    let mut removed = false;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        PASSED_KEYS.lock().unwrap().clear();
+        send_key(VK_F13, 0x64, false);
+        send_key(VK_F13, 0x64, true);
+        thread::sleep(Duration::from_millis(30));
+        if passed_keys(VK_F13).len() >= 2 {
+            removed = true;
+            break;
+        }
+    }
+    assert!(removed, "the keyboard hook was not removed");
+
+    fake.lock().unwrap().inputs.clear();
+    PASSED_KEYS.lock().unwrap().clear();
+    send_key(VK_F13, 0x64, false);
+    send_key(VK_F13, 0x64, true);
+    wait_for("F13 passed after removal", || {
+        passed_keys(VK_F13).len() >= 2
+    });
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        fake.lock().unwrap().inputs,
+        [],
+        "F13 still reached the hooks after removal"
+    );
+    assert_eq!(passed_keys(VK_F13), [WM_KEYDOWN, WM_KEYUP]);
+}
+
 #[test]
 #[ignore = "injects input into the desktop session"]
 fn hook_inject_timer_and_shutdown() {
@@ -382,6 +569,7 @@ fn hook_inject_timer_and_shutdown() {
     let (ready, control) = mpsc::channel::<Arc<dyn Control>>();
     let hooks: Arc<Mutex<dyn Hooks>> = fake.clone();
     start_observer(Some(observe_behind));
+    start_keyboard_observer(Some(observe_keys_behind));
     swapped_buttons();
     let backend =
         thread::spawn(move || run(hooks, Box::new(move |control| ready.send(control).unwrap())));
@@ -514,6 +702,8 @@ fn hook_inject_timer_and_shutdown() {
     }
     control.wake();
     wait_for("wake", || fake.lock().unwrap().ticks.len() > count);
+
+    keyboard_hook(&fake, &control);
 
     // Whatever injected output still holds down is released on shutdown, including
     // output queued right before it.
