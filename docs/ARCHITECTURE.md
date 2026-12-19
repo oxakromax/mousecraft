@@ -112,8 +112,9 @@ CLI: `mousecraftd` (run), `mousecraftd --check-config [path]`, `mousecraftd --ve
 - **Release.** A button or key is released on the source device's clone if that clone holds
   it, otherwise on the clone that does. When the logind session becomes inactive the queue is
   drained, every macro is stopped (`Hooks::stop_macros`) and everything held is released before
-  ungrabbing. A grabbed device that disappears also stops every macro. After `SYN_DROPPED` the key
-  state is read again and the lost releases are fed to the engine.
+  ungrabbing. When `LockedHint` becomes true, every macro is stopped and its releases are drained
+  while devices stay grabbed. A grabbed device that disappears also stops every macro. After
+  `SYN_DROPPED` the key state is read again and the lost releases are fed to the engine.
 - **Wheel.** A hi-res wheel sends both `REL_WHEEL_HI_RES` and `REL_WHEEL`; feed the
   engine the hi-res value and drop the matching low-res event when consumed. Output:
   write `REL_WHEEL_HI_RES = delta` and, per axis, accumulate and write `REL_WHEEL = ±1`

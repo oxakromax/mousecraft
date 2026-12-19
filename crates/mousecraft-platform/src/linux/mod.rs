@@ -110,6 +110,7 @@ struct SharedState {
     shutdown: bool,
     pending_kwin_state: Option<(bool, Option<String>)>,
     pending_session_active: Option<bool>,
+    pending_session_locked: Option<bool>,
     pending_logind_warning: Option<String>,
     status: BackendStatus,
     devices: Vec<DeviceDescriptor>,
@@ -208,6 +209,11 @@ struct SharedLogindSink {
 impl logind::LogindSink for SharedLogindSink {
     fn session_active(&self, active: bool) {
         lock_state(&self.shared).pending_session_active = Some(active);
+        self.shared.wake();
+    }
+
+    fn session_locked(&self, locked: bool) {
+        lock_state(&self.shared).pending_session_locked = Some(locked);
         self.shared.wake();
     }
 
@@ -332,6 +338,7 @@ struct Backend {
     kwin_warning: Option<String>,
     logind_warning: Option<String>,
     session_active: bool,
+    session_locked: bool,
     /// `Hooks::wants_keys` as of the last reconcile, so keys cost no lock without it.
     wants_keys: bool,
     kwin: Option<kwin::KWinBridge>,
@@ -514,6 +521,7 @@ impl Backend {
             kwin_warning: None,
             logind_warning: None,
             session_active: true,
+            session_locked: false,
             wants_keys: false,
             kwin: None,
             logind: None,
@@ -1047,6 +1055,16 @@ impl Backend {
         self.publish_warnings();
     }
 
+    fn set_session_locked(&mut self, locked: bool) {
+        if locked == self.session_locked {
+            return;
+        }
+        self.session_locked = locked;
+        if locked {
+            self.stop_macros();
+        }
+    }
+
     fn event_loop(&mut self) -> Result<(), PlatformError> {
         let mut events: Vec<epoll::Event> = Vec::with_capacity(32);
         loop {
@@ -1088,7 +1106,7 @@ impl Backend {
     /// Drain commands queued by [`Control`] and D-Bus/logind callbacks, then run due
     /// timers. Returns true on shutdown.
     fn handle_shared_actions(&mut self) -> bool {
-        let (active, refresh, reread, shutdown, kwin_state, session, logind_warning) = {
+        let (active, refresh, reread, shutdown, kwin_state, session, locked, logind_warning) = {
             let mut state = lock_state(&self.shared);
             (
                 std::mem::take(&mut state.pending_active),
@@ -1097,6 +1115,7 @@ impl Backend {
                 state.shutdown,
                 state.pending_kwin_state.take(),
                 state.pending_session_active.take(),
+                state.pending_session_locked.take(),
                 state.pending_logind_warning.take(),
             )
         };
@@ -1115,6 +1134,9 @@ impl Backend {
         }
         if let Some(active) = session {
             self.set_session_active(active);
+        }
+        if let Some(locked) = locked {
+            self.set_session_locked(locked);
         }
         if shutdown {
             return true;

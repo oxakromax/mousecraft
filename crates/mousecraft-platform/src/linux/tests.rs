@@ -1,5 +1,7 @@
 //! Loop decisions, exercised with fake devices.
 
+mod lock;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;

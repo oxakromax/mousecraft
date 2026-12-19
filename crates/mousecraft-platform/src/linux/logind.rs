@@ -1,5 +1,5 @@
-//! Watches the logind session's `Active` property so input can be released while
-//! the session is switched away.
+//! Watches the logind session's `Active` and `LockedHint` properties so input can be
+//! released while the session is switched away and macros stop when it locks.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,7 @@ const DBUS_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) trait LogindSink: Send + Sync {
     fn session_active(&self, active: bool);
+    fn session_locked(&self, locked: bool);
     /// Session watching is unavailable.
     fn warning(&self, message: String);
 }
@@ -127,6 +128,39 @@ fn get_active(conn: &Connection, path: &str) -> Option<bool> {
     proxy.get_property::<bool>("Active").ok()
 }
 
+fn get_locked(conn: &Connection, path: &str) -> Option<bool> {
+    let proxy =
+        zbus::blocking::Proxy::new(conn, LOGIND_BUS_NAME, path, LOGIND_SESSION_IFACE).ok()?;
+    proxy.get_property::<bool>("LockedHint").ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SessionChanges {
+    pub(crate) active: Option<bool>,
+    pub(crate) locked: Option<bool>,
+}
+
+pub(crate) fn parse_changes(changed: &HashMap<String, OwnedValue>) -> SessionChanges {
+    let active = changed
+        .get("Active")
+        .and_then(|value| bool::try_from(value).ok());
+    let locked = changed
+        .get("LockedHint")
+        .map(|value| bool::try_from(value).ok().unwrap_or(false));
+    SessionChanges { active, locked }
+}
+
+impl SessionChanges {
+    pub(crate) fn report(&self, sink: &dyn LogindSink) {
+        if let Some(active) = self.active {
+            sink.session_active(active);
+        }
+        if let Some(locked) = self.locked {
+            sink.session_locked(locked);
+        }
+    }
+}
+
 fn watch_thread(core: Arc<LogindCore>) {
     if watch_session(&core).is_none() && !core.stopped() {
         core.sink.warning(
@@ -136,7 +170,7 @@ fn watch_thread(core: Arc<LogindCore>) {
     }
 }
 
-/// Report `Active` changes until the connection closes. `None` if it cannot start.
+/// Report `Active` and `LockedHint` changes until the connection closes. `None` if it cannot start.
 fn watch_session(core: &LogindCore) -> Option<()> {
     let conn = system_connection().ok()?;
     core.connections
@@ -159,6 +193,8 @@ fn watch_session(core: &LogindCore) -> Option<()> {
     if let Some(active) = get_active(&conn, &path) {
         core.sink.session_active(active);
     }
+    core.sink
+        .session_locked(get_locked(&conn, &path).unwrap_or(false));
 
     while !core.stopped() {
         let Some(message) = changes.next() else {
@@ -174,11 +210,7 @@ fn watch_session(core: &LogindCore) -> Option<()> {
         if interface != LOGIND_SESSION_IFACE {
             continue;
         }
-        if let Some(value) = changed.get("Active")
-            && let Ok(active) = bool::try_from(value)
-        {
-            core.sink.session_active(active);
-        }
+        parse_changes(&changed).report(core.sink.as_ref());
     }
     Some(())
 }
