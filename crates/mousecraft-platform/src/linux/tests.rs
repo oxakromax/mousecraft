@@ -10,6 +10,8 @@ use mousecraft_core::{AppInfo, Button, Key};
 use super::translate::{DeviceTraits, EXTRA_BUTTONS};
 use super::*;
 
+mod routing;
+
 type Frames = Rc<RefCell<Vec<Vec<InputEvent>>>>;
 type InputFn = Box<dyn FnMut(McInput) -> (Disposition, Vec<OutputEvent>) + Send>;
 type TickFn = Box<dyn FnMut(Timestamp) -> Vec<OutputEvent> + Send>;
@@ -508,7 +510,7 @@ fn background_output_follows_the_last_device_that_acted() {
         _ => (Disposition::Pass, Vec::new()),
     });
     rig.frame(1, &[key(KeyCode::BTN_SIDE, 1)]);
-    // A passed click without outputs is not an action.
+    // A passed click is an action too.
     rig.frame(0, &[key(KeyCode::BTN_LEFT, 1)]);
     {
         let mut state = rig.state.lock().unwrap();
@@ -523,9 +525,13 @@ fn background_output_follows_the_last_device_that_acted() {
     rig.backend.read_deadline();
     rig.backend.run_timers();
     assert_eq!(
-        rig.clone_frames(2),
-        vec![vec![rel(RelativeAxisCode::REL_WHEEL_HI_RES, 60)]]
+        rig.clone_frames(1),
+        vec![
+            vec![key(KeyCode::BTN_LEFT, 1)],
+            vec![rel(RelativeAxisCode::REL_WHEEL_HI_RES, 60)]
+        ]
     );
+    assert!(rig.clone_frames(2).is_empty());
 }
 
 #[test]

@@ -64,7 +64,19 @@ impl OutputRouter {
 
     /// Route one engine output. `Spawn` is handled by the backend and yields no
     /// event here. `explicit` is the source device for `on_input` outputs.
+    #[cfg(test)]
     pub fn route(&mut self, output: OutputEvent, explicit: Option<u64>) -> Vec<RoutedEvent> {
+        self.route_with_holder(output, explicit, None)
+    }
+
+    /// Like [`Self::route`]; `clone_holder` is the clone that really holds the
+    /// button down, used only for a release with no recorded holder.
+    pub fn route_with_holder(
+        &mut self,
+        output: OutputEvent,
+        explicit: Option<u64>,
+        clone_holder: Option<u64>,
+    ) -> Vec<RoutedEvent> {
         match output {
             OutputEvent::Button { button, pressed } => {
                 let Some(code) = button_to_evdev(button) else {
@@ -88,7 +100,8 @@ impl OutputRouter {
                             .unwrap_or(0);
                         (index < holders.len()).then(|| holders.remove(index))
                     });
-                    held.or_else(|| self.default_device(explicit))
+                    held.or(clone_holder)
+                        .or_else(|| self.default_device(explicit))
                 };
                 let Some(device) = device else {
                     return Vec::new();
