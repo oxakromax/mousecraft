@@ -14,7 +14,7 @@ mod spawn;
 mod tests;
 mod translate;
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io;
 use std::mem::MaybeUninit;
@@ -25,7 +25,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use evdev::{EventType, InputEvent, SynchronizationCode};
-use mousecraft_core::{Disposition, InputEvent as McInput, OutputEvent, Timestamp, WheelAxis};
+use mousecraft_core::{
+    Button, Disposition, InputEvent as McInput, Key, OutputEvent, Timestamp, WheelAxis,
+};
 use rustix::buffer::spare_capacity;
 use rustix::event::{EventfdFlags, epoll, eventfd};
 use rustix::fs::inotify;
@@ -42,6 +44,7 @@ use output::{OutputFramer, OutputRouter, OutputTarget, RoutedEvent};
 use translate::{
     Backoff, Eligibility, FrameSplitter, WheelRole, button_from_evdev, classic_wheel_delta,
     classify_wheel_events, device_eligibility, hi_res_rel, is_own_virtual_name, is_syn_report,
+    key_from_evdev,
 };
 
 const INPUT_DIR: &str = "/dev/input";
@@ -269,6 +272,11 @@ struct GrabbedDevice {
     /// Key codes the source has down, as far as we processed them.
     down: BTreeSet<u16>,
     source_hi: [bool; 2],
+    /// Key codes whose press went to the engine as a key trigger, and what became of
+    /// it. Their release and autorepeat follow the press, whatever `wants_keys` says.
+    triggers: BTreeMap<u16, (Key, Disposition)>,
+    /// A key node that is no longer wanted: ungrab once its keys are up.
+    retiring: bool,
 }
 
 struct PendingGrab {
@@ -324,6 +332,8 @@ struct Backend {
     kwin_warning: Option<String>,
     logind_warning: Option<String>,
     session_active: bool,
+    /// `Hooks::wants_keys` as of the last reconcile, so keys cost no lock without it.
+    wants_keys: bool,
     kwin: Option<kwin::KWinBridge>,
     logind: Option<logind::LogindWatcher>,
 }
@@ -438,11 +448,17 @@ fn wait_events(wait: impl FnMut() -> rustix::io::Result<usize>) -> rustix::io::R
     retry_on_intr(wait)
 }
 
-/// Whether any of `codes` is a pointer button.
-fn pointer_button_down(source: &dyn Source) -> bool {
+/// Whether these held codes delay a grab: any key of a key node, else a pointer button.
+fn blocks_grab(codes: &[u16], key_node: bool) -> bool {
+    codes
+        .iter()
+        .any(|c| key_node || button_from_evdev(*c).is_some())
+}
+
+fn held_down(source: &dyn Source, key_node: bool) -> bool {
     source
         .keys_down()
-        .is_ok_and(|codes| codes.into_iter().any(|c| button_from_evdev(c).is_some()))
+        .is_ok_and(|codes| blocks_grab(&codes, key_node))
 }
 
 /// Read and discard what is queued on a device.
@@ -498,13 +514,19 @@ impl Backend {
             kwin_warning: None,
             logind_warning: None,
             session_active: true,
+            wants_keys: false,
             kwin: None,
             logind: None,
         })
     }
 
+    /// The clone that takes outputs nothing else claims: a mouse before a key node.
     fn primary_id(&self) -> Option<u64> {
-        self.devices.first().map(|d| d.id)
+        self.devices
+            .iter()
+            .find(|d| !d.desc.is_key_node)
+            .or_else(|| self.devices.first())
+            .map(|d| d.id)
     }
 
     fn device_index(&self, id: u64) -> Option<usize> {
@@ -534,8 +556,13 @@ impl Backend {
         let mut failed: Vec<&FailedGrab> = self.failed.values().collect();
         failed.sort_by(|a, b| a.path.cmp(&b.path));
         let pending = self.pending_grabs.iter().filter(|p| p.warned).map(|p| {
+            let held = if p.desc.is_key_node {
+                "keys"
+            } else {
+                "buttons"
+            };
             format!(
-                "{} is not grabbed yet: waiting for its buttons to be released",
+                "{} is not grabbed yet: waiting for its {held} to be released",
                 p.desc.name
             )
         });
@@ -571,7 +598,12 @@ impl Backend {
     fn reconcile(&mut self, batch: &InotifyBatch) {
         self.ensure_keyboard();
         self.device_warnings.clear();
-        let candidates = self.host.enumerate();
+        let mut candidates = self.host.enumerate();
+        for c in &mut candidates {
+            c.desc.is_key_node =
+                !c.is_virtual && device_eligibility(c.traits) == Eligibility::KeyNode;
+        }
+        self.wants_keys = lock_hooks(&self.hooks).wants_keys();
         let allow_virtual = self.allow_virtual;
         let usable =
             |c: &Candidate| !is_own_virtual_name(&c.desc.name) && (allow_virtual || !c.is_virtual);
@@ -602,6 +634,11 @@ impl Backend {
             }
             match device_eligibility(candidate.traits) {
                 Eligibility::Eligible => wanted.push(candidate.clone()),
+                // Never a virtual one, so not listed above means not a key node.
+                Eligibility::KeyNode if candidate.desc.is_key_node => {
+                    wanted.push(candidate.clone());
+                }
+                Eligibility::KeyNode => {}
                 Eligibility::CombinedNotAllowed => self.device_warnings.push(format!(
                     "skipped {}: combined mouse and keyboard node; see packaging/linux/README.md \
                      to add your mouse",
@@ -624,7 +661,16 @@ impl Backend {
         }
         let mut i = 0;
         while i < self.devices.len() {
-            if is_wanted(self.devices[i].identity) {
+            let device = &mut self.devices[i];
+            let wanted_now = is_wanted(device.identity);
+            // Like the grab, the ungrab of a key node waits for its keys: the desktop
+            // never saw the press of a consumed one.
+            device.retiring = !wanted_now
+                && self.session_active
+                && device.desc.is_key_node
+                && !device.down.is_empty()
+                && candidates.iter().any(|c| c.identity == device.identity);
+            if wanted_now || device.retiring {
                 i += 1;
             } else {
                 self.release_device_at(i, "device removed or no longer wanted");
@@ -695,7 +741,7 @@ impl Backend {
         };
         // Try the grab even with a button down: a device held by another program sends us
         // no events, so deferring it would wait forever and forget the retries.
-        if pointer_button_down(source.as_ref()) && source.grab().is_ok() {
+        if held_down(source.as_ref(), desc.is_key_node) && source.grab().is_ok() {
             let _ = source.ungrab();
             self.defer_grab(source, path, identity, desc);
         } else {
@@ -718,7 +764,7 @@ impl Backend {
             return;
         }
         log::info!(
-            "deferring grab of {} until its buttons are released",
+            "deferring grab of {} until its keys and buttons are released",
             desc.name
         );
         self.failed.remove(&identity);
@@ -759,7 +805,7 @@ impl Backend {
             self.grab_failed(identity, &path, warning, false);
             return;
         }
-        if pointer_button_down(source.as_ref()) {
+        if held_down(source.as_ref(), desc.is_key_node) {
             let _ = source.ungrab();
             self.defer_grab(source, path, identity, desc);
             return;
@@ -798,6 +844,8 @@ impl Backend {
             dropping: false,
             down: BTreeSet::new(),
             source_hi,
+            triggers: BTreeMap::new(),
+            retiring: false,
         });
         self.router.set_primary(self.primary_id());
     }
@@ -807,9 +855,10 @@ impl Backend {
             return;
         };
         // Pre-grab input is discarded: the desktop already received it.
+        let key_node = self.pending_grabs[idx].desc.is_key_node;
         let ready = discard_input(self.pending_grabs[idx].source.as_mut())
             .and_then(|()| self.pending_grabs[idx].source.keys_down())
-            .map(|codes| !codes.into_iter().any(|c| button_from_evdev(c).is_some()));
+            .map(|codes| !blocks_grab(&codes, key_node));
         if matches!(ready, Ok(false)) {
             return;
         }
@@ -842,7 +891,15 @@ impl Backend {
                     event: *event,
                 }));
         }
-        if !outputs.is_empty() || (disposition == Disposition::Consume && deadline != self.deadline)
+        // A key node has no pointer: its outputs go to the mouse that acted last.
+        let origin = self
+            .devices
+            .iter()
+            .any(|d| d.id == device && !d.desc.is_key_node)
+            .then_some(device);
+        if let Some(device) = origin
+            && (!outputs.is_empty()
+                || (disposition == Disposition::Consume && deadline != self.deadline))
         {
             state.queue.push_back(Queued::Action(device));
         }
@@ -850,7 +907,7 @@ impl Backend {
             .queue
             .extend(outputs.into_iter().map(|event| Queued::Output {
                 event,
-                source: Some(device),
+                source: origin,
             }));
         drop(state);
         drop(hooks);
@@ -917,6 +974,20 @@ impl Backend {
                 let release = InputEvent::new(EventType::KEY.0, code, 0);
                 self.call_on_input(id, McInput::ButtonUp(button), &[release]);
             }
+        }
+        let triggers = std::mem::take(&mut self.devices[idx].triggers);
+        let mut released = Vec::new();
+        for &(key, _) in triggers.values() {
+            if released.contains(&key) {
+                continue;
+            }
+            released.push(key);
+            let originals: Vec<InputEvent> = triggers
+                .iter()
+                .filter(|(_, (k, d))| *k == key && *d == Disposition::Pass)
+                .map(|(code, _)| InputEvent::new(EventType::KEY.0, *code, 0))
+                .collect();
+            self.call_on_input(id, McInput::ButtonUp(Button::Key(key)), &originals);
         }
         self.drain_queue();
     }
@@ -1202,6 +1273,11 @@ impl Backend {
                 }
             }
         }
+        let device = &self.devices[idx];
+        if device.retiring && device.down.is_empty() {
+            self.release_device_at(idx, "no longer wanted");
+            self.publish_warnings();
+        }
     }
 
     /// Returns true after a resync: the rest of the batch is stale.
@@ -1300,7 +1376,7 @@ impl Backend {
                             }
                             // Autorepeat of a button: its press may have been consumed.
                             Some(_) => {}
-                            None => self.pass(id, event),
+                            None => self.process_key(idx, event),
                         }
                     }
                     _ => self.pass(id, event),
@@ -1314,6 +1390,45 @@ impl Backend {
             }
         }
         self.drain_queue();
+    }
+
+    /// A keyboard key: a key trigger while `wants_keys`, else forwarded without a lock.
+    /// The same key on both sides of the keyboard is one trigger, down while either is.
+    fn process_key(&mut self, idx: usize, event: InputEvent) {
+        let id = self.devices[idx].id;
+        let code = event.code();
+        match (event.value(), self.devices[idx].triggers.get(&code).copied()) {
+            (1, None) if self.wants_keys => {
+                let Some(key) = key_from_evdev(code) else {
+                    return self.pass(id, event);
+                };
+                let other = self.devices[idx].triggers.values().find(|(k, _)| *k == key);
+                let disposition = match other.map(|&(_, d)| d) {
+                    Some(disposition) => {
+                        if disposition == Disposition::Pass {
+                            self.pass(id, event);
+                        }
+                        disposition
+                    }
+                    None => {
+                        let input = McInput::ButtonDown(Button::Key(key));
+                        self.call_on_input(id, input, &[event])
+                    }
+                };
+                self.devices[idx].triggers.insert(code, (key, disposition));
+            }
+            (0, Some((key, disposition))) => {
+                self.devices[idx].triggers.remove(&code);
+                if !self.devices[idx].triggers.values().any(|(k, _)| *k == key) {
+                    self.call_on_input(id, McInput::ButtonUp(Button::Key(key)), &[event]);
+                } else if disposition == Disposition::Pass {
+                    self.pass(id, event);
+                }
+            }
+            // Autorepeat of a consumed press.
+            (_, Some((_, Disposition::Consume))) => {}
+            _ => self.pass(id, event),
+        }
     }
 
     fn emit_framed(&mut self, target: OutputTarget, event: InputEvent) {

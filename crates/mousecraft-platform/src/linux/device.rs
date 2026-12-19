@@ -88,14 +88,17 @@ pub(super) struct CloneSpec {
     pub caps: SourceCaps,
 }
 
-/// The clone has every capability of the source plus all pointer buttons and wheels.
+/// The clone has every capability of the source plus everything a mouse needs: all
+/// pointer buttons, wheels and motion axes. A key node's clone can then carry any
+/// output when no mouse is grabbed.
 pub(super) fn clone_spec(source_name: &str, mut caps: SourceCaps) -> CloneSpec {
     for key in POINTER_BUTTONS.into_iter().chain(EXTRA_BUTTONS) {
         if !caps.keys.contains(&key) {
             caps.keys.push(key);
         }
     }
-    for axis in WHEEL_AXES {
+    let motion = [RelativeAxisCode::REL_X, RelativeAxisCode::REL_Y];
+    for axis in WHEEL_AXES.into_iter().chain(motion) {
         if !caps.rel.contains(&axis) {
             caps.rel.push(axis);
         }
@@ -318,6 +321,7 @@ fn sysfs_traits(caps: &SysfsCaps, udev: &str) -> DeviceTraits {
         udev_mouse: property("E:ID_INPUT_MOUSE=1"),
         udev_keyboard: property("E:ID_INPUT_KEYBOARD=1"),
         allowed_combined: property("E:MOUSECRAFT_MOUSE=1"),
+        mouse_keys: property("E:MOUSECRAFT_MOUSE_KEYS=1"),
         relative_pointer: bitmap_has(&caps.rel, RelativeAxisCode::REL_X.0)
             && bitmap_has(&caps.rel, RelativeAxisCode::REL_Y.0)
             && bitmap_has(&caps.keys, KeyCode::BTN_LEFT.0),

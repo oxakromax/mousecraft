@@ -93,6 +93,20 @@ pub fn button_to_evdev(button: Button) -> Option<KeyCode> {
     }
 }
 
+/// Map a keyboard code to the [`Key`] a key trigger is bound to. Both modifiers of a
+/// pair give the same [`Key`]: side buttons may send either one. Mouse buttons and
+/// codes without a [`Key`] give `None`.
+pub fn key_from_evdev(code: u16) -> Option<Key> {
+    let code = match KeyCode(code) {
+        KeyCode::KEY_RIGHTCTRL => KeyCode::KEY_LEFTCTRL,
+        KeyCode::KEY_RIGHTSHIFT => KeyCode::KEY_LEFTSHIFT,
+        KeyCode::KEY_RIGHTALT => KeyCode::KEY_LEFTALT,
+        KeyCode::KEY_RIGHTMETA => KeyCode::KEY_LEFTMETA,
+        code => code,
+    };
+    Key::ALL.into_iter().find(|key| key_to_evdev(*key) == code)
+}
+
 /// Map a relative axis code to its wheel axis and whether it is a hi-res axis.
 pub fn wheel_axis_from_rel(code: u16) -> Option<(WheelAxis, bool)> {
     match code {
@@ -248,6 +262,9 @@ pub struct DeviceTraits {
     pub udev_keyboard: bool,
     /// udev `MOUSECRAFT_MOUSE=1`, set by our rule for known combined mice.
     pub allowed_combined: bool,
+    /// udev `MOUSECRAFT_MOUSE_KEYS=1`, set by our rule for the keyboard interfaces of
+    /// known gaming mice.
+    pub mouse_keys: bool,
     /// REL_X, REL_Y and BTN_LEFT are all present.
     pub relative_pointer: bool,
     /// Any of ABS_X, ABS_Y or ABS_MT_*.
@@ -262,6 +279,8 @@ pub struct DeviceTraits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Eligibility {
     Eligible,
+    /// The separate keyboard interface of a gaming mouse.
+    KeyNode,
     /// A mouse that also reports as a keyboard and is not on the allow list.
     CombinedNotAllowed,
     NotAMouse,
@@ -272,6 +291,8 @@ pub enum Eligibility {
 /// Only relative pointing devices that udev classifies as mice are ever grabbed.
 /// Absolute pointers, touchpads and tablets are left to the desktop. A node that is also
 /// a keyboard needs `MOUSECRAFT_MOUSE=1`, so keystrokes of real keyboards stay unreadable.
+/// The one other kind of node is a keyboard that the udev rule marks as part of a
+/// mouse (`MOUSECRAFT_MOUSE_KEYS=1`).
 pub fn device_eligibility(traits: DeviceTraits) -> Eligibility {
     let mouse = traits.udev_mouse
         && traits.relative_pointer
@@ -280,12 +301,14 @@ pub fn device_eligibility(traits: DeviceTraits) -> Eligibility {
         && !traits.buttonpad
         && !traits.semi_mt
         && !traits.top_button_pad;
-    if !mouse {
-        Eligibility::NotAMouse
-    } else if traits.udev_keyboard && !traits.allowed_combined {
+    if mouse && (!traits.udev_keyboard || traits.allowed_combined) {
+        Eligibility::Eligible
+    } else if traits.udev_keyboard && traits.mouse_keys {
+        Eligibility::KeyNode
+    } else if mouse {
         Eligibility::CombinedNotAllowed
     } else {
-        Eligibility::Eligible
+        Eligibility::NotAMouse
     }
 }
 
