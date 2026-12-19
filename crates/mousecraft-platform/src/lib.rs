@@ -34,6 +34,10 @@ pub trait Hooks: Send + 'static {
     /// The config binds at least one `Button::Key`, or a capture is waiting. Linux
     /// also grabs allowed key nodes of mice; Windows installs the keyboard hook.
     fn wants_keys(&self) -> bool;
+    /// Stop every running macro and release what they hold. Backends call it when
+    /// the session becomes inactive or locked, and when a grabbed device disappears,
+    /// and inject the result before releasing the `Hooks` lock.
+    fn stop_macros(&mut self, now: Timestamp) -> Vec<OutputEvent>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -85,6 +85,11 @@
 //!   10 ms after the previous one started. A late `tick` does not catch up: the
 //!   schedule restarts from the time of that tick.
 //!
+//! **Stopping.** `stop_macros` is for a lost session or device: it stops every
+//! sequence, releasing what it holds, and every scroll (held, repeating or coasting),
+//! so nothing goes on whether or not the matching ButtonUp is ever fed. Other held
+//! actions still finish on their ButtonUp.
+//!
 //! **Switching.** `set_active_app` changes the active profile and, only when the
 //! resolved profile index changes, resets the toggled layer to 1 and the wheel
 //! accumulators, and stops `Toggle` loops (returning their releases); it does not
@@ -273,6 +278,18 @@ impl Engine {
             Vec::new()
         };
         self.paused = paused;
+        out
+    }
+
+    /// Stop every running macro and all scrolling, inertia included. Returns release
+    /// events for what the macros hold.
+    pub fn stop_macros(&mut self, now: Timestamp) -> Vec<OutputEvent> {
+        let _ = now;
+        let mut out = Vec::new();
+        for idx in 0..BUTTON_COUNT {
+            self.finish_sequence(idx, &mut out);
+        }
+        self.scrolls.fill(None);
         out
     }
 
@@ -4100,5 +4117,58 @@ mod tests {
             press(&mut engine, unbound, 7).disposition,
             Disposition::Pass
         );
+    }
+
+    #[test]
+    fn stop_macros_ends_every_playback_and_releases_its_holds() {
+        for playback in [Playback::Once, Playback::WhileHeld, Playback::Toggle] {
+            let action = macro_of(holding_steps(), playback, 100, 0);
+            let mut engine = one_binding(Button::Back, action);
+            press(&mut engine, Button::Back, 0);
+            assert_holding_releases(&engine.stop_macros(ts(5 * MS)));
+            assert!(engine.next_deadline().is_none());
+            let out = release(&mut engine, Button::Back, 6);
+            assert_eq!(out.disposition, Disposition::Consume);
+            assert!(out.events.is_empty());
+            // It is not paused: the next press works.
+            let out = press(&mut engine, Button::Back, 10);
+            assert_eq!(button_events(&out.events), PRESSED);
+        }
+    }
+
+    #[test]
+    fn stop_macros_stops_held_and_coasting_scrolls() {
+        for release_first in [true, false] {
+            let action = smooth_scroll(ScrollDirection::Down, 20.0, 40.0, 20.0, 1000, 240);
+            let mut engine = one_binding(Button::Back, action);
+            press(&mut engine, Button::Back, 0);
+            if release_first {
+                release(&mut engine, Button::Back, 500);
+                assert!(engine.next_deadline().is_some(), "coasting");
+            }
+            assert!(engine.stop_macros(ts(600 * MS)).is_empty());
+            assert!(engine.next_deadline().is_none());
+            if !release_first {
+                release(&mut engine, Button::Back, 601);
+                assert!(engine.next_deadline().is_none(), "no late inertia");
+            }
+        }
+    }
+
+    #[test]
+    fn stop_macros_leaves_physical_and_plain_holds_alone() {
+        let toggle = macro_of(holding_steps(), Playback::Toggle, 1, 0);
+        let mut engine = engine_for(vec![layer_of(vec![
+            (Button::Back, toggle),
+            (Button::Forward, keys_hold(&[Key::Shift])),
+        ])]);
+        press(&mut engine, Button::Left, 0);
+        press(&mut engine, Button::Back, 1);
+        press(&mut engine, Button::Forward, 2);
+        let out = engine.stop_macros(ts(3 * MS));
+        assert!(button_events(&out).is_empty());
+        assert_eq!(key_events(&out), vec![(Key::Ctrl, false)]);
+        let out = release(&mut engine, Button::Forward, 4);
+        assert_eq!(key_events(&out.events), vec![(Key::Shift, false)]);
     }
 }
